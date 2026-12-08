@@ -629,6 +629,13 @@ impl<B: Backend> Engine<B> {
             sources.memory_reserve = source;
             bytes
         };
+        // A workload capped by memory.max can never use more than that cap, so
+        // an automatic estimate above a manual max only over-reserves. Lower
+        // it to the cap. A reserve the user set explicitly is still validated.
+        let estimate = match (reserve, max) {
+            (None, Some(max)) if max > 0 => estimate.min(max),
+            _ => estimate,
+        };
         if let Some(capacity) = capacity {
             anyhow::ensure!(
                 estimate <= capacity,

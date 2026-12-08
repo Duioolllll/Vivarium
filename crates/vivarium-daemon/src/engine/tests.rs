@@ -1507,6 +1507,35 @@ fn resource_settings_resolve_each_source_and_persist_the_effective_values() {
 }
 
 #[test]
+fn manual_memory_max_caps_an_automatic_reserve() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let mut engine = Engine::new(FakePlatform::default(), paths).unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let config = Config::default();
+    let default_estimate = config.admission.estimate_bytes(None);
+    let cap = 700 * MIB;
+    assert!(cap < default_estimate);
+    let view = engine
+        .run(
+            Run {
+                agent: "codex".into(),
+                memory_max_bytes: Some(cap),
+                ..Run::default()
+            },
+            repo,
+            config,
+        )
+        .unwrap();
+    let agent = engine.store.agent(&view.id).unwrap();
+    assert_eq!(agent.estimate, cap);
+    assert_eq!(agent.memory_max, cap);
+    engine.admission.cancel(&view.id);
+}
+
+#[test]
 fn bad_resource_values_fail_before_getting_a_queue_ticket() {
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);

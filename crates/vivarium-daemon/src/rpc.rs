@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::mem::size_of;
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -11,7 +12,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -19,7 +21,12 @@ use serde_json::{json, Value};
 use vivarium_core::Event;
 
 const MAX_LINE: u64 = 128 * 1024;
-const MAX_CLIENTS: usize = 64;
+const MAX_ORDINARY_CLIENTS: usize = 32;
+const MAX_LONG_LIVED_CLIENTS: usize = 32;
+const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const BUSY: i32 = -32001;
 
 #[derive(Debug, Clone, Deserialize, Serialize, thiserror::Error)]
 #[error("{message}")]
@@ -42,6 +49,10 @@ impl RpcError {
 
     pub(crate) fn invalid() -> Self {
         Self::new(-32602, "Invalid params")
+    }
+
+    fn busy() -> Self {
+        Self::new(BUSY, "vivarium daemon is busy, retry")
     }
 }
 
@@ -70,14 +81,38 @@ pub(crate) enum Message {
 
 fn read_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<usize> {
     bytes.clear();
-    let size = reader.take(MAX_LINE + 1).read_until(b'\n', bytes)?;
-    if size as u64 > MAX_LINE || (size > 0 && !bytes.ends_with(b"\n")) {
+    let size = reader.take(MAX_LINE).read_until(b'\n', bytes)?;
+    if size > 0 && !bytes.ends_with(b"\n") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid JSON-RPC frame length",
         ));
     }
     Ok(size)
+}
+
+struct RequestReader {
+    stream: UnixStream,
+    deadline: Option<Instant>,
+}
+
+impl Read for RequestReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Socket timeouts apply to individual reads. Recompute the remaining
+        // time so a partial line cannot keep renewing the frame deadline.
+        let remaining = match self.deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Some(remaining)
+            }
+            None => None,
+        };
+        self.stream.set_read_timeout(remaining)?;
+        self.stream.read(buf)
+    }
 }
 
 fn write_line(stream: &mut UnixStream, value: &impl Serialize) -> Result<()> {
@@ -121,7 +156,7 @@ enum Response {
     None,
 }
 
-fn request(scheduler: &Scheduler, client: u64, request: Value, individual: bool) -> Response {
+fn request(session: &mut Session<'_>, request: Value, individual: bool) -> Response {
     let invalid = || Response::Json(error(Value::Null, RpcError::new(-32600, "Invalid Request")));
     let Some(mut fields) = request.as_object().cloned() else {
         return invalid();
@@ -148,7 +183,7 @@ fn request(scheduler: &Scheduler, client: u64, request: Value, individual: bool)
     }
     let params = fields.get("params").cloned().unwrap_or_else(|| json!({}));
     let reply = if params.is_object() || params.is_array() {
-        call(scheduler, client, method, params)
+        session.dispatch(method, params)
     } else {
         Err(RpcError::invalid())
     };
@@ -163,31 +198,200 @@ fn request(scheduler: &Scheduler, client: u64, request: Value, individual: bool)
     }
 }
 
-struct ClientGuard<'a> {
-    scheduler: &'a Scheduler,
-    id: u64,
+struct SlotPool {
+    active: AtomicUsize,
+    limit: usize,
 }
 
-impl Drop for ClientGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.scheduler.send(Message::Disconnect(self.id));
+impl SlotPool {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicUsize::new(0),
+            limit,
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> Option<Slot> {
+        let mut active = self.active.load(Ordering::Relaxed);
+        while active < self.limit {
+            match self.active.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Slot(Arc::clone(self))),
+                Err(current) => active = current,
+            }
+        }
+        None
     }
 }
 
-pub(crate) fn connection(mut stream: UnixStream, client: u64, scheduler: Scheduler) -> Result<()> {
-    let _guard = ClientGuard {
-        scheduler: &scheduler,
-        id: client,
-    };
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+struct Slot(Arc<SlotPool>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct ConnectionLimits {
+    ordinary: Arc<SlotPool>,
+    long_lived: Arc<SlotPool>,
+    first_request_timeout: Duration,
+    idle_timeout: Duration,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            ordinary: SlotPool::new(MAX_ORDINARY_CLIENTS),
+            long_lived: SlotPool::new(MAX_LONG_LIVED_CLIENTS),
+            first_request_timeout: FIRST_REQUEST_TIMEOUT,
+            idle_timeout: IDLE_TIMEOUT,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum GateState {
+    Idle,
+    // An acquire can record a ticket before an error occurs.
+    Unconfirmed,
+    Active,
+}
+
+struct Session<'a> {
+    scheduler: &'a Scheduler,
+    id: u64,
+    limits: &'a ConnectionLimits,
+    slot: Slot,
+    gate: GateState,
+}
+
+impl Session<'_> {
+    fn dispatch(&mut self, method: &str, params: Value) -> Result<Reply, RpcError> {
+        if matches!(
+            method,
+            "gate.acquire" | "gate.poll" | "events.follow" | "attach"
+        ) && !Arc::ptr_eq(&self.slot.0, &self.limits.long_lived)
+        {
+            self.slot = self
+                .limits
+                .long_lived
+                .acquire()
+                .ok_or_else(RpcError::busy)?;
+        }
+        if method == "gate.acquire" && self.gate == GateState::Idle {
+            self.gate = GateState::Unconfirmed;
+        }
+        let reply = call(self.scheduler, self.id, method, params)?;
+        if let Reply::Value(value) = &reply {
+            match (method, value["status"].as_str()) {
+                ("gate.acquire" | "gate.poll", Some("waiting" | "granted")) => {
+                    self.gate = GateState::Active;
+                }
+                ("gate.acquire" | "gate.poll", Some("timed_out")) | ("gate.finish", _) => {
+                    self.gate = GateState::Idle;
+                }
+                _ => {}
+            }
+        }
+        Ok(reply)
+    }
+
+    fn restore_ordinary_slot(&mut self) -> bool {
+        if Arc::ptr_eq(&self.slot.0, &self.limits.ordinary) {
+            return true;
+        }
+        let Some(slot) = self.limits.ordinary.acquire() else {
+            return false;
+        };
+        self.slot = slot;
+        true
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if self.gate != GateState::Idle {
+            let _ = self.scheduler.send(Message::Disconnect(self.id));
+        }
+    }
+}
+
+fn refuse(mut stream: UnixStream) {
+    // Refusals at accept time have no request ID. Do not stall the listener
+    // while reporting overload to a client.
+    if stream.set_nonblocking(true).is_ok() {
+        let _ = write_line(&mut stream, &error(Value::Null, RpcError::busy()));
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
+#[cfg(test)]
+pub(crate) fn connection(stream: UnixStream, client: u64, scheduler: Scheduler) -> Result<()> {
+    let limits = ConnectionLimits::default();
+    let slot = limits.ordinary.acquire().unwrap();
+    serve_connection(
+        stream,
+        Session {
+            scheduler: &scheduler,
+            id: client,
+            limits: &limits,
+            slot,
+            gate: GateState::Idle,
+        },
+        Instant::now(),
+    )
+}
+
+fn serve_connection(
+    mut stream: UnixStream,
+    mut session: Session<'_>,
+    accepted: Instant,
+) -> Result<()> {
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let mut reader = BufReader::new(RequestReader {
+        stream: stream.try_clone()?,
+        deadline: Some(accepted + session.limits.first_request_timeout),
+    });
     let mut bytes = Vec::new();
-    while read_line(&mut reader, &mut bytes)? != 0 {
+    loop {
+        match read_line(&mut reader, &mut bytes) {
+            Ok(0) => break,
+            Ok(_) => {
+                if reader
+                    .get_ref()
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                write_line(
+                    &mut stream,
+                    &error(Value::Null, RpcError::new(-32700, err.to_string())),
+                )?;
+                break;
+            }
+            Err(err) => return Err(err.into()),
+        }
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Array(batch)) if !batch.is_empty() => {
                 let replies: Vec<_> = batch
                     .into_iter()
-                    .filter_map(|item| match request(&scheduler, client, item, false) {
+                    .filter_map(|item| match request(&mut session, item, false) {
                         Response::Json(value) => Some(value),
                         _ => None,
                     })
@@ -196,12 +400,12 @@ pub(crate) fn connection(mut stream: UnixStream, client: u64, scheduler: Schedul
                     write_line(&mut stream, &replies)?;
                 }
             }
-            Ok(value) => match request(&scheduler, client, value, true) {
+            Ok(value) => match request(&mut session, value, true) {
                 Response::Json(value) => write_line(&mut stream, &value)?,
                 Response::None => {}
                 Response::Follow(ack, after) => {
                     write_line(&mut stream, &ack)?;
-                    return follow(&mut stream, &scheduler, after);
+                    return follow(&mut stream, session.scheduler, after);
                 }
                 Response::Attach(id, command, tty) => {
                     let response = match attach(*command, &tty, &stream) {
@@ -216,6 +420,15 @@ pub(crate) fn connection(mut stream: UnixStream, client: u64, scheduler: Schedul
                 &error(Value::Null, RpcError::new(-32700, "Parse error")),
             )?,
         }
+        reader.get_mut().deadline = if session.gate == GateState::Active {
+            None
+        } else {
+            if !session.restore_ordinary_slot() {
+                refuse(stream);
+                break;
+            }
+            Some(Instant::now() + session.limits.idle_timeout)
+        };
     }
     Ok(())
 }
@@ -326,28 +539,43 @@ impl Socket {
     }
 
     pub fn serve(self, scheduler: Scheduler) -> Result<()> {
-        let clients = Arc::new(AtomicUsize::new(0));
+        let limits = Arc::new(ConnectionLimits::default());
         for (index, connection) in self.listener.incoming().enumerate() {
-            let stream = connection?;
-            if !same_user(&stream) || clients.load(Ordering::Relaxed) >= MAX_CLIENTS {
-                continue;
-            }
-            clients.fetch_add(1, Ordering::Relaxed);
-            let clients_for_worker = Arc::clone(&clients);
-            let scheduler = scheduler.clone();
-            if std::thread::Builder::new()
-                .name("vivarium-rpc".into())
-                .spawn(move || {
-                    let _ = self::connection(stream, index as u64, scheduler);
-                    clients_for_worker.fetch_sub(1, Ordering::Relaxed);
-                })
-                .is_err()
-            {
-                clients.fetch_sub(1, Ordering::Relaxed);
-            }
+            start_client(connection?, index as u64, &scheduler, &limits);
         }
         Ok(())
     }
+}
+
+fn start_client(
+    stream: UnixStream,
+    id: u64,
+    scheduler: &Scheduler,
+    limits: &Arc<ConnectionLimits>,
+) -> Option<JoinHandle<()>> {
+    let accepted = Instant::now();
+    if !same_user(&stream) {
+        return None;
+    }
+    let Some(slot) = limits.ordinary.acquire() else {
+        refuse(stream);
+        return None;
+    };
+    let scheduler = scheduler.clone();
+    let limits = Arc::clone(limits);
+    thread::Builder::new()
+        .name("vivarium-rpc".into())
+        .spawn(move || {
+            let session = Session {
+                scheduler: &scheduler,
+                id,
+                limits: &limits,
+                slot,
+                gate: GateState::Idle,
+            };
+            let _ = serve_connection(stream, session, accepted);
+        })
+        .ok()
 }
 
 impl Drop for Socket {
@@ -384,7 +612,12 @@ pub struct Client {
 
 impl Client {
     pub fn connect(socket: &Path) -> Result<Self> {
-        let stream = UnixStream::connect(socket).context("cannot connect to the vivarium daemon")?;
+        let stream =
+            UnixStream::connect(socket).context("cannot connect to the vivarium daemon")?;
+        Self::from_stream(stream)
+    }
+
+    fn from_stream(stream: UnixStream) -> Result<Self> {
         Ok(Self {
             reader: BufReader::new(stream.try_clone()?),
             stream,
@@ -395,25 +628,42 @@ impl Client {
     pub fn call<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T> {
         let id = self.next_id;
         self.next_id += 1;
-        write_line(
+        let sent = write_line(
             &mut self.stream,
             &json!({"jsonrpc":"2.0","method":method,"params":params,"id":id}),
-        )?;
-        let mut line = Vec::new();
-        if read_line(&mut self.reader, &mut line)? == 0 {
-            bail!("connection to the vivarium daemon closed");
-        }
-        let response: Value = serde_json::from_slice(&line)?;
+        );
+        let response = if let Err(write_error) = sent {
+            // An overloaded listener can send its refusal and close before
+            // the first request reaches it. Check for that reply after EPIPE.
+            self.stream.set_read_timeout(Some(WRITE_TIMEOUT))?;
+            let response = self.read_response();
+            self.stream.set_read_timeout(None)?;
+            response.map_err(|_| write_error)?
+        } else {
+            self.read_response()?
+        };
+        let connection_busy =
+            response.get("id").is_some_and(Value::is_null) && response["error"]["code"] == BUSY;
         if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-            || response.get("id").and_then(Value::as_u64) != Some(id)
+            || (!connection_busy && response.get("id").and_then(Value::as_u64) != Some(id))
         {
             bail!("invalid JSON-RPC response");
         }
         if let Some(error) = response.get("error") {
             return Err(serde_json::from_value::<RpcError>(error.clone())?.into());
         }
-        let value = response.get("result").context("JSON-RPC response has no result")?;
+        let value = response
+            .get("result")
+            .context("JSON-RPC response has no result")?;
         Ok(serde_json::from_value(value.clone())?)
+    }
+
+    fn read_response(&mut self) -> Result<Value> {
+        let mut line = Vec::new();
+        if read_line(&mut self.reader, &mut line)? == 0 {
+            bail!("connection to the vivarium daemon closed");
+        }
+        Ok(serde_json::from_slice(&line)?)
     }
 
     pub fn next_event(&mut self) -> Result<Option<Event>> {
@@ -426,5 +676,234 @@ impl Client {
 
     pub fn raw_fd(&self) -> RawFd {
         self.stream.as_raw_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits() -> ConnectionLimits {
+        ConnectionLimits {
+            ordinary: SlotPool::new(1),
+            long_lived: SlotPool::new(1),
+            ..ConnectionLimits::default()
+        }
+    }
+
+    fn scheduler() -> (Scheduler, JoinHandle<()>) {
+        let (scheduler, messages) = mpsc::sync_channel(4);
+        let worker = thread::spawn(move || {
+            let mut gate = None;
+            for message in messages {
+                match message {
+                    Message::Request {
+                        client,
+                        method,
+                        reply,
+                        ..
+                    } => {
+                        let response = match method.as_str() {
+                            "ls" => Reply::Value(json!([])),
+                            "events.follow" => Reply::Follow(0),
+                            "gate.acquire" => {
+                                assert_eq!(gate.replace(client), None);
+                                Reply::Value(json!({"status":"waiting","position":1}))
+                            }
+                            "gate.poll" => {
+                                assert_eq!(gate, Some(client));
+                                Reply::Value(json!({"status":"granted"}))
+                            }
+                            "gate.finish" => {
+                                assert_eq!(gate.take(), Some(client));
+                                Reply::Value(json!({"ok":true}))
+                            }
+                            method => panic!("unexpected method: {method}"),
+                        };
+                        reply.send(Ok(response)).unwrap();
+                    }
+                    Message::Events { reply, .. } => reply.send(Ok(Vec::new())).unwrap(),
+                    Message::Disconnect(client) => assert_eq!(gate.take(), Some(client)),
+                }
+            }
+            assert_eq!(gate, None);
+        });
+        (scheduler, worker)
+    }
+
+    fn connect(
+        id: u64,
+        scheduler: &Scheduler,
+        limits: &Arc<ConnectionLimits>,
+    ) -> (Client, Option<JoinHandle<()>>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let worker = start_client(server, id, scheduler, limits);
+        (Client::from_stream(client).unwrap(), worker)
+    }
+
+    fn assert_busy(client: &mut Client, method: &str) {
+        let err = client.call::<Value>(method, json!({})).unwrap_err();
+        let rpc_error = err.downcast_ref::<RpcError>().unwrap();
+        assert_eq!(rpc_error.code, BUSY);
+        assert_eq!(rpc_error.message, "vivarium daemon is busy, retry");
+    }
+
+    #[test]
+    fn silent_peer_releases_ordinary_slot_after_first_request_deadline() {
+        let (scheduler, scheduler_worker) = scheduler();
+        let limits = Arc::new(ConnectionLimits {
+            first_request_timeout: Duration::from_millis(250),
+            ..limits()
+        });
+        let (mut idle, idle_worker) = connect(1, &scheduler, &limits);
+        let (mut refused, worker) = connect(2, &scheduler, &limits);
+        assert!(worker.is_none());
+        assert_busy(&mut refused, "ls");
+
+        assert_eq!(idle.stream.read(&mut [0]).unwrap(), 0);
+        idle_worker.unwrap().join().unwrap();
+        let (mut client, worker) = connect(3, &scheduler, &limits);
+        assert_eq!(client.call::<Value>("ls", json!({})).unwrap(), json!([]));
+        drop(client);
+        worker.unwrap().join().unwrap();
+        drop(scheduler);
+        scheduler_worker.join().unwrap();
+    }
+
+    #[test]
+    fn partial_first_request_cannot_extend_the_deadline() {
+        let (scheduler, scheduler_worker) = scheduler();
+        let limits = Arc::new(ConnectionLimits {
+            first_request_timeout: Duration::from_millis(250),
+            ..limits()
+        });
+        let (mut client, worker) = connect(1, &scheduler, &limits);
+        let mut writer = client.stream.try_clone().unwrap();
+        let drip = thread::spawn(move || {
+            for _ in 0..200 {
+                if writer.write_all(b" ").is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        match client.stream.read(&mut [0]) {
+            Ok(0) => {}
+            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+            result => panic!("expected server to close the partial request: {result:?}"),
+        }
+        drip.join().unwrap();
+        worker.unwrap().join().unwrap();
+        drop(scheduler);
+        scheduler_worker.join().unwrap();
+    }
+
+    #[test]
+    fn ordinary_connection_expires_between_requests() {
+        let (scheduler, scheduler_worker) = scheduler();
+        let limits = Arc::new(ConnectionLimits {
+            idle_timeout: Duration::from_millis(100),
+            ..limits()
+        });
+        let (mut client, worker) = connect(1, &scheduler, &limits);
+        assert_eq!(client.call::<Value>("ls", json!({})).unwrap(), json!([]));
+        assert_eq!(client.stream.read(&mut [0]).unwrap(), 0);
+        worker.unwrap().join().unwrap();
+        drop(scheduler);
+        scheduler_worker.join().unwrap();
+    }
+
+    #[test]
+    fn long_lived_clients_have_a_separate_limit() {
+        let (scheduler, scheduler_worker) = scheduler();
+        let limits = Arc::new(limits());
+        let (mut follower, follow_worker) = connect(1, &scheduler, &limits);
+        assert_eq!(
+            follower.call::<Value>("events.follow", json!({})).unwrap(),
+            json!({"following":true})
+        );
+        let (mut client, worker) = connect(2, &scheduler, &limits);
+        for method in ["events.follow", "attach", "gate.acquire"] {
+            assert_busy(&mut client, method);
+        }
+        assert_eq!(client.call::<Value>("ls", json!({})).unwrap(), json!([]));
+        drop(client);
+        worker.unwrap().join().unwrap();
+        drop(follower);
+        follow_worker.unwrap().join().unwrap();
+
+        let (mut follower, worker) = connect(3, &scheduler, &limits);
+        assert!(follower.call::<Value>("events.follow", json!({})).is_ok());
+        drop(follower);
+        worker.unwrap().join().unwrap();
+        drop(scheduler);
+        scheduler_worker.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_request_at_the_size_limit_without_a_newline() {
+        let (scheduler, scheduler_worker) = scheduler();
+        let limits = Arc::new(limits());
+        let (mut client, worker) = connect(1, &scheduler, &limits);
+        // A newline counts toward the limit. A frame of exactly this size
+        // succeeds when the last byte is the delimiter.
+        let mut frame = br#"{"jsonrpc":"2.0","id":1,"method":"ls"}"#.to_vec();
+        frame.resize(MAX_LINE as usize - 1, b' ');
+        frame.push(b'\n');
+        client.stream.write_all(&frame).unwrap();
+        assert_eq!(client.read_response().unwrap()["result"], json!([]));
+
+        client
+            .stream
+            .write_all(&vec![b' '; MAX_LINE as usize])
+            .unwrap();
+        let response = client.read_response().unwrap();
+        assert_eq!(response["error"]["code"], -32700);
+        assert_eq!(
+            response["error"]["message"],
+            "invalid JSON-RPC frame length"
+        );
+        assert_eq!(client.stream.read(&mut [0]).unwrap(), 0);
+        worker.unwrap().join().unwrap();
+        drop(scheduler);
+        scheduler_worker.join().unwrap();
+    }
+
+    #[test]
+    fn gate_stays_connected_while_waiting_and_holding_a_reservation() {
+        let (scheduler, scheduler_worker) = scheduler();
+        let limits = Arc::new(ConnectionLimits {
+            idle_timeout: Duration::from_millis(50),
+            ..limits()
+        });
+        let (mut gate, gate_worker) = connect(1, &scheduler, &limits);
+        let response = gate.call::<Value>("gate.acquire", json!({})).unwrap();
+        assert_eq!(response["status"], "waiting");
+        thread::sleep(2 * limits.idle_timeout);
+        let response = gate.call::<Value>("gate.poll", json!({})).unwrap();
+        assert_eq!(response["status"], "granted");
+
+        // Model the gated command inheriting the socket. The last reference,
+        // rather than the launcher, determines when the daemon sees EOF.
+        let inherited = gate.stream.try_clone().unwrap();
+        drop(gate);
+        thread::sleep(2 * limits.idle_timeout);
+        let (mut other, worker) = connect(2, &scheduler, &limits);
+        assert_busy(&mut other, "gate.acquire");
+        drop(other);
+        worker.unwrap().join().unwrap();
+
+        let mut gate = Client::from_stream(inherited).unwrap();
+        assert_eq!(
+            gate.call::<Value>("gate.finish", json!({})).unwrap(),
+            json!({"ok":true})
+        );
+        assert_eq!(gate.stream.read(&mut [0]).unwrap(), 0);
+        gate_worker.unwrap().join().unwrap();
+        drop(scheduler);
+        scheduler_worker.join().unwrap();
     }
 }

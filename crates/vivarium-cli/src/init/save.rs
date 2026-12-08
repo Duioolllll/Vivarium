@@ -113,6 +113,7 @@ pub(super) fn lock(dir: &File) -> Result<()> {
 enum Stage {
     FileSync,
     Rename,
+    Verify,
     DirectorySync,
 }
 
@@ -157,6 +158,7 @@ impl Identity {
 pub(super) struct Snapshot {
     pub(super) contents: String,
     identity: Identity,
+    stat: at::Stat,
 }
 
 pub(super) struct Target<'a> {
@@ -191,7 +193,28 @@ impl<'a> Target<'a> {
     pub(super) fn matches(&self, original: Option<&Snapshot>) -> bool {
         self.read().is_ok_and(|current| {
             current.as_ref().map(|entry| &entry.identity) == original.map(|entry| &entry.identity)
+                && self.name_matches(current.as_ref())
         })
+    }
+
+    fn name_matches(&self, snapshot: Option<&Snapshot>) -> bool {
+        match (
+            at::statat(&self.dir, self.name, AtFlags::SYMLINK_NOFOLLOW),
+            snapshot,
+        ) {
+            (Ok(current), Some(snapshot)) => {
+                let before = &snapshot.stat;
+                current.st_dev == before.st_dev
+                    && current.st_ino == before.st_ino
+                    && current.st_size == before.st_size
+                    && (current.st_ctime, current.st_ctime_nsec)
+                        == (before.st_ctime, before.st_ctime_nsec)
+                    && (current.st_mtime, current.st_mtime_nsec)
+                        == (before.st_mtime, before.st_mtime_nsec)
+            }
+            (Err(Errno::NOENT), None) => true,
+            _ => false,
+        }
     }
 
     pub(super) fn read(&self) -> Result<Option<Snapshot>> {
@@ -208,6 +231,7 @@ impl<'a> Target<'a> {
         if info.len() > MAX_FILE_SIZE {
             bail!("{} exceeds the 1 MiB size limit", self.path.display());
         }
+        let stat = at::fstat(&file)?;
         let mut contents = String::new();
         (&file)
             .take(MAX_FILE_SIZE + 1)
@@ -216,7 +240,11 @@ impl<'a> Target<'a> {
             bail!("{} exceeds the 1 MiB size limit", self.path.display());
         }
         let identity = Identity::of(&file, &contents)?;
-        Ok(Some(Snapshot { contents, identity }))
+        Ok(Some(Snapshot {
+            contents,
+            identity,
+            stat,
+        }))
     }
 
     pub(super) fn install(
@@ -229,6 +257,7 @@ impl<'a> Target<'a> {
             .with_context(|| format!("cannot install {}", self.path.display()))
     }
 
+    // Both callers hold the directory flock through installation and rollback.
     fn write(
         &self,
         original: Option<&str>,
@@ -289,21 +318,31 @@ impl<'a> Target<'a> {
             self.dir.sync_all()?;
         }
         check(Stage::Rename)?;
-        if self.read()?.map(|snapshot| snapshot.identity)
-            != current.map(|snapshot| snapshot.identity)
+        let verified = self
+            .read()
+            .context("cannot recheck the file before replacing it")?;
+        check(Stage::Verify)?;
+        if verified.as_ref().map(|snapshot| &snapshot.identity)
+            != current.as_ref().map(|snapshot| &snapshot.identity)
+            || !self.name_matches(verified.as_ref())
         {
             bail!("the file changed while it was open. Review the latest version and try again");
         }
         if restore.is_some() {
             at::renameat(&self.dir, &next.name, &self.dir, self.name)?;
         } else {
-            at::renameat_with(
+            match at::renameat_with(
                 &self.dir,
                 &next.name,
                 &self.dir,
                 self.name,
                 RenameFlags::NOREPLACE,
-            )?;
+            ) {
+                Err(Errno::EXIST) => {
+                    bail!("the file changed while it was open. Review the latest version and try again");
+                }
+                result => result?,
+            }
         }
 
         let mut installed = Installed {
@@ -395,9 +434,11 @@ impl Installed<'_> {
     }
 
     pub(super) fn still_installed(&self) -> bool {
-        self.target
-            .read()
-            .is_ok_and(|current| current.is_some_and(|snapshot| snapshot.identity == self.identity))
+        self.target.read().is_ok_and(|current| {
+            current.is_some_and(|snapshot| {
+                snapshot.identity == self.identity && self.target.name_matches(Some(&snapshot))
+            })
+        })
     }
 
     pub(super) fn rollback(&mut self) -> Result<bool> {
@@ -460,6 +501,31 @@ mod tests {
             assert_eq!(fs::metadata(path).unwrap().ino(), inode);
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn replacement_during_final_verification_leaves_the_new_inode_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vivarium.toml");
+        let replacement = dir.path().join("replacement");
+        fs::write(&path, ORIGINAL).unwrap();
+        fs::write(&replacement, ORIGINAL).unwrap();
+        let inode = fs::metadata(&replacement).unwrap().ino();
+        let result = write_config(&path, Some(ORIGINAL), NEW, |stage| {
+            if stage == Stage::Verify {
+                let other_writer = open_directory(dir.path(), false)?;
+                assert_eq!(
+                    at::flock(&other_writer, FlockOperation::NonBlockingLockExclusive),
+                    Err(Errno::WOULDBLOCK)
+                );
+                fs::rename(&replacement, &path)?;
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().to_string().contains("the file changed"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

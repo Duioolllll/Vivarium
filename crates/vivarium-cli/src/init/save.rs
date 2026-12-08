@@ -90,9 +90,23 @@ pub(super) fn open_directory(path: &Path, create: bool) -> io::Result<File> {
     Ok(dir)
 }
 
+/// How long to wait for a directory lock before reporting a concurrent update.
+///
+/// A short wait matters even without a real competitor: a child forked by another
+/// thread briefly shares this descriptor (and its flock) until it execs, because
+/// close-on-exec only applies at exec time.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub(super) fn lock(dir: &File) -> Result<()> {
-    at::flock(dir, FlockOperation::NonBlockingLockExclusive)
-        .context("another process is updating this directory")
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match at::flock(dir, FlockOperation::NonBlockingLockExclusive) {
+            Err(Errno::WOULDBLOCK) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result.context("another process is updating this directory"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

@@ -4,7 +4,7 @@
 
 
 
-<h1 align="center">Vivarium</h1>
+
 
 <p align="center"><b>Run more AI coding agents on one machine, without the freezes.</b></p>
 

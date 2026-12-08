@@ -771,13 +771,10 @@ fn scope_of(agent: &AgentId, relative: Option<&str>) -> Result<PathBuf, Platform
             "pane started outside its delegated Vivarium scope",
         ));
     }
-    let out = checked(Command::new("systemctl").args([
-        "--user",
-        "show",
-        "-p",
-        "ControlGroup,Delegate",
-        &unit,
-    ]))?;
+    let out = checked(
+        Command::new("systemctl").args(["--user", "show", "-p", "ControlGroup,Delegate", &unit]),
+        crate::SYSTEMD_TIMEOUT,
+    )?;
     let props = String::from_utf8_lossy(&out.stdout);
     let expected = format!("ControlGroup={}", cgroup::relative(&group)?);
     if !props.lines().any(|line| line == "Delegate=yes")

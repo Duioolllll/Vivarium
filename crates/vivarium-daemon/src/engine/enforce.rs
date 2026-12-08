@@ -302,12 +302,10 @@ impl<B: Backend> Engine<B> {
         if let Some(host) = host.filter(|_| self.admission.has_queued()) {
             self.refresh_agent_admission_usage();
             let sample = self.admission_sample(host, memory_psi);
-            while !self.flights.iter().any(|(id, flight)| {
-                flight.kind == Work::Restore && self.admission.queue_position(id) == Some(1)
-            }) {
-                let Some(decision) = self.admission.retry_next(sample.clone()) else {
-                    break;
-                };
+            while let Some(decision) = self
+                .admission
+                .retry_next_eligible(sample.clone(), |id| !self.flights.contains_key(id))
+            {
                 if !decision.admitted() {
                     break;
                 }

@@ -364,6 +364,7 @@ impl<B: Backend> Engine<B> {
             }
             "doctor" => json!({
                 "platform": self.caps,
+                "docker_unreachable": self.docker.unreachable_endpoints(),
                 "degraded_agents": self.control_status.iter()
                     .filter(|(_, status)| **status == enforce::ControlStatus::Degraded)
                     .map(|(id, _)| id).collect::<Vec<_>>(),
@@ -701,11 +702,12 @@ fn mb(metric: Metric<u64>) -> Metric<u64> {
 }
 
 pub(crate) fn repository(cwd: &Path) -> Result<PathBuf> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(cwd)
-        .output()
-        .context("git repository not found")?;
+    let output = vivarium_sys::run_bounded(
+        Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(cwd),
+        vivarium_sys::GIT_METADATA_TIMEOUT,
+    )?;
     if !output.status.success() {
         bail!("run this inside a git repository");
     }

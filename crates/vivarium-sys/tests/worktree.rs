@@ -70,6 +70,108 @@ fn git(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> String {
 }
 
 #[test]
+fn adopts_existing_deterministic_worktree_without_overwriting_files() {
+    let repo = Repo::new();
+    let agent = AgentId("adopt".into());
+    let paths = vec![".env".into()];
+    fs::write(repo.0.join(".env"), "original config").unwrap();
+    let path = worktree::create(&repo.0, &agent, &paths).unwrap();
+    fs::write(path.join(".env"), "agent config").unwrap();
+    fs::write(path.join("tracked"), "agent edit").unwrap();
+
+    assert_eq!(worktree::create(&repo.0, &agent, &paths).unwrap(), path);
+    assert_eq!(
+        fs::read_to_string(path.join(".env")).unwrap(),
+        "agent config"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("tracked")).unwrap(),
+        "agent edit"
+    );
+}
+
+#[test]
+fn recreates_missing_unregistered_worktree_from_existing_branch() {
+    let repo = Repo::new();
+    let agent = AgentId("branch-only".into());
+    let path = worktree::create(&repo.0, &agent, &[]).unwrap();
+    git(
+        &repo.0,
+        &["worktree", "remove", path.to_str().unwrap()],
+        None,
+    );
+    let branch = "refs/heads/vivarium/branch-only";
+    let tip = git(&repo.0, &["rev-parse", branch], None);
+
+    assert!(!path.exists());
+    assert_eq!(worktree::create(&repo.0, &agent, &[]).unwrap(), path);
+    assert_eq!(git(&path, &["symbolic-ref", "HEAD"], None), branch);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"], None), tip);
+    assert_eq!(fs::read_to_string(path.join("tracked")).unwrap(), "base\n");
+}
+
+#[test]
+fn rejects_existing_branch_checked_out_at_another_path() {
+    let repo = Repo::new();
+    let agent = AgentId("mismatch".into());
+    let other = repo.0.join("newline\npath");
+    git(
+        &repo.0,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vivarium/mismatch",
+            other.to_str().unwrap(),
+        ],
+        None,
+    );
+    let expected = repo.0.join(".vivarium/worktrees/mismatch");
+    let error = worktree::create(&repo.0, &agent, &[])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("conflicting Git registrations"), "{error}");
+    assert!(!expected.exists());
+    assert_eq!(
+        git(&other, &["symbolic-ref", "HEAD"], None),
+        "refs/heads/vivarium/mismatch"
+    );
+}
+
+#[test]
+fn rejects_existing_branch_at_a_different_tip() {
+    let repo = Repo::new();
+    let agent = AgentId("diverged".into());
+    git(&repo.0, &["branch", "vivarium/diverged"], None);
+    git(
+        &repo.0,
+        &["commit", "--allow-empty", "-m", "advance the base"],
+        None,
+    );
+    let error = worktree::create(&repo.0, &agent, &[])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("differs from the repository base"),
+        "{error}"
+    );
+    assert!(!repo.0.join(".vivarium/worktrees/diverged").exists());
+}
+
+#[test]
+fn preserves_registration_for_missing_worktree() {
+    let repo = Repo::new();
+    let agent = AgentId("missing".into());
+    let path = worktree::create(&repo.0, &agent, &[]).unwrap();
+    fs::remove_dir_all(&path).unwrap();
+    let args = ["worktree", "list", "--porcelain"];
+    let registered = git(&repo.0, &args, None);
+    assert!(worktree::create(&repo.0, &agent, &[]).is_err());
+    assert_eq!(git(&repo.0, &args, None), registered);
+    assert!(!path.exists());
+}
+
+#[test]
 fn checkpoint_preserves_staged_and_untracked_files_and_restore_snapshots_first() {
     let repo = Repo::new();
     let root = &repo.0;

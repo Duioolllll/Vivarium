@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context, Result};
 use vivarium_core::gate::{BuildCgroup, BuildUsage};
@@ -147,16 +147,9 @@ impl Backend for Linux {
 }
 
 pub fn doctor() -> Result<()> {
+    use vivarium_sys::{run_bounded, GIT_METADATA_TIMEOUT, TMUX_TIMEOUT};
+
     let (caps, admission_memory) = vivarium_sys::doctor::report();
-    let installed = |name| {
-        Command::new(name)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
     let tool = |available| {
         if available {
             "available"
@@ -164,16 +157,16 @@ pub fn doctor() -> Result<()> {
             "unavailable"
         }
     };
-    let tmux = Command::new("tmux")
-        .arg("-V")
-        .output()
+    let tmux =
+        run_bounded(Command::new("tmux").arg("-V"), TMUX_TIMEOUT).is_ok_and(|o| o.status.success());
+    let git = run_bounded(Command::new("git").arg("--version"), GIT_METADATA_TIMEOUT)
         .is_ok_and(|o| o.status.success());
-    let git = installed("git");
     let repo = git
-        && Command::new("git")
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .output()
-            .is_ok_and(|output| output.status.success() && output.stdout == b"true\n");
+        && run_bounded(
+            Command::new("git").args(["rev-parse", "--is-inside-work-tree"]),
+            GIT_METADATA_TIMEOUT,
+        )
+        .is_ok_and(|output| output.status.success() && output.stdout == b"true\n");
     println!("cgroup v2               {}", tool(caps.cgroup2));
     println!(
         "delegated (mem/pids/cpu/io) {}/{}/{}/{}",

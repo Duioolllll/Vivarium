@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
-use vivarium_core::{config::Config, AgentId};
+use vivarium_core::{
+    config::{AgentConfig, Config},
+    AgentId,
+};
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -53,7 +56,10 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     // SAFETY: geteuid takes no arguments and reads the effective uid.
     let euid = unsafe { libc::geteuid() };
     if !metadata.is_dir() || metadata.uid() != euid || metadata.mode() & 0o077 != 0 {
-        bail!("check permissions on private directory ({})", path.display());
+        bail!(
+            "check permissions on private directory ({})",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -87,12 +93,26 @@ pub fn matches_shim(path: &Path, argv: &[String]) -> Result<bool> {
     Ok(config.gate.build.matches(argv) || config.external.docker.reservation_bytes(argv).is_some())
 }
 
-pub(crate) fn install_shims(
-    root: &Path,
+pub(crate) fn prepare_command(
+    runtime: &Path,
+    worktree: &Path,
     agent: &AgentId,
-    cli: &Path,
     config: &Config,
-) -> Result<PathBuf> {
+    provider: &AgentConfig,
+) -> Result<(PathBuf, Vec<String>)> {
+    let cli = std::env::current_exe()?;
+    let shim_dir =
+        install_shims(runtime, agent, &cli, config).context("cannot install PATH shims")?;
+    let mut argv = vec![provider.cmd.clone()];
+    if provider.hooks.as_deref() == Some("codex-notify") {
+        let setting =
+            codex_notify(worktree, &cli, agent).context("cannot configure the Codex hook")?;
+        argv.extend(["-c".into(), setting]);
+    }
+    Ok((shim_dir, argv))
+}
+
+fn install_shims(root: &Path, agent: &AgentId, cli: &Path, config: &Config) -> Result<PathBuf> {
     let dir = shim_dir(root, agent)?;
     private_dir(&dir)?;
     let config_path = dir.join(".matches.toml");
@@ -191,7 +211,7 @@ fn text_path(path: &Path) -> Result<String> {
         .ok_or_else(|| anyhow!("path must be UTF-8"))
 }
 
-pub(crate) fn codex_notify(worktree: &Path, cli: &Path, agent: &AgentId) -> Result<String> {
+fn codex_notify(worktree: &Path, cli: &Path, agent: &AgentId) -> Result<String> {
     #[derive(Serialize)]
     struct Notify {
         notify: Vec<String>,

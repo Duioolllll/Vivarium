@@ -26,6 +26,7 @@ pub enum ConfigError {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub admission: AdmissionConfig,
+    pub scheduler: SchedulerConfig,
     pub pressure: PressureConfig,
     pub gate: GateConfig,
     pub external: ExternalConfig,
@@ -37,6 +38,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             admission: AdmissionConfig::default(),
+            scheduler: SchedulerConfig::default(),
             pressure: PressureConfig::default(),
             gate: GateConfig::default(),
             external: ExternalConfig::default(),
@@ -69,6 +71,19 @@ impl Default for AdmissionConfig {
             max_agents: 8,
             hard_limit_factor: 2.0,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SchedulerConfig {
+    /// Maximum concurrent lifecycle jobs (launch, stop, and checkpoints).
+    pub workers: usize,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self { workers: 4 }
     }
 }
 
@@ -282,6 +297,10 @@ impl Config {
                 "admission.default_estimate_mb",
             ),
             (admission.max_agents > 0, "admission.max_agents"),
+            (
+                (1..=16).contains(&self.scheduler.workers),
+                "scheduler.workers",
+            ),
             (
                 admission.hard_limit_factor.is_finite() && admission.hard_limit_factor >= 1.0,
                 "admission.hard_limit_factor",

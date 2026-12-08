@@ -339,12 +339,32 @@ fn delegated_lifecycle() {
     );
     recovered.register_ownership(record.clone()).unwrap();
 
+    let controls = recovered.pressure_controls(agent).unwrap();
+    assert_eq!(controls.memory_high, Metric::Value(Some(100 * MIB)));
+    assert_eq!(controls.cpu_weight, Metric::Value(50));
+    assert_eq!(controls.cpu_max, Metric::Value(Some((50_000, 100_000))));
+    assert_eq!(controls.children_frozen, Metric::Value((false, false)));
+    let controls = recovered.pressure_controls(agent).unwrap();
+    assert_eq!(controls.memory_high, Metric::Value(Some(100 * MIB)));
+    assert_eq!(controls.cpu_weight, Metric::Value(50));
+    assert_eq!(controls.cpu_max, Metric::Value(Some((50_000, 100_000))));
+    assert_eq!(controls.children_frozen, Metric::Value((false, false)));
+    assert!(
+        matches!(recovered.admission_usage(&record).unwrap(), Metric::Value(bytes) if bytes >= 40 * MIB)
+    );
+
     recovered.clear_cpu_max(agent).unwrap();
     assert_eq!(
         fs::read_to_string(group.join("cpu.max")).unwrap().trim(),
         "max 100000"
     );
     recovered.freeze_children(agent, true).unwrap();
+    let controls = recovered.pressure_controls(agent).unwrap();
+    assert_eq!(controls.children_frozen, Metric::Value((true, true)));
+    assert_eq!(controls.cpu_max, Metric::Value(None));
+    let controls = recovered.pressure_controls(agent).unwrap();
+    assert_eq!(controls.cpu_max, Metric::Value(None));
+    assert_eq!(controls.children_frozen, Metric::Value((true, true)));
     let freeze = fs::read_to_string(group.join("tasks/children/cgroup.events")).unwrap();
     assert!(freeze.contains("frozen 1"));
     assert!(procfs::evidence(detached.pid)
@@ -375,7 +395,15 @@ fn delegated_lifecycle() {
     if let Metric::Value(bytes) = room {
         if bytes >= 8 * MIB {
             let started = Instant::now();
-            let freed = recovered.reclaim(agent, 8 * MIB).unwrap();
+            let freed = match recovered.reclaim(agent, 8 * MIB) {
+                Ok(freed) => freed,
+                Err(PlatformError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    0
+                }
+                Err(err) => panic!("memory.reclaim failed: {err}"),
+            };
             println!(
                 "memory.reclaim requested {} bytes, freed {freed} bytes in {:?}",
                 8 * MIB,

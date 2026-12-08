@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 use vivarium_core::{AgentId, Metric, OwnershipRecord, Platform, PlatformError};
-use vivarium_daemon::{Backend, Launch, Paths};
+use vivarium_daemon::{Backend, Client, Launch, Paths};
 use vivarium_sys::{worktree, LinuxPlatform};
 
 pub struct Linux(LinuxPlatform);
@@ -11,7 +11,8 @@ pub struct Linux(LinuxPlatform);
 impl Linux {
     pub fn new(runtime: &Path) -> Result<Self> {
         Ok(Self(
-            LinuxPlatform::new(runtime.join("p")).context("cannot initialize the Linux platform")?,
+            LinuxPlatform::new(runtime.join("p"))
+                .context("cannot initialize the Linux platform")?,
         ))
     }
 }
@@ -102,6 +103,12 @@ impl Backend for Linux {
         Ok(self.0.set_io_weight(&record.agent, value)?)
     }
 
+    fn admission_usage(&self, record: &OwnershipRecord) -> Metric<u64> {
+        self.0
+            .admission_usage(record)
+            .unwrap_or(Metric::Unavailable)
+    }
+
     fn capture_pane(&self, record: &OwnershipRecord) -> Result<String> {
         Ok(self.0.capture_pane(record, 24)?)
     }
@@ -169,10 +176,20 @@ pub fn doctor() -> Result<()> {
         }
     );
     if let Ok(paths) = Paths::from_env() {
-        println!(
-            "daemon socket           {}",
-            tool(std::os::unix::net::UnixStream::connect(paths.socket).is_ok())
-        );
+        let client = Client::connect(&paths.socket);
+        println!("daemon socket           {}", tool(client.is_ok()));
+        if let Ok(mut client) = client {
+            #[derive(serde::Deserialize)]
+            struct Doctor {
+                #[serde(default)]
+                degraded_agents: Vec<AgentId>,
+            }
+            if let Ok(status) = client.call::<Doctor>("doctor", serde_json::json!({})) {
+                for id in status.degraded_agents {
+                    println!("agent {id}             delegated control degraded");
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -221,7 +221,7 @@ fn memory_psi(text: &str) -> Option<Psi> {
     psi.full.map(|_| psi)
 }
 
-fn number_required(path: &Path) -> Result<u64, PlatformError> {
+pub(crate) fn number_required(path: &Path) -> Result<u64, PlatformError> {
     read(path)?
         .trim()
         .parse()
@@ -234,11 +234,7 @@ pub(crate) fn reclaim(group: &Path, bytes: u64) -> Result<u64, PlatformError> {
     }
     let current = group.join("memory.current");
     let before = number_required(&current)?;
-    match write(&group.join("memory.reclaim"), bytes.to_string(), false) {
-        Ok(()) => {}
-        Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::WouldBlock => {}
-        Err(err) => return Err(err),
-    }
+    write(&group.join("memory.reclaim"), bytes.to_string(), false)?;
     Ok(before.saturating_sub(number_required(&current)?))
 }
 
@@ -322,7 +318,10 @@ pub(crate) fn apply_limits(group: &Path, limits: &Limits) -> Result<(), Platform
         if let Err(err) = result {
             for (path, _, memory, before) in changes[..=index].iter().rev() {
                 if let Err(rollback) = write(path, before, *memory) {
-                    return Err(other(format!("{err}; limit rollback failed: {rollback}")));
+                    return Err(PlatformError::LimitRollback {
+                        write: Box::new(err),
+                        rollback: Box::new(rollback),
+                    });
                 }
             }
             return Err(err);

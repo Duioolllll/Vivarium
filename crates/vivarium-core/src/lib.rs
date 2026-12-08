@@ -43,6 +43,7 @@ pub enum Priority {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AgentState {
     Queued,
+    Starting,
     Running,
     Gated,
     WaitingInput,
@@ -129,6 +130,17 @@ pub struct Limits {
     pub cpu_max: Option<(u64, u64)>,
 }
 
+/// Read-back of the controls used by the pressure policy.
+pub struct PressureControls {
+    pub page_size: u64,
+    pub memory_high: Metric<Option<u64>>,
+    pub cpu_weight: Metric<u32>,
+    pub cpu_max: Metric<Option<(u64, u64)>>,
+    pub io_weight: Metric<u32>,
+    /// Requested and effective freezer state, respectively.
+    pub children_frozen: Metric<(bool, bool)>,
+}
+
 /// Scheduler event, written as one JSONL line by `vivarium events --follow`.
 ///
 /// `{"ts":"2026-12-07T10:52:03+09:00","agent":"a3f2","type":"state","from":"Running",
@@ -150,6 +162,10 @@ pub struct Event {
     pub mem_mb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errno: Option<i32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -163,6 +179,12 @@ pub enum PlatformError {
         path: PathBuf,
         #[source]
         source: std::io::Error,
+    },
+    #[error("{write}; limit rollback failed: {rollback}")]
+    LimitRollback {
+        #[source]
+        write: Box<PlatformError>,
+        rollback: Box<PlatformError>,
     },
     #[error("{0}")]
     Other(String),
@@ -179,6 +201,7 @@ pub trait Platform: Send + Sync {
 
     fn create_agent_scope(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError>;
     fn usage(&self, agent: &AgentId) -> Result<CgroupUsage, PlatformError>;
+    fn pressure_controls(&self, agent: &AgentId) -> Result<PressureControls, PlatformError>;
     fn set_limits(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError>;
     /// memory.reclaim; returns bytes actually freed. Callers only use it when swap has room.
     fn reclaim(&self, agent: &AgentId, bytes: u64) -> Result<u64, PlatformError>;
@@ -186,7 +209,11 @@ pub trait Platform: Send + Sync {
     fn freeze_children(&self, agent: &AgentId, frozen: bool) -> Result<(), PlatformError>;
     /// graceful -> grace -> SIGTERM -> recheck -> cgroup.kill -> recheck.
     /// Returns the number of descendants left (must be 0).
-    fn terminate(&self, agent: &AgentId, grace: std::time::Duration) -> Result<usize, PlatformError>;
+    fn terminate(
+        &self,
+        agent: &AgentId,
+        grace: std::time::Duration,
+    ) -> Result<usize, PlatformError>;
 }
 
 /// The daemon's SQLite record for one agent: leg (a) of the triple ownership match.

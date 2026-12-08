@@ -30,7 +30,7 @@ pub(crate) struct Throttle {
     pub cpu_freeze: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StopIntent {
     pub state: AgentState,
     pub reason: String,
@@ -74,6 +74,74 @@ impl Store {
              );",
         )?;
         Ok(Self(db))
+    }
+
+    pub fn connect(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        Ok(Self(db))
+    }
+
+    pub fn agent(&self, id: &AgentId) -> Result<Agent> {
+        let record: String =
+            self.0
+                .query_row("SELECT record FROM agents WHERE id = ?1", [&id.0], |row| {
+                    row.get(0)
+                })?;
+        Ok(serde_json::from_str(&record)?)
+    }
+
+    // State and stop intent belong to the scheduler. Publish only launch
+    // evidence, so a concurrent stop intent survives either write order.
+    pub fn prepare_launch(
+        &self,
+        id: &AgentId,
+        worktree: &Path,
+        record: Option<&OwnershipRecord>,
+    ) -> Result<()> {
+        let count = self.0.execute(
+            "UPDATE agents SET record = json_set(record, '$.worktree', json(?2),
+                 '$.ownership', json(?3), '$.reason', ?4)
+             WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
+            params![
+                id.0,
+                serde_json::to_string(worktree)?,
+                serde_json::to_string(&record)?,
+                if record.is_some() {
+                    "launch_prepared"
+                } else {
+                    "launching"
+                }
+            ],
+        )?;
+        anyhow::ensure!(count == 1, "agent is no longer starting");
+        Ok(())
+    }
+
+    pub fn cancel_launch(&self, id: &AgentId, intent: &StopIntent) -> Result<()> {
+        let count = self.0.execute(
+            "UPDATE agents SET record = json_set(record, '$.stop_intent', json(?2))
+             WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
+            params![id.0, serde_json::to_string(intent)?],
+        )?;
+        anyhow::ensure!(count == 1, "agent is no longer starting");
+        Ok(())
+    }
+
+    pub fn event(&self, event: &Event) -> Result<i64> {
+        self.0.execute(
+            "INSERT INTO events (json) VALUES (?1)",
+            [serde_json::to_string(event)?],
+        )?;
+        Ok(self.0.last_insert_rowid())
+    }
+
+    pub fn update_event_count(&self, seq: i64, count: u64) -> Result<()> {
+        self.0.execute(
+            "UPDATE events SET json = json_set(json, '$.count', ?2) WHERE seq = ?1",
+            params![seq, count],
+        )?;
+        Ok(())
     }
 
     pub fn agents(&self) -> Result<Vec<Agent>> {

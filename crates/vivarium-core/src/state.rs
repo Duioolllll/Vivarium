@@ -24,7 +24,8 @@ impl AgentState {
     pub fn can_transition_to(self, next: Self) -> bool {
         self == next
             || match self {
-                Queued | Evicted => matches!(next, Running | Error | Done),
+                Queued | Evicted => matches!(next, Starting | Running | Error | Done),
+                Starting => matches!(next, Queued | Running | Error | Done),
                 Running | Gated | WaitingInput | Idle | Throttled => {
                     next.treatment().has_live_scope || matches!(next, Evicted | Error | Done)
                 }
@@ -42,7 +43,7 @@ impl AgentState {
             prefer_eviction: matches!(self, Idle | WaitingInput),
             may_freeze_main: matches!(self, Idle | WaitingInput),
             releases_throttle_on_recovery: self == Throttled,
-            requires_recovery: self == Error,
+            requires_recovery: matches!(self, Starting | Error),
             preserve_worktree: matches!(self, Evicted | Done),
         }
     }

@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use vivarium_core::{
     AgentId, Capabilities, CgroupUsage, HostMemory, Limits, Metric, OwnershipRecord, Platform,
-    PlatformError, Psi, PsiResource,
+    PlatformError, PressureControls, Psi, PsiResource,
 };
 
 use crate::ownership::{self, refused, OrphanReport, Scope, Slot};
@@ -104,7 +104,7 @@ impl LinuxPlatform {
     }
 
     pub fn agent_exited(&self, record: &OwnershipRecord) -> Result<bool, PlatformError> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(&record.agent)?;
         self.agent_exited_locked(record)
     }
 
@@ -164,7 +164,7 @@ impl LinuxPlatform {
 
     /// Exit status if the pane observed the workload finish and reaped its children.
     pub fn agent_exit_code(&self, record: &OwnershipRecord) -> Result<Metric<i32>, PlatformError> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(&record.agent)?;
         if !self.agent_exited_locked(record)? {
             return Ok(Metric::Unavailable);
         }
@@ -197,7 +197,7 @@ impl LinuxPlatform {
     }
 
     /// Run a database registration callback with the validated record before
-    /// releasing the pane. The callback runs under the platform's runtime lock.
+    /// releasing the pane. The callback runs under the per-agent runtime lock.
     /// It may use read-only checks such as `check_ownership` that do not acquire
     /// the lock.
     pub fn launch_agent_with_registration(
@@ -209,7 +209,7 @@ impl LinuxPlatform {
         limits: &Limits,
         register: impl FnOnce(&OwnershipRecord) -> Result<(), PlatformError>,
     ) -> Result<OwnershipRecord, PlatformError> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(agent)?;
         if argv.first().map_or(true, String::is_empty) {
             return Err(other("empty workload command"));
         }
@@ -325,7 +325,6 @@ impl LinuxPlatform {
     }
 
     pub fn audit(&self, records: &[OwnershipRecord]) -> Result<OrphanReport, PlatformError> {
-        let _guard = self.lock()?;
         let mut report = OrphanReport::default();
         let mut registered_members = BTreeMap::new();
         let ids: BTreeSet<_> = records.iter().map(|record| &record.agent).collect();
@@ -408,7 +407,7 @@ impl LinuxPlatform {
     /// Remove a stale socket after read-only evidence confirms the agent exited.
     /// Keep the launch receipt so exit status and orphan checks remain available.
     pub fn release_exited(&self, record: &OwnershipRecord) -> Result<(), PlatformError> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(&record.agent)?;
         let dir = self.slot_dir(&record.agent)?;
         let slot = load_owned(&dir, &record.agent)?;
         if !ownership::agent_exited(&dir, &slot, record)? {
@@ -448,6 +447,24 @@ impl LinuxPlatform {
             }
             Ok(())
         })
+    }
+
+    /// Lightweight, read-only accounting for admission between monitor samples.
+    /// Validate the receipt, pane identity and pinned cgroup before crediting bytes.
+    pub fn admission_usage(&self, record: &OwnershipRecord) -> Result<Metric<u64>, PlatformError> {
+        let dir = self.slot_dir(&record.agent)?;
+        let slot = load_owned(&dir, &record.agent)?;
+        ownership::record_matches(&dir, &slot, record)?;
+        if slot.boot_id != ownership::boot_id()? || !ownership::root_live(record)? {
+            return Ok(Metric::Unavailable);
+        }
+        let Some(scope) = slot.scope else {
+            return Ok(Metric::Unavailable);
+        };
+        let group = cgroup::Dir::open(&scope.group, scope.inode)?;
+        Ok(Metric::Value(cgroup::number_required(
+            &group.path().join("memory.current"),
+        )?))
     }
 
     pub fn swap_room(&self, agent: &AgentId) -> Metric<u64> {
@@ -632,8 +649,8 @@ impl LinuxPlatform {
         Ok(self.state.join(tmux::session(agent)))
     }
 
-    fn lock(&self) -> Result<File, PlatformError> {
-        lock(&self.state.join("platform.lock"))
+    fn lock(&self, agent: &AgentId) -> Result<File, PlatformError> {
+        lock(&self.slot_dir(agent)?.with_extension("lock"))
     }
 
     fn verified(&self, agent: &AgentId) -> Result<(PathBuf, Slot, Members), PlatformError> {
@@ -655,13 +672,12 @@ impl LinuxPlatform {
         agent: &AgentId,
         operation: impl FnOnce(&Path) -> Result<T, PlatformError>,
     ) -> Result<T, PlatformError> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(agent)?;
         let (_, slot, _) = self.verified(agent)?;
         let scope = slot
             .scope
             .ok_or_else(|| unavailable("delegated agent cgroup"))?;
-        let group =
-            cgroup::Dir::open(&scope.group, scope.inode).map_err(|err| refused(agent, err))?;
+        let group = cgroup::Dir::open(&scope.group, scope.inode)?;
         operation(&group.path())
     }
 }
@@ -720,7 +736,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn create_agent_scope(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(agent)?;
         self.prepare(agent, &self.slot_dir(agent)?, limits)
             .map(|_| ())
     }
@@ -735,6 +751,76 @@ impl Platform for LinuxPlatform {
         }
     }
 
+    fn pressure_controls(&self, agent: &AgentId) -> Result<PressureControls, PlatformError> {
+        let _guard = self.lock(agent)?;
+        let (_, slot, _) = self.verified(agent)?;
+        let scope = slot
+            .scope
+            .ok_or_else(|| unavailable("delegated agent cgroup"))?;
+        let group = cgroup::Dir::open(&scope.group, scope.inode)?;
+        let group = group.path();
+        let read = |file: &str| cgroup::read(&group.join(file));
+        let memory_high = if self.capabilities.delegated_memory {
+            let text = read("memory.high")?;
+            Metric::Value(match text.trim() {
+                "max" => None,
+                bytes => Some(bytes.parse().map_err(other)?),
+            })
+        } else {
+            Metric::Unavailable
+        };
+        let (cpu_weight, cpu_max) = if self.capabilities.delegated_cpu {
+            let weight = read("cpu.weight")?;
+            let quota = read("cpu.max")?;
+            let (quota, period) = quota
+                .trim()
+                .split_once(' ')
+                .ok_or_else(|| other("invalid cpu.max"))?;
+            let period = period.parse().map_err(other)?;
+            (
+                Metric::Value(weight.trim().parse().map_err(other)?),
+                Metric::Value(if quota == "max" {
+                    None
+                } else {
+                    Some((quota.parse().map_err(other)?, period))
+                }),
+            )
+        } else {
+            (Metric::Unavailable, Metric::Unavailable)
+        };
+        let io_weight = if self.capabilities.delegated_io {
+            let text = read("io.weight")?;
+            let weight = text
+                .lines()
+                .find_map(|line| line.strip_prefix("default "))
+                .ok_or_else(|| other("invalid io.weight"))?;
+            Metric::Value(weight.parse().map_err(other)?)
+        } else {
+            Metric::Unavailable
+        };
+        let children_frozen = if self.capabilities.cgroup_freeze {
+            let dir = cgroup::Dir::open(&scope.group.join(cgroup::CHILDREN), scope.children_inode)?;
+            let path = dir.path();
+            let requested = cgroup::read(&path.join("cgroup.freeze"))?;
+            let requested = match requested.trim() {
+                "0" => false,
+                "1" => true,
+                _ => return Err(other("invalid cgroup.freeze")),
+            };
+            Metric::Value((requested, cgroup::event(&path, "frozen")? == 1))
+        } else {
+            Metric::Unavailable
+        };
+        Ok(PressureControls {
+            page_size: cgroup::procfs_page_size()?,
+            memory_high,
+            cpu_weight,
+            cpu_max,
+            io_weight,
+            children_frozen,
+        })
+    }
+
     fn set_limits(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError> {
         self.control_group(agent, |group| cgroup::apply_limits(group, limits))
     }
@@ -744,14 +830,14 @@ impl Platform for LinuxPlatform {
     }
 
     fn freeze_children(&self, agent: &AgentId, frozen: bool) -> Result<(), PlatformError> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(agent)?;
         let (dir, slot, mut members) = self.verified(agent)?;
         let scope = slot
             .scope
             .as_ref()
             .ok_or_else(|| unavailable("child cgroup freezer"))?;
-        let children = cgroup::Dir::open(&scope.group.join(cgroup::CHILDREN), scope.children_inode)
-            .map_err(|err| refused(agent, err))?;
+        let children =
+            cgroup::Dir::open(&scope.group.join(cgroup::CHILDREN), scope.children_inode)?;
         if !frozen {
             return cgroup::freeze(&children.path(), false);
         }
@@ -805,7 +891,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn terminate(&self, agent: &AgentId, grace: Duration) -> Result<usize, PlatformError> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(agent)?;
         let (dir, slot, mut members) = self.verified(agent)?;
         // Frozen children cannot handle SIGINT/SIGTERM. Thaw them so the graceful
         // steps have a chance; cgroup.kill still covers a failed thaw.

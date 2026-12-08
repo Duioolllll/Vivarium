@@ -27,7 +27,7 @@ impl<B: Backend> Engine<B> {
         observation.hook = Some(now);
     }
 
-    pub(super) fn detect(&mut self, agent: &mut Agent) -> Result<()> {
+    pub(super) fn detect(&mut self, agent: &mut Agent, pane: Option<String>) -> Result<()> {
         if !matches!(
             agent.state,
             AgentState::Running | AgentState::WaitingInput | AgentState::Idle
@@ -42,8 +42,6 @@ impl<B: Backend> Engine<B> {
         {
             return Ok(());
         }
-        let record = agent.ownership.as_ref().context("no run record")?;
-        let pane = self.backend.capture_pane(record).ok();
         let cpu = self
             .metrics
             .get(&agent.id)

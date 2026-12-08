@@ -237,9 +237,16 @@ impl Draft {
     fn policy_stamp(&self) -> String {
         let admission = self.config.admission;
         format!(
-            "# Vivarium init {} ({} bytes RAM, {} cores, {} bytes per agent, {} MB minimum headroom)\n",
-            self.policy.label(), self.machine.total, self.machine.cores, admission.estimate_bytes(None),
-            if admission.dynamic_headroom { admission.headroom_min_mb } else { 0 },
+            "# Vivarium init {} ({} MiB RAM, {} cores, {} MiB per agent, {} MB minimum headroom)\n",
+            self.policy.label(),
+            self.machine.total / (1024 * 1024),
+            self.machine.cores,
+            admission.estimate_bytes(None) / (1024 * 1024),
+            if admission.dynamic_headroom {
+                admission.headroom_min_mb
+            } else {
+                0
+            },
         )
     }
 

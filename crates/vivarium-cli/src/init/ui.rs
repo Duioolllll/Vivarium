@@ -662,14 +662,12 @@ fn session(draft: Draft, manager: &Systemd, manager_available: bool) -> Result<(
             }
             Effect::Finish => return Ok((0, finish(&wizard))),
             Effect::Start => {
-                terminal.draw(|frame| {
-                    wrapped(
-                        frame,
-                        "Starting the daemon and checking it with vivarium doctor…",
-                        frame.area(),
-                    )
-                })?;
-                let result = start(manager, || cancel_start(&mut terminal));
+                let terminal = std::cell::RefCell::new(&mut terminal);
+                let result = start(
+                    manager,
+                    |original| confirm_unit(&mut terminal.borrow_mut(), original),
+                    || cancel_start(&mut terminal.borrow_mut()),
+                );
                 let mut message = wizard.saved.take().unwrap_or_default();
                 match result {
                     Ok(report) => {
@@ -691,6 +689,58 @@ fn finish(wizard: &Wizard) -> String {
     } else {
         format!("{message}\n{}", service::MANUAL)
     }
+}
+
+fn confirm_unit(terminal: &mut Tui, original: &str) -> Result<bool> {
+    let diff = unit_diff(original);
+    let mut scroll = 0u16;
+    let mut column = 0u16;
+    loop {
+        terminal.draw(|frame| {
+            let [diff_area, prompt] = Layout::vertical([Constraint::Min(1), Constraint::Length(3)])
+                .areas(frame.area());
+            frame.render_widget(Paragraph::new(diff.as_str()).scroll((scroll, column)), diff_area);
+            wrapped(
+                frame,
+                "Replace the existing vivarium.service and save a backup? [y/N]\n↑/↓ ←/→ scroll   q cancel setup",
+                prompt,
+            );
+        })?;
+        let Some(key) = keypress()? else { continue };
+        if control_c(key) || key.code == KeyCode::Char('q') {
+            bail!("daemon setup cancelled");
+        }
+        match key.code {
+            KeyCode::Char('y' | 'Y') => return Ok(true),
+            KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::Esc => return Ok(false),
+            KeyCode::Up => scroll = scroll.saturating_sub(1),
+            KeyCode::Down => scroll = scroll.saturating_add(1),
+            KeyCode::Left => column = column.saturating_sub(1),
+            KeyCode::Right => column = column.saturating_add(1),
+            _ => {}
+        }
+    }
+}
+
+fn unit_diff(original: &str) -> String {
+    let mut diff = String::from("--- Existing vivarium.service\n+++ Bundled vivarium.service\n");
+    for (marker, unit) in [('-', original), ('+', service::UNIT_TEXT)] {
+        for line in unit.lines() {
+            diff.push(marker);
+            for character in line.chars() {
+                if character.is_control() {
+                    diff.extend(character.escape_default());
+                } else {
+                    diff.push(character);
+                }
+            }
+            diff.push('\n');
+        }
+        if !unit.ends_with('\n') {
+            diff.push_str("\\ No newline at end of file\n");
+        }
+    }
+    diff
 }
 
 fn cancel_start(terminal: &mut Tui) -> Result<bool> {

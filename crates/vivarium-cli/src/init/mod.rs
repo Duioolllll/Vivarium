@@ -47,6 +47,9 @@ pub(crate) struct Args {
     /// Start the daemon via the systemd user manager after saving
     #[arg(long)]
     start_daemon: bool,
+    /// Authorize replacing a custom systemd user unit in non-interactive mode
+    #[arg(long, requires = "start_daemon")]
+    replace_unit: bool,
 }
 
 pub(crate) fn run(args: Args) -> Result<i32> {
@@ -94,7 +97,11 @@ pub(crate) fn run(args: Args) -> Result<i32> {
         flag::register(SIGTERM, Arc::clone(&cancelled))?;
         println!(
             "{}",
-            start(&manager, || Ok(cancelled.load(Ordering::Relaxed)))?
+            start(
+                &manager,
+                |_| Ok(args.replace_unit),
+                || Ok(cancelled.load(Ordering::Relaxed)),
+            )?
         );
     } else if draft.system.doctor.socket != Some(true) {
         println!("{}", service::MANUAL);
@@ -102,8 +109,12 @@ pub(crate) fn run(args: Args) -> Result<i32> {
     Ok(0)
 }
 
-fn start(manager: &Systemd, cancelled: impl FnOnce() -> Result<bool>) -> Result<String> {
-    let result = service::start(manager, || {
+fn start(
+    manager: &Systemd,
+    confirm_replace: impl FnOnce(&str) -> Result<bool>,
+    cancelled: impl FnOnce() -> Result<bool>,
+) -> Result<String> {
+    let result = service::start(manager, confirm_replace, || {
         let paths = vivarium_daemon::Paths::from_env()?;
         let stream = service::await_socket(&paths.socket);
         let report = stream.map(|stream| doctor_report(DoctorProbe::VerifyDaemon(stream)));
@@ -117,14 +128,22 @@ fn start(manager: &Systemd, cancelled: impl FnOnce() -> Result<bool>) -> Result<
         Ok(report)
     })
     .map_err(|error| anyhow::anyhow!("the config was saved, but daemon setup failed. {error:#}"))?;
-    let (message, report): (&str, DoctorReport) = match result {
+    let (message, report, backup): (&str, DoctorReport, _) = match result {
         service::Start::Manual => return Ok(service::MANUAL.into()),
-        service::Start::AlreadyRunning(report) => ("The daemon is already running.", report),
-        service::Start::Managed(report) => {
-            ("The systemd user service is enabled and running.", report)
-        }
+        service::Start::AlreadyRunning(report) => ("The daemon is already running.", report, None),
+        service::Start::Managed { report, backup } => (
+            "The systemd user service is enabled and running.",
+            report,
+            backup,
+        ),
     };
     let mut output = format!("{message}\n{report}");
+    if let Some(backup) = backup {
+        output.push_str(&format!(
+            "User unit backup saved to {}.\n",
+            backup.display()
+        ));
+    }
     if !report.caps.delegated_memory {
         output.push_str(
             "Without cgroup delegation, Vivarium uses process groups without memory.max.\n",

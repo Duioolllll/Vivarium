@@ -254,3 +254,88 @@ fn find_backup(path: &Path) -> PathBuf {
         })
         .expect("expected UTC backup")
 }
+
+#[test]
+fn noninteractive_init_and_config_reject_fifos_and_symlinks() {
+    use rustix::fs::{mkfifoat, Mode, CWD};
+    use std::os::unix::fs::symlink;
+
+    let home = Home::new();
+    let path = home.config();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+    for args in [&["config"][..], &["init", "--policy", "balanced", "--yes"]] {
+        let output = timed(&mut home.command(args));
+        assert!(!output.status.success(), "{output:?}");
+        assert!(text(&output.stderr).contains("not a regular file"));
+    }
+
+    fs::remove_file(&path).unwrap();
+    let real = home.0.path().join("elsewhere.toml");
+    fs::write(&real, "[admission]\nmax_agents = 2\n").unwrap();
+    symlink(&real, &path).unwrap();
+    for args in [&["config"][..], &["init", "--policy", "balanced", "--yes"]] {
+        let output = timed(&mut home.command(args));
+        assert!(!output.status.success(), "{output:?}");
+        assert!(text(&output.stderr).contains("could not read"));
+    }
+    assert!(path.symlink_metadata().unwrap().is_symlink());
+    assert_eq!(
+        fs::read_to_string(real).unwrap(),
+        "[admission]\nmax_agents = 2\n"
+    );
+}
+
+#[test]
+fn accepts_a_user_owned_config_home_symlink() {
+    let home = Home::new();
+    let real = home.0.path().join("real-config-home");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, home.0.path().join("config")).unwrap();
+    let output = timed(&mut home.command(&["init", "--policy", "balanced", "--yes"]));
+    assert!(output.status.success(), "{output:?}");
+    assert!(real.join("vivarium/vivarium.toml").is_file());
+}
+
+#[test]
+fn noninteractive_systemd_replacement_requires_the_separate_flag() {
+    let home = Home::new();
+    let runtime = home.0.path().join("runtime/systemd");
+    fs::create_dir(&runtime).unwrap();
+    fs::write(runtime.join("private"), "").unwrap();
+    let config = home.0.path().join("config/systemd/user");
+    fs::create_dir_all(&config).unwrap();
+    let unit = config.join("vivarium.service");
+    let custom = "[Service]\nExecStart=/custom/daemon\n";
+    fs::write(&unit, custom).unwrap();
+    home.script(
+        "systemctl",
+        r#"
+case "$*" in
+    *is-system-running*) printf 'running\n' ;;
+    *LoadState,UnitFileState,ActiveState*) printf 'LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n' ;;
+    *'enable --now'*) /bin/cp "$XDG_CONFIG_HOME/systemd/user/vivarium.service" "$HOME/unit-at-start"; exit 1 ;;
+esac
+"#,
+    );
+    for replace in [false, true] {
+        let mut command =
+            home.command(&["init", "--policy", "balanced", "--yes", "--start-daemon"]);
+        if replace {
+            command.arg("--replace-unit");
+        }
+        let output = timed(&mut command);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            text(&output.stderr).contains("systemctl --user enable failed"),
+            "{output:?}"
+        );
+        let at_start = fs::read_to_string(home.0.path().join("unit-at-start")).unwrap();
+        if replace {
+            assert_eq!(at_start, include_str!("../systemd/vivarium.service"));
+        } else {
+            assert_eq!(at_start, custom);
+        }
+        assert_eq!(fs::read_to_string(&unit).unwrap(), custom);
+    }
+}

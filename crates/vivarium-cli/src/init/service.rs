@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -11,7 +10,7 @@ use super::save;
 use crate::linux::{connect_daemon, PROBE_TIMEOUT};
 
 const UNIT: &str = "vivarium.service";
-const UNIT_TEXT: &str = include_str!("../../systemd/vivarium.service");
+pub(super) const UNIT_TEXT: &str = include_str!("../../systemd/vivarium.service");
 
 pub(super) const MANUAL: &str =
     "Start the daemon manually with `vivarium daemon` in a terminal or tmux.\n\
@@ -149,51 +148,68 @@ pub(super) fn available(manager: &Systemd) -> bool {
 pub(super) enum Start<T> {
     Manual,
     AlreadyRunning(T),
-    Managed(T),
+    Managed { report: T, backup: Option<PathBuf> },
 }
 
-pub(super) fn start<T>(manager: &Systemd, verify: impl FnOnce() -> Result<T>) -> Result<Start<T>> {
+pub(super) fn start<T>(
+    manager: &Systemd,
+    confirm_replace: impl FnOnce(&str) -> Result<bool>,
+    verify: impl FnOnce() -> Result<T>,
+) -> Result<Start<T>> {
     let dir = save::config_dir()?;
     let socket = manager
         .runtime
         .as_ref()
         .map(|runtime| runtime.join("vivarium.sock"));
-    let lock = File::open(&dir).context("cannot open the config directory")?;
+    let lock = save::open_directory(&dir, false).context("cannot open the config directory")?;
     save::lock(&lock)?;
     let running = socket
         .as_deref()
         .is_some_and(|path| connect_daemon(path).is_ok());
     let path = dir.join("systemd/user").join(UNIT);
-    configure(manager, &path, running, verify)
+    configure(manager, &path, running, confirm_replace, verify)
 }
 
 fn configure<T>(
     manager: &impl ServiceManager,
     path: &Path,
     socket_running: bool,
+    confirm_replace: impl FnOnce(&str) -> Result<bool>,
     verify: impl FnOnce() -> Result<T>,
 ) -> Result<Start<T>> {
     if !manager.available() {
         return Ok(Start::Manual);
     }
-    let state = manager.state()?;
+    let mut state = manager.state()?;
     if socket_running && !state.active {
         return Ok(Start::AlreadyRunning(verify()?));
     }
-    let original = save::read_optional(path)?;
+    let unit = save::Target::open(path, true)?.context("cannot open the user unit directory")?;
+    let original = unit.read()?;
+    let contents = original.as_ref().map(|snapshot| snapshot.contents.as_str());
+    let replace = match contents {
+        Some(UNIT_TEXT) => false,
+        Some(custom) => {
+            let confirmed = confirm_replace(custom)?;
+            state = manager.state()?;
+            confirmed
+        }
+        None => true,
+    };
+    if !unit.is_visible() || !unit.matches(original.as_ref()) {
+        bail!("the user unit changed during setup");
+    }
     let mut changes = Changes {
         manager,
-        path,
-        original,
-        installed: false,
+        unit: &unit,
+        original: original.as_ref(),
+        installed: None,
         enabled: false,
         started: false,
     };
     let apply = (|| {
-        if changes.original.as_deref() != Some(UNIT_TEXT) {
-            save::unit(path, changes.original.as_deref(), UNIT_TEXT)
-                .context("cannot install the user unit")?;
-            changes.installed = true;
+        if replace {
+            changes.installed = unit.install(contents, UNIT_TEXT)?;
             manager.execute(Action::Reload)?;
         }
         let action = match (state.enabled, state.active) {
@@ -211,10 +227,10 @@ fn configure<T>(
         verify()
     })();
     match apply {
-        Ok(result) => {
-            changes.commit();
-            Ok(Start::Managed(result))
-        }
+        Ok(result) => Ok(Start::Managed {
+            report: result,
+            backup: changes.commit(),
+        }),
         Err(error) => match changes.restore() {
             Ok(()) => Err(error),
             Err(rollback) => Err(anyhow!("{error:#}. Service rollback failed: {rollback:#}")),
@@ -224,39 +240,55 @@ fn configure<T>(
 
 struct Changes<'a, M: ServiceManager> {
     manager: &'a M,
-    path: &'a Path,
-    original: Option<String>,
-    installed: bool,
+    unit: &'a save::Target<'a>,
+    original: Option<&'a save::Snapshot>,
+    installed: Option<save::Installed<'a>>,
     enabled: bool,
     started: bool,
 }
 
 impl<M: ServiceManager> Changes<'_, M> {
-    fn commit(&mut self) {
+    fn commit(&mut self) -> Option<PathBuf> {
         self.started = false;
         self.enabled = false;
-        self.installed = false;
+        self.installed.take().and_then(save::Installed::backup_path)
     }
 
     fn restore(&mut self) -> Result<()> {
+        let started = std::mem::take(&mut self.started);
+        let enabled = std::mem::take(&mut self.enabled);
+        let mut installed = self.installed.take();
+        if installed.is_none() && !started && !enabled {
+            return Ok(());
+        }
+        let same_unit = installed.as_ref().map_or_else(
+            || self.unit.matches(self.original),
+            save::Installed::still_installed,
+        );
+        if !same_unit || !self.unit.is_visible() {
+            if let Some(unit) = &mut installed {
+                unit.keep_backup();
+            }
+            bail!("the installed unit changed during setup");
+        }
         let mut failures = Vec::new();
         let mut record = |result: Result<()>| {
             if let Err(error) = result {
                 failures.push(format!("{error:#}"));
             }
         };
-        if std::mem::take(&mut self.started) {
+        if started {
             record(self.manager.execute(Action::Stop));
         }
-        if std::mem::take(&mut self.enabled) {
+        if enabled {
             record(self.manager.execute(Action::Disable));
         }
-        if std::mem::take(&mut self.installed) {
-            record(match &self.original {
-                Some(original) => save::unit(self.path, Some(UNIT_TEXT), original),
-                None => save::sync_remove(self.path),
-            });
-            record(self.manager.execute(Action::Reload));
+        if let Some(unit) = &mut installed {
+            match unit.rollback() {
+                Ok(true) => record(self.manager.execute(Action::Reload)),
+                Ok(false) => record(Err(anyhow!("the installed unit changed during rollback"))),
+                Err(error) => record(Err(error)),
+            }
         }
         if !failures.is_empty() {
             bail!("{}", failures.join(". "));
@@ -366,7 +398,14 @@ mod tests {
         save::config(&config, None, "").unwrap();
         let fake = Fake::default();
         let path = dir.path().join(UNIT);
-        let result = configure::<()>(&fake, &path, false, || panic!("unexpected probe")).unwrap();
+        let result = configure::<()>(
+            &fake,
+            &path,
+            false,
+            |_| Ok(false),
+            || panic!("unexpected probe"),
+        )
+        .unwrap();
         assert!(matches!(result, Start::Manual));
         assert!(MANUAL.contains("vivarium daemon") && MANUAL.contains("memory.max"));
         assert!(config.is_file());
@@ -385,7 +424,14 @@ mod tests {
                 fail_on_start,
                 ..Default::default()
             };
-            assert!(configure::<()>(&fake, &path, false, || bail!("verification failed")).is_err());
+            assert!(configure::<()>(
+                &fake,
+                &path,
+                false,
+                |_| Ok(true),
+                || bail!("verification failed")
+            )
+            .is_err());
             assert_eq!(fake.state.get(), State::default());
             assert_eq!(fs::read_to_string(path).unwrap(), "old unit");
             assert_eq!(
@@ -402,6 +448,115 @@ mod tests {
     }
 
     #[test]
+    fn custom_unit_is_kept_by_default_and_backed_up_on_explicit_replacement() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(UNIT);
+        let custom = "[Service]\nExecStart=/custom/vivarium daemon\n";
+        fs::write(&path, custom).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        let fake = Fake {
+            available: true,
+            ..Default::default()
+        };
+        let kept = configure(
+            &fake,
+            &path,
+            false,
+            |current| {
+                assert_eq!(current, custom);
+                Ok(false)
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(matches!(kept, Start::Managed { backup: None, .. }));
+        assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(*fake.actions.borrow(), [Action::EnableAndStart]);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let replaced = configure(
+            &fake,
+            &path,
+            true,
+            |current| {
+                assert_eq!(current, custom);
+                Ok(true)
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        let Start::Managed {
+            backup: Some(backup),
+            ..
+        } = replaced
+        else {
+            panic!("expected a backup");
+        };
+        assert_eq!(fs::read_to_string(&path).unwrap(), UNIT_TEXT);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), custom);
+        for file in [&path, &backup] {
+            assert_eq!(
+                fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_leaves_a_concurrent_unit_replacement_or_edit_alone() {
+        for (replace_inode, contents) in [(true, UNIT_TEXT), (false, "concurrent content")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(UNIT);
+            let original = "custom unit";
+            fs::write(&path, original).unwrap();
+            let fake = Fake {
+                available: true,
+                ..Default::default()
+            };
+            let result = configure::<()>(
+                &fake,
+                &path,
+                false,
+                |_| Ok(true),
+                || {
+                    if replace_inode {
+                        let replacement = dir.path().join("replacement");
+                        fs::write(&replacement, contents)?;
+                        fs::rename(replacement, &path)?;
+                    } else {
+                        fs::write(&path, contents)?;
+                    }
+                    bail!("verification failed");
+                },
+            );
+            assert!(result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("installed unit changed"));
+            assert_eq!(fs::read_to_string(path).unwrap(), contents);
+            assert_eq!(
+                *fake.actions.borrow(),
+                [Action::Reload, Action::EnableAndStart]
+            );
+            let backup = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|file| {
+                    file.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("vivarium.service.bak-")
+                })
+                .unwrap();
+            assert_eq!(fs::read_to_string(backup).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn active_daemon_is_never_stopped_and_second_run_is_a_no_op() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(UNIT);
@@ -414,15 +569,22 @@ mod tests {
             state: Cell::new(prior),
             ..Default::default()
         };
-        assert!(configure::<()>(&fake, &path, true, || bail!("verification failed")).is_err());
+        assert!(configure::<()>(
+            &fake,
+            &path,
+            true,
+            |_| Ok(false),
+            || bail!("verification failed")
+        )
+        .is_err());
         assert_eq!(fake.state.get(), prior);
         assert!(!path.exists());
         assert!(!fake.actions.borrow().contains(&Action::Stop));
 
-        configure(&fake, &path, true, || Ok(())).unwrap();
+        configure(&fake, &path, true, |_| Ok(false), || Ok(())).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), UNIT_TEXT);
         fake.actions.borrow_mut().clear();
-        configure(&fake, &path, true, || Ok(())).unwrap();
+        configure(&fake, &path, true, |_| Ok(false), || Ok(())).unwrap();
         assert!(fake.actions.borrow().is_empty());
     }
 
@@ -435,7 +597,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            configure(&fake, &path, true, || Ok(())).unwrap(),
+            configure(&fake, &path, true, |_| Ok(false), || Ok(())).unwrap(),
             Start::AlreadyRunning(())
         ));
         assert!(!path.exists());

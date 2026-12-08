@@ -397,7 +397,7 @@ systemd-run --user --scope -p Delegate=yes --unit=ework-s3-probe-$$ \
 
 ### 열린 질문
 
-- [ ] 라이선스: 현재 안은 Apache-2.0이다. 지금은 수익화보다 사용자 확보와 외부 하네스 연동이 중요하고, 경쟁 도구들도 MIT나 Apache-2.0이다. 대안은 AGPL-3.0(클라우드 복제 방지)이고, 최종 결정은 아직이다.
+- [x] 라이선스: Apache-2.0으로 확정했다(저장소 루트 `LICENSE`). 지금은 수익화보다 사용자 확보와 외부 하네스 연동이 중요하고, 경쟁 도구들도 MIT나 Apache-2.0이다. 검토했던 대안은 AGPL-3.0(클라우드 복제 방지)이었다.
 - [ ] 레포 이름: 기존 ework 레포를 유지할지, vivarium으로 바꿀지
 - [ ] Vivarium이라는 이름의 동명 프로젝트, 패키지명(crates.io, Homebrew), 상표 충돌 확인
 - [ ] 메모리 압박 임계값(PSI some 10 / full 5)을 S3 측정값으로 다시 정하기

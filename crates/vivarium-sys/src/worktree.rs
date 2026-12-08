@@ -5,15 +5,21 @@ use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 use vivarium_core::{AgentId, PlatformError};
 
 use crate::{
-    checked, checked_input, io_error, lock, other, random_hex, run_bounded, validate_id,
-    GIT_METADATA_TIMEOUT, GIT_WORKTREE_TIMEOUT,
+    checked, checked_input, io_error, lock, other, ownership, procfs, random_hex, read_json,
+    run_bounded, validate_id, write_json, GIT_METADATA_TIMEOUT, GIT_WORKTREE_TIMEOUT,
 };
+
+const INDEX_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const INDEX_LOCK_RETRY: Duration = Duration::from_millis(25);
 
 pub fn create(
     repo: &Path,
@@ -89,10 +95,8 @@ pub fn snapshot(
     copy_untracked: &[String],
 ) -> Result<u64, PlatformError> {
     let worktree = Managed::open(worktree, agent)?;
-    let _guard = lock(&worktree.gitdir.join("vivarium-checkpoints.lock"))?;
-    with_index_lock(&worktree, || {
-        save(&worktree, agent, copy_untracked).map(|cp| cp.number)
-    })
+    let _index = IndexLock::take(&worktree)?;
+    save(&worktree, agent, copy_untracked).map(|cp| cp.number)
 }
 
 /// Restore a checkpoint in the agent worktree. Returns the number of the
@@ -116,7 +120,7 @@ pub fn restore_with_registration(
     register: impl FnOnce(u64) -> Result<(), PlatformError>,
 ) -> Result<u64, PlatformError> {
     let worktree = Managed::open(worktree, agent)?;
-    let _guard = lock(&worktree.gitdir.join("vivarium-checkpoints.lock"))?;
+    let mut held_index = IndexLock::take(&worktree)?;
     let reference = format!("{}{target}", ref_prefix(agent));
     let commit = text(git(&worktree.path).args([
         "rev-parse",
@@ -127,7 +131,6 @@ pub fn restore_with_registration(
         text(git(&worktree.path).args(["rev-parse", "--verify", &format!("{commit}^{{tree}}")]))?;
     let target_index =
         text(git(&worktree.path).args(["rev-parse", "--verify", &format!("{commit}^2^{{tree}}")]))?;
-    let mut held_index = IndexLock::take(&worktree)?;
     let prior = save(&worktree, agent, copy_untracked)?;
     register(prior.number)?;
     let scratch = Scratch::new(&worktree.gitdir)?;
@@ -276,34 +279,109 @@ impl Drop for Scratch {
 
 struct IndexLock {
     path: PathBuf,
+    marker: PathBuf,
     file: File,
+    owner: IndexOwner,
     installed: bool,
+    _checkpoints: File,
+}
+
+#[derive(Deserialize, Serialize)]
+struct IndexOwner {
+    pid: u32,
+    start_ticks: u64,
+    boot_id: String,
+    lock: LockIdentity,
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+struct LockIdentity {
+    dev: u64,
+    ino: u64,
+    ctime_ns: i128,
+}
+
+impl From<fs::Metadata> for LockIdentity {
+    fn from(meta: fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+        }
+    }
 }
 
 impl IndexLock {
     fn take(worktree: &Managed) -> Result<Self, PlatformError> {
+        Self::take_with_timeout(worktree, INDEX_LOCK_TIMEOUT)
+    }
+
+    fn take_with_timeout(worktree: &Managed, timeout: Duration) -> Result<Self, PlatformError> {
+        let checkpoints = lock(&worktree.gitdir.join("vivarium-checkpoints.lock"))?;
         let path = worktree.gitdir.join("index.lock");
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| io_error(&path, e))?;
-        Ok(Self {
+        let marker = worktree.gitdir.join("vivarium-index.owner");
+        let boot_id = ownership::boot_id()?;
+        recover_index_lock(&path, &marker, &boot_id)?;
+        let pid = std::process::id();
+        let start_ticks = procfs::process(pid)?
+            .ok_or_else(|| other("cannot identify the checkpoint process"))?
+            .start_ticks;
+        let started = Instant::now();
+        let file = loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => break file,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(other(format!(
+                            "index lock at {} may belong to another git process",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(remaining.min(INDEX_LOCK_RETRY));
+                }
+                Err(err) => return Err(io_error(&path, err)),
+            }
+        };
+        let identity = file.metadata().map_err(|e| io_error(&path, e))?.into();
+        let held = Self {
             path,
+            marker,
             file,
+            owner: IndexOwner {
+                pid,
+                start_ticks,
+                boot_id,
+                lock: identity,
+            },
             installed: false,
-        })
+            _checkpoints: checkpoints,
+        };
+        write_json(&held.marker, &held.owner)?;
+        Ok(held)
     }
 
     fn prepare(&mut self, staged: &Path) -> Result<(), PlatformError> {
         let mut source = File::open(staged).map_err(|e| io_error(staged, e))?;
         io::copy(&mut source, &mut self.file)
             .and_then(|_| self.file.sync_all())
-            .map_err(|e| io_error(&self.path, e))
+            .map_err(|e| io_error(&self.path, e))?;
+        // Writing the staged index changes the lock inode's ctime.
+        self.owner.lock = self
+            .file
+            .metadata()
+            .map_err(|e| io_error(&self.path, e))?
+            .into();
+        write_json(&self.marker, &self.owner)
     }
 
     fn install(&mut self, worktree: &Managed) -> Result<(), PlatformError> {
+        clear_index_marker(&self.marker)?;
         fs::rename(&self.path, worktree.gitdir.join("index"))
             .map_err(|e| io_error(&self.path, e))?;
         self.installed = true;
@@ -313,18 +391,52 @@ impl IndexLock {
 
 impl Drop for IndexLock {
     fn drop(&mut self) {
-        if !self.installed {
+        if !self.installed && clear_index_marker(&self.marker).is_ok() {
             let _ = fs::remove_file(&self.path);
         }
     }
 }
 
-fn with_index_lock<T>(
-    worktree: &Managed,
-    operation: impl FnOnce() -> Result<T, PlatformError>,
-) -> Result<T, PlatformError> {
-    let _index = IndexLock::take(worktree)?;
-    operation()
+fn clear_index_marker(marker: &Path) -> Result<(), PlatformError> {
+    match fs::remove_file(marker) {
+        Ok(()) => File::open(marker.parent().expect("marker in git directory"))
+            .and_then(|dir| dir.sync_all())
+            .map_err(|err| io_error(marker, err)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_error(marker, err)),
+    }
+}
+
+// The checkpoint flock must be held while checking the marker and lock.
+fn recover_index_lock(path: &Path, marker: &Path, boot_id: &str) -> Result<(), PlatformError> {
+    let owner: IndexOwner = match read_json(marker) {
+        Ok(owner) => owner,
+        Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        // An unreadable identity cannot prove that the lock is ours.
+        Err(PlatformError::Other(_)) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if owner.boot_id == boot_id
+        && procfs::process(owner.pid)?
+            .is_some_and(|p| p.start_ticks == owner.start_ticks && p.live())
+    {
+        return Ok(());
+    }
+    clear_index_marker(marker)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            // Check at unlink time. Git only replaces a lock it acquired.
+            let matches = meta.is_file() && owner.lock == LockIdentity::from(meta);
+            if matches {
+                fs::remove_file(path).map_err(|err| io_error(path, err))?;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(io_error(path, err)),
+    }
+    Ok(())
 }
 
 struct Checkpoint {
@@ -574,6 +686,86 @@ fn copy_file(root: &Path, worktree: &Path, relative: &Path) -> Result<(), Platfo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lock_fixture() -> (tempfile::TempDir, Managed, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let gitdir = dir.path().to_owned();
+        let path = gitdir.join("index.lock");
+        let marker = gitdir.join("vivarium-index.owner");
+        let worktree = Managed {
+            path: gitdir.clone(),
+            gitdir,
+        };
+        fs::write(&path, "original index lock").unwrap();
+        (dir, worktree, path, marker)
+    }
+
+    fn record_owner(path: &Path, marker: &Path, pid: u32, start_ticks: u64) {
+        write_json(
+            marker,
+            &IndexOwner {
+                pid,
+                start_ticks,
+                boot_id: ownership::boot_id().unwrap(),
+                lock: fs::metadata(path).unwrap().into(),
+            },
+        )
+        .unwrap();
+    }
+
+    fn assert_contended(worktree: &Managed, path: &Path, contents: &str) {
+        let Err(error) = IndexLock::take_with_timeout(worktree, Duration::ZERO) else {
+            panic!("acquired another process's index lock");
+        };
+        let error = error.to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(
+            error.contains("may belong to another git process"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), contents);
+    }
+
+    #[test]
+    fn recovers_matching_lock_from_dead_owner() {
+        let (_dir, worktree, path, marker) = lock_fixture();
+        record_owner(&path, &marker, u32::MAX, 0);
+        let lock = IndexLock::take_with_timeout(&worktree, Duration::ZERO).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        let owner: IndexOwner = read_json(&marker).unwrap();
+        assert_eq!(owner.pid, std::process::id());
+        drop(lock);
+        assert!(!marker.exists());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn preserves_lock_of_live_owner() {
+        let (_dir, worktree, path, marker) = lock_fixture();
+        let pid = std::process::id();
+        let ticks = procfs::process(pid).unwrap().unwrap().start_ticks;
+        record_owner(&path, &marker, pid, ticks);
+        assert_contended(&worktree, &path, "original index lock");
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn clears_dead_marker_and_preserves_replacement_lock() {
+        let (_dir, worktree, path, marker) = lock_fixture();
+        record_owner(&path, &marker, u32::MAX, 0);
+        // Keep the original inode allocated so the replacement cannot reuse it.
+        fs::rename(&path, path.with_extension("previous")).unwrap();
+        fs::write(&path, "replacement index lock").unwrap();
+        assert_contended(&worktree, &path, "replacement index lock");
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn preserves_unmarked_index_lock() {
+        let (_dir, worktree, path, marker) = lock_fixture();
+        assert_contended(&worktree, &path, "original index lock");
+        assert!(!marker.exists());
+    }
 
     #[test]
     fn rejects_escape_and_internal_copy_paths() {

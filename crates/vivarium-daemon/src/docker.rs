@@ -21,6 +21,7 @@ use crate::store::Store;
 const GATE_LABEL: &str = "vivarium.gate";
 const AGENT_LABEL: &str = "vivarium.agent";
 const DOCKER_UNAVAILABLE_WARNING: Duration = Duration::from_secs(10 * 60);
+const RELEASED_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 const ENVIRONMENT: &[&str] = &[
     "DOCKER_HOST",
     "DOCKER_CONTEXT",
@@ -83,6 +84,34 @@ impl Endpoint {
         Self { flags, env }
     }
 
+    // The host's cgroups can only provide evidence for a local Docker endpoint.
+    fn uses_local_cgroups(&self) -> bool {
+        let flag = |name: &str| {
+            self.flags
+                .iter()
+                .rev()
+                .find_map(|arg| arg.strip_prefix(name))
+        };
+        let env = |name: &str| {
+            self.env
+                .get(name)
+                .map(String::as_str)
+                .filter(|value| !value.is_empty())
+        };
+        let host = flag("--host=");
+        let context = flag("--context=").or_else(|| {
+            if host.is_none() {
+                env("DOCKER_CONTEXT")
+            } else {
+                None
+            }
+        });
+        context.map_or(true, |context| context == "default")
+            && host
+                .or_else(|| env("DOCKER_HOST"))
+                .map_or(true, |host| host.starts_with("unix://"))
+    }
+
     fn probe(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
         for name in ENVIRONMENT {
@@ -93,7 +122,7 @@ impl Endpoint {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Selector {
     Run,
@@ -422,7 +451,7 @@ fn output(mut command: Command) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProcessIdentity {
     pid: u32,
     ticks: u64,
@@ -458,7 +487,7 @@ pub(crate) struct Reservation {
     kind: Kind,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum Kind {
     Pending {
         selector: Selector,
@@ -468,6 +497,11 @@ enum Kind {
     Container {
         running: bool,
         usage: Option<u64>,
+        // Older SQLite records have neither field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cgroup: Option<ContainerCgroup>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        released_at: Option<i64>,
     },
 }
 
@@ -478,6 +512,8 @@ impl Reservation {
             Kind::Container {
                 running: true,
                 usage,
+                released_at: None,
+                ..
             } => Some(self.bytes.saturating_sub(usage.unwrap_or(0))),
             _ => None,
         }
@@ -602,7 +638,7 @@ fn observe(endpoint: &Endpoint, tracked: &[(String, Reservation)]) -> Result<Vec
             container.running
                 && tracked.iter().any(|(key, record)| match &record.kind {
                     Kind::Pending { selector, .. } => container.matches(key, selector),
-                    Kind::Container { .. } => key.strip_prefix("docker:") == Some(&container.id),
+                    Kind::Container { .. } => container_id(key) == container.id,
                 })
         })
         .map(|container| &container.id)
@@ -637,20 +673,25 @@ fn observe(endpoint: &Endpoint, tracked: &[(String, Reservation)]) -> Result<Vec
     Ok(containers)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ContainerCgroup {
     path: PathBuf,
     parent_identity: (u64, u64),
+    boot_id: String,
 }
 
 impl ContainerCgroup {
     fn observe(path: PathBuf) -> Option<Self> {
-        if !path.join("cgroup.events").is_file() {
+        let parent_identity = Self::parent_identity(&path)?;
+        if !path.join("cgroup.events").is_file()
+            || Self::parent_identity(&path) != Some(parent_identity)
+        {
             return None;
         }
-        let parent_identity = Self::parent_identity(&path)?;
         Some(Self {
             path,
             parent_identity,
+            boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?,
         })
     }
 
@@ -663,7 +704,8 @@ impl ContainerCgroup {
 
     fn verified_absent(&self) -> bool {
         // Losing or replacing the observed root does not prove its container exited.
-        Self::parent_identity(&self.path) == Some(self.parent_identity)
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").is_ok_and(|id| id == self.boot_id)
+            && Self::parent_identity(&self.path) == Some(self.parent_identity)
             && fs::symlink_metadata(&self.path)
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound)
             && Self::parent_identity(&self.path) == Some(self.parent_identity)
@@ -676,13 +718,14 @@ enum CgroupProbe {
     Unknown,
 }
 
-fn probe_cgroup(root: &Path, key: &str) -> CgroupProbe {
-    let Some(id) = key
-        .strip_prefix("docker:")
-        .filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    else {
+fn container_id(key: &str) -> &str {
+    key.rsplit_once(':').map_or(key, |(_, id)| id)
+}
+
+fn probe_cgroup(root: &Path, id: &str) -> CgroupProbe {
+    if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return CgroupProbe::Unknown;
-    };
+    }
     let mut result = CgroupProbe::Absent;
     for path in [
         root.join("system.slice").join(format!("docker-{id}.scope")),
@@ -695,6 +738,11 @@ fn probe_cgroup(root: &Path, key: &str) -> CgroupProbe {
         }
     }
     result
+}
+
+fn released_expired(released_at: Option<i64>, now: i64) -> bool {
+    released_at
+        .is_some_and(|released_at| now.saturating_sub(released_at) >= RELEASED_RETENTION_SECS)
 }
 
 struct Scan {
@@ -719,10 +767,7 @@ pub(crate) struct UnreachableEndpoint {
 
 pub(crate) struct Tracker {
     reservations: BTreeMap<String, Reservation>,
-    // Keep the estimate in memory so a later inventory can rediscover the container.
-    released_containers: BTreeSet<String>,
     cgroup_root: PathBuf,
-    cgroups: BTreeMap<String, ContainerCgroup>,
     connected: BTreeSet<String>,
     probes: BTreeMap<Endpoint, Receiver<Scan>>,
     unavailable: BTreeMap<Endpoint, Outage>,
@@ -739,9 +784,7 @@ impl Tracker {
         }
         Ok(Self {
             reservations,
-            released_containers: BTreeSet::new(),
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
-            cgroups: BTreeMap::new(),
             connected: BTreeSet::new(),
             probes: BTreeMap::new(),
             unavailable: BTreeMap::new(),
@@ -751,10 +794,8 @@ impl Tracker {
 
     pub fn unreachable_endpoints(&self) -> Vec<UnreachableEndpoint> {
         let mut kept = BTreeMap::<_, (usize, u64)>::new();
-        for (key, reservation) in &self.reservations {
-            if self.unavailable.contains_key(&reservation.endpoint)
-                && !self.released_containers.contains(key)
-            {
+        for reservation in self.reservations.values() {
+            if self.unavailable.contains_key(&reservation.endpoint) {
                 if let Some(bytes) = reservation.remaining() {
                     let (count, sum) = kept.entry(&reservation.endpoint).or_default();
                     *count += 1;
@@ -866,6 +907,40 @@ impl Tracker {
         Ok(())
     }
 
+    fn cgroup(&self, endpoint: &Endpoint, id: &str) -> CgroupProbe {
+        if endpoint.uses_local_cgroups() {
+            probe_cgroup(&self.cgroup_root, id)
+        } else {
+            CgroupProbe::Unknown
+        }
+    }
+
+    fn observed_container(
+        &self,
+        endpoint: &Endpoint,
+        item: &Container,
+        prior: Option<&Reservation>,
+    ) -> Kind {
+        let released_at = match prior.map(|record| &record.kind) {
+            Some(Kind::Container { released_at, .. }) => *released_at,
+            _ => None,
+        };
+        let cgroup = if item.running {
+            match self.cgroup(endpoint, &item.id) {
+                CgroupProbe::Present(path) => ContainerCgroup::observe(path),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Kind::Container {
+            running: item.running,
+            usage: item.usage,
+            cgroup,
+            released_at: released_at.filter(|_| !item.running),
+        }
+    }
+
     fn reconcile(
         &mut self,
         store: &mut Store,
@@ -881,6 +956,7 @@ impl Tracker {
         } = scan;
         let mut remove = Vec::new();
         let mut released = Vec::new();
+        let wall_time = chrono::Utc::now().timestamp();
         let mut upsert: BTreeMap<String, Reservation> = BTreeMap::new();
         let listed = match result {
             Ok(listed) => {
@@ -893,9 +969,7 @@ impl Tracker {
                                 .get(key)
                                 .is_some_and(|record| match &record.kind {
                                     Kind::Pending { selector, .. } => item.matches(key, selector),
-                                    Kind::Container { .. } => {
-                                        key.strip_prefix("docker:") == Some(&item.id)
-                                    }
+                                    Kind::Container { .. } => container_id(key) == item.id,
                                 })
                         })
                 });
@@ -910,7 +984,7 @@ impl Tracker {
             }
             Err(_) => {
                 self.unavailable.entry(endpoint.clone()).or_insert_with(|| {
-                    eprintln!("vivarium: Docker container discovery is unavailable for endpoint {}. New Docker commands use their gate reservations while running.", endpoint.diagnostic_id());
+                    eprintln!("vivarium: Docker container discovery is unavailable for endpoint {}. Pending reservations remain held until Docker inventory can reconcile them.", endpoint.diagnostic_id());
                     Outage {
                         started: now,
                         since: chrono::Utc::now(),
@@ -943,8 +1017,18 @@ impl Tracker {
                     let mut found = false;
                     for item in listed.iter().filter(|item| item.matches(&key, selector)) {
                         found = true;
-                        let id = format!("docker:{}", item.id);
-                        let prior = upsert.get(&id).or_else(|| self.reservations.get(&id));
+                        let plain = format!("docker:{}", item.id);
+                        let scoped = format!("docker:{}:{}", endpoint.diagnostic_id(), item.id);
+                        let lookup =
+                            |id: &str| upsert.get(id).or_else(|| self.reservations.get(id));
+                        let id = if lookup(&scoped).is_some()
+                            || lookup(&plain).is_some_and(|row| row.endpoint != endpoint)
+                        {
+                            scoped
+                        } else {
+                            plain
+                        };
+                        let prior = lookup(&id);
                         let bytes =
                             prior.map_or(record.bytes, |prior| prior.bytes.max(record.bytes));
                         upsert.insert(
@@ -952,10 +1036,7 @@ impl Tracker {
                             Reservation {
                                 bytes,
                                 endpoint: endpoint.clone(),
-                                kind: Kind::Container {
-                                    running: item.running,
-                                    usage: item.usage,
-                                },
+                                kind: self.observed_container(&endpoint, item, prior),
                             },
                         );
                     }
@@ -969,78 +1050,92 @@ impl Tracker {
                         upsert.insert(key, row);
                     }
                 }
-                (Kind::Pending { held: true, .. }, None)
-                    if !active_at_start.contains(&key) && !self.connected.contains(&key) =>
-                {
-                    let mut row = record.clone();
-                    if let Kind::Pending { held, .. } = &mut row.kind {
-                        *held = false;
+                // A detached launcher can finish before the first successful inventory.
+                (Kind::Pending { .. }, None) => {}
+                (Kind::Container { released_at, .. }, Some(listed)) => {
+                    if upsert.contains_key(&key) {
+                        continue;
                     }
-                    upsert.insert(key, row);
-                }
-                (Kind::Container { running, usage }, Some(listed)) => {
-                    if let Some(item) = listed
-                        .iter()
-                        .find(|item| key.strip_prefix("docker:") == Some(&item.id))
-                    {
-                        if ((*running, *usage) != (item.running, item.usage)
-                            || self.released_containers.contains(&key))
-                            && !upsert.contains_key(&key)
+                    match listed.iter().find(|item| container_id(&key) == item.id) {
+                        Some(item)
+                            if item.running || !released_expired(*released_at, wall_time) =>
                         {
-                            let mut row = record.clone();
-                            row.kind = Kind::Container {
-                                running: item.running,
-                                usage: item.usage,
-                            };
-                            upsert.insert(key, row);
+                            let kind = self.observed_container(&endpoint, item, Some(record));
+                            if kind != record.kind {
+                                upsert.insert(
+                                    key,
+                                    Reservation {
+                                        kind,
+                                        ..record.clone()
+                                    },
+                                );
+                            }
                         }
-                    } else {
-                        remove.push(key);
+                        _ => remove.push(key),
                     }
                 }
-                (Kind::Container { running, usage }, None) => {
-                    let was_released = self.released_containers.contains(&key);
-                    let (next_running, next_usage) = match probe_cgroup(&self.cgroup_root, &key) {
+                (
+                    Kind::Container {
+                        running,
+                        cgroup,
+                        released_at,
+                        ..
+                    },
+                    None,
+                ) => {
+                    let kind = match self.cgroup(&endpoint, container_id(&key)) {
                         CgroupProbe::Present(path) => {
-                            let measured = fs::read_to_string(path.join("memory.current"))
+                            let usage = fs::read_to_string(path.join("memory.current"))
                                 .ok()
                                 .and_then(|value| value.trim().parse().ok());
-                            (true, measured)
+                            Kind::Container {
+                                running: true,
+                                usage,
+                                cgroup: ContainerCgroup::observe(path),
+                                released_at: None,
+                            }
                         }
-                        _ if was_released => continue,
-                        CgroupProbe::Absent
-                            if self
-                                .cgroups
-                                .get(&key)
-                                .is_some_and(ContainerCgroup::verified_absent) =>
-                        {
-                            remove.push(key.clone());
-                            released.push(key);
+                        _ if released_expired(*released_at, wall_time) => {
+                            remove.push(key);
                             continue;
                         }
+                        _ if released_at.is_some() => continue,
+                        CgroupProbe::Absent
+                            if cgroup
+                                .as_ref()
+                                .is_some_and(ContainerCgroup::verified_absent) =>
+                        {
+                            released.push(key.clone());
+                            Kind::Container {
+                                running: false,
+                                usage: None,
+                                cgroup: cgroup.clone(),
+                                released_at: Some(wall_time),
+                            }
+                        }
                         // A stale Docker sample cannot offset a current reservation.
-                        _ => (*running, None),
+                        _ => Kind::Container {
+                            running: *running,
+                            usage: None,
+                            cgroup: cgroup.clone(),
+                            released_at: None,
+                        },
                     };
-                    if was_released || (*running, *usage) != (next_running, next_usage) {
-                        let mut row = record.clone();
-                        row.kind = Kind::Container {
-                            running: next_running,
-                            usage: next_usage,
-                        };
-                        upsert.insert(key, row);
+                    if kind != record.kind {
+                        upsert.insert(
+                            key,
+                            Reservation {
+                                kind,
+                                ..record.clone()
+                            },
+                        );
                     }
                 }
-                _ => {}
             }
         }
         store.update_docker(&remove, &upsert)?;
-        self.released_containers.extend(released.iter().cloned());
         for key in remove {
-            if listed.is_some() {
-                self.reservations.remove(&key);
-                self.released_containers.remove(&key);
-                self.cgroups.remove(&key);
-            }
+            self.reservations.remove(&key);
             admission.release_external(&key);
         }
         for key in released {
@@ -1049,7 +1144,6 @@ impl Tracker {
             );
         }
         for (key, record) in upsert {
-            self.released_containers.remove(&key);
             if let Some(remaining) = record.remaining() {
                 admission.set_external_reservation(key.clone(), remaining);
             } else {
@@ -1057,26 +1151,7 @@ impl Tracker {
             }
             self.reservations.insert(key, record);
         }
-        if let Some(listed) = listed {
-            for container in listed.into_iter().filter(|container| container.running) {
-                let key = format!("docker:{}", container.id);
-                if self
-                    .reservations
-                    .get(&key)
-                    .is_some_and(|record| record.endpoint == endpoint)
-                {
-                    let observed = match probe_cgroup(&self.cgroup_root, &key) {
-                        CgroupProbe::Present(path) => ContainerCgroup::observe(path),
-                        _ => None,
-                    };
-                    if let Some(cgroup) = observed {
-                        self.cgroups.insert(key, cgroup);
-                    } else {
-                        self.cgroups.remove(&key);
-                    }
-                }
-            }
-        } else if let Some(outage) = self.unavailable.get_mut(&endpoint) {
+        if let Some(outage) = self.unavailable.get_mut(&endpoint) {
             if !outage.warned && now.duration_since(outage.started) >= DOCKER_UNAVAILABLE_WARNING {
                 outage.warned = true;
                 eprintln!("vivarium: Docker endpoint {} has been unreachable for 10 minutes. Check Docker discovery and retained reservations in the daemon doctor status.", endpoint.diagnostic_id());
@@ -1154,6 +1229,8 @@ mod tests {
                         kind: Kind::Container {
                             running: true,
                             usage: Some(60),
+                            cgroup: None,
+                            released_at: None,
                         },
                     },
                 )]),
@@ -1364,6 +1441,128 @@ mod tests {
     }
 
     #[test]
+    fn old_docker_rows_load_without_cgroup_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        drop(Store::open(&path).unwrap());
+        let id = format!("docker:{}", "a".repeat(64));
+        let legacy = serde_json::json!({
+            "endpoint": endpoint(),
+            "bytes": 60,
+            "kind": {"Container": {"running": true, "usage": 10}}
+        });
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO docker_reservations (id, record) VALUES (?1, ?2)",
+                rusqlite::params![id, legacy.to_string()],
+            )
+            .unwrap();
+        let store = Store::open(&path).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let tracker = Tracker::recover(&store, &mut admission).unwrap();
+        assert_eq!(reservations(&mut admission)[&id], 50);
+        assert!(matches!(
+            tracker.reservations[&id].kind,
+            Kind::Container {
+                cgroup: None,
+                released_at: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn releases_are_scoped_to_the_endpoint_and_expire() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        tracker.cgroup_root = directory.path().join("cgroups");
+        let local = endpoint();
+        let remote = Endpoint {
+            flags: vec!["--host=tcp://192.0.2.1:2376".into()],
+            env: BTreeMap::new(),
+        };
+        let id = "a".repeat(64);
+        let group = tracker.cgroup_root.join("docker").join(&id);
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.events"), "populated 1\n").unwrap();
+        let local_key = format!("docker:{id}");
+        let remote_key = format!("docker:{}:{id}", remote.diagnostic_id());
+        for target in [&local, &remote] {
+            let discovery = Discovery {
+                endpoint: target.clone(),
+                selector: Selector::Run,
+            };
+            let key = tracker.watch(&mut store, &discovery, 24, None).unwrap();
+            tracker.handoff(&mut admission, &key);
+            tracker
+                .reconcile(
+                    &mut store,
+                    &mut admission,
+                    target.clone(),
+                    Scan {
+                        keys: vec![key.clone()],
+                        active_at_start: BTreeSet::new(),
+                        result: Ok(vec![fake_container('a', &key, "")]),
+                    },
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+        assert_eq!(reservations(&mut admission).len(), 2);
+        fs::remove_dir_all(group).unwrap();
+        for (target, key) in [(&local, &local_key), (&remote, &remote_key)] {
+            tracker
+                .reconcile(
+                    &mut store,
+                    &mut admission,
+                    target.clone(),
+                    Scan {
+                        keys: vec![key.clone()],
+                        active_at_start: BTreeSet::new(),
+                        result: Err(anyhow::anyhow!("Docker unavailable")),
+                    },
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(remote_key, 24)])
+        );
+        let mut expired = tracker.reservations[&local_key].clone();
+        let Kind::Container { released_at, .. } = &mut expired.kind else {
+            panic!("expected container")
+        };
+        assert!(released_at.is_some());
+        *released_at = Some(chrono::Utc::now().timestamp() - RELEASED_RETENTION_SECS);
+        store
+            .update_docker(&[], &BTreeMap::from([(local_key.clone(), expired)]))
+            .unwrap();
+        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        tracker.cgroup_root = directory.path().join("cgroups");
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                local,
+                Scan {
+                    keys: vec![local_key.clone()],
+                    active_at_start: BTreeSet::new(),
+                    result: Err(anyhow::anyhow!("Docker unavailable")),
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        assert!(!store
+            .docker_reservations()
+            .unwrap()
+            .contains_key(&local_key));
+    }
+
+    #[test]
     fn reads_the_used_side_of_the_docker_memory_stat() {
         assert_eq!(docker_memory("0B / 7.572GiB"), Some(0));
         assert_eq!(docker_memory("2.5MiB / 64MiB"), Some(2_621_440));
@@ -1392,9 +1591,6 @@ mod tests {
             .cgroup_root
             .join("system.slice")
             .join(format!("docker-{}.scope", container.id));
-        fs::create_dir_all(&group).unwrap();
-        fs::write(group.join("cgroup.events"), "populated 1\n").unwrap();
-        fs::write(group.join("memory.current"), "17\n").unwrap();
         container.usage = Some(10);
         tracker
             .reconcile(
@@ -1410,7 +1606,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reservations(&mut admission)[&id], 49);
-        assert_eq!(tracker.cgroups[&id].path, group);
+        assert!(matches!(
+            tracker.reservations[&id].kind,
+            Kind::Container { cgroup: None, .. }
+        ));
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(group.join("memory.current"), "17\n").unwrap();
 
         let unavailable = || Scan {
             keys: vec![id.clone()],
@@ -1446,6 +1648,7 @@ mod tests {
         fs::remove_dir_all(&group).unwrap();
         let moved = tracker.cgroup_root.join("docker").join("a".repeat(64));
         fs::create_dir_all(&moved).unwrap();
+        fs::write(moved.join("cgroup.events"), "populated 1\n").unwrap();
         fs::write(moved.join("memory.current"), "20\n").unwrap();
         tracker
             .reconcile(
@@ -1458,6 +1661,17 @@ mod tests {
             .unwrap();
         assert_eq!(reservations(&mut admission)[&id], 39);
 
+        let root = tracker.cgroup_root.clone();
+        drop(tracker);
+        drop(store);
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        tracker.cgroup_root = root.clone();
+        assert!(matches!(
+            &tracker.reservations[&id].kind,
+            Kind::Container { cgroup: Some(evidence), .. } if evidence.path == moved
+        ));
         fs::remove_dir_all(moved).unwrap();
         tracker
             .reconcile(
@@ -1469,11 +1683,24 @@ mod tests {
             )
             .unwrap();
         assert!(reservations(&mut admission).is_empty());
-        assert!(store.docker_reservations().unwrap().is_empty());
-        assert!(tracker.released_containers.contains(&id));
+        assert!(matches!(
+            store.docker_reservations().unwrap()[&id].kind,
+            Kind::Container {
+                released_at: Some(_),
+                ..
+            }
+        ));
         assert_eq!(tracker.unreachable_endpoints()[0].kept_reservations, 0);
+        drop(tracker);
+        drop(store);
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        tracker.cgroup_root = root;
+        assert!(reservations(&mut admission).is_empty());
 
         fs::create_dir(&group).unwrap();
+        fs::write(group.join("cgroup.events"), "populated 1\n").unwrap();
         fs::write(group.join("memory.current"), "20\n").unwrap();
         tracker
             .reconcile(
@@ -1554,8 +1781,17 @@ mod tests {
                 start,
             )
             .unwrap();
-        assert!(!tracker.cgroups.contains_key(&remote_id));
-        assert!(tracker.cgroups.contains_key(&local_id));
+        assert!(matches!(
+            tracker.reservations[&remote_id].kind,
+            Kind::Container { cgroup: None, .. }
+        ));
+        assert!(matches!(
+            tracker.reservations[&local_id].kind,
+            Kind::Container {
+                cgroup: Some(_),
+                ..
+            }
+        ));
         // A replacement root offers no evidence about the previous root.
         fs::rename(&docker_root, docker_root.with_extension("prior")).unwrap();
         fs::create_dir(&docker_root).unwrap();
@@ -1596,7 +1832,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_docker_releases_provisional_memory_and_can_rediscover_compose_containers() {
+    fn missing_docker_keeps_provisional_memory_until_inventory() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = Store::open(&directory.path().join("db")).unwrap();
         let mut admission = Admission::new(Config::default().admission);
@@ -1625,7 +1861,33 @@ mod tests {
                 Instant::now(),
             )
             .unwrap();
-        assert!(reservations(&mut admission).is_empty());
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(key.clone(), 59)])
+        );
+        let unmatched = tracker.watch(&mut store, &discovery, 17, None).unwrap();
+        tracker.handoff(&mut admission, &unmatched);
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                target.clone(),
+                Scan {
+                    keys: vec![unmatched.clone()],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(vec![fake_container('c', "", "other")]),
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(key.clone(), 59)])
+        );
+        assert!(!store
+            .docker_reservations()
+            .unwrap()
+            .contains_key(&unmatched));
         let first = fake_container('a', "", "fixture");
         let second = fake_container('b', "", "fixture");
         let expected = BTreeMap::from([

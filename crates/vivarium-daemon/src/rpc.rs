@@ -23,6 +23,11 @@ use vivarium_core::Event;
 const MAX_LINE: u64 = 128 * 1024;
 const MAX_ORDINARY_CLIENTS: usize = 32;
 const MAX_LONG_LIVED_CLIENTS: usize = 32;
+const MAX_OVERFLOW_CLIENTS: usize = 16;
+const MAX_REQUIRED_CLIENTS: usize = 8;
+const REQUIRED_QUEUE_CAPACITY: usize = 16;
+const CAPACITY_RETRY: Duration = Duration::from_millis(5);
+const PRIORITY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,6 +43,18 @@ const LIFECYCLE_CLIENT_TIMEOUT: Duration = Duration::from_secs(270);
 fn lifecycle(method: &str) -> bool {
     matches!(method, "run" | "resume" | "stop" | "restore")
 }
+pub(crate) fn required(method: &str) -> bool {
+    matches!(method, "stop" | "event" | "gate.finish" | "gate.poll")
+}
+
+fn overload(method: &str) -> RpcError {
+    if matches!(method, "run" | "resume" | "restore" | "gate.acquire") {
+        RpcError::busy()
+    } else {
+        RpcError::domain("vivarium daemon connection capacity reached")
+    }
+}
+
 const BUSY: i32 = -32001;
 const RESPONSE_TIMEOUT: i32 = -32002;
 
@@ -49,6 +66,10 @@ pub struct RpcError {
 }
 
 impl RpcError {
+    pub fn is_timeout(&self) -> bool {
+        self.code == RESPONSE_TIMEOUT
+    }
+
     pub(crate) fn new(code: i32, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -68,7 +89,7 @@ impl RpcError {
         Self::new(BUSY, "vivarium daemon is busy, retry")
     }
 
-    fn timeout() -> Self {
+    pub(crate) fn timeout() -> Self {
         Self::new(
             RESPONSE_TIMEOUT,
             "vivarium daemon did not answer in time; the operation may still complete, check `vivarium ls`",
@@ -83,13 +104,68 @@ pub(crate) enum Reply {
     Follow(i64),
 }
 
-pub(crate) type Scheduler = SyncSender<Message>;
+#[derive(Clone)]
+pub(crate) struct Scheduler {
+    ordinary: SyncSender<Message>,
+    required: SyncSender<Message>,
+}
+
+pub(crate) struct Requests {
+    ordinary: mpsc::Receiver<Message>,
+    required: mpsc::Receiver<Message>,
+}
+
+pub(crate) fn scheduler_channel(capacity: usize) -> (Scheduler, Requests) {
+    let (ordinary, normal) = mpsc::sync_channel(capacity);
+    let (required, priority) = mpsc::sync_channel(REQUIRED_QUEUE_CAPACITY);
+    (
+        Scheduler { ordinary, required },
+        Requests {
+            ordinary: normal,
+            required: priority,
+        },
+    )
+}
+
+impl Requests {
+    pub(crate) fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Message, mpsc::RecvTimeoutError> {
+        if let Ok(message) = self.required.try_recv() {
+            return Ok(message);
+        }
+        match self
+            .ordinary
+            .recv_timeout(timeout.min(PRIORITY_POLL_INTERVAL))
+        {
+            // The last sender can drop after a priority message was enqueued.
+            Err(mpsc::RecvTimeoutError::Disconnected) => self
+                .required
+                .try_recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            result => result,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Message> + '_ {
+        std::iter::from_fn(|| loop {
+            match self.recv_timeout(PRIORITY_POLL_INTERVAL) {
+                Ok(message) => return Some(message),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        })
+    }
+}
 
 pub(crate) enum Message {
     Request {
         client: u64,
         method: String,
         params: Value,
+        deadline: Instant,
         reply: mpsc::Sender<Result<Reply, RpcError>>,
     },
     Events {
@@ -155,25 +231,44 @@ fn call(
     client: u64,
     method: &str,
     params: Value,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Reply, RpcError> {
     let (reply, wait) = mpsc::channel();
     let unavailable = || RpcError::new(-32603, "Scheduler unavailable");
-    scheduler
-        .try_send(Message::Request {
-            client,
-            method: method.to_owned(),
-            params,
-            reply,
-        })
+    let priority = required(method);
+    let sender = if priority {
+        &scheduler.required
+    } else {
+        &scheduler.ordinary
+    };
+    let mut message = Message::Request {
+        client,
+        method: method.to_owned(),
+        params,
+        deadline,
+        reply,
+    };
+    loop {
+        if Instant::now() >= deadline {
+            return Err(RpcError::timeout());
+        }
+        match sender.try_send(message) {
+            Ok(()) => break,
+            Err(mpsc::TrySendError::Full(pending)) if priority => {
+                message = pending;
+                thread::sleep(
+                    CAPACITY_RETRY.min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(mpsc::TrySendError::Full(_)) => return Err(overload(method)),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err(unavailable()),
+        }
+    }
+    wait.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|err| match err {
-            mpsc::TrySendError::Full(_) => RpcError::busy(),
-            mpsc::TrySendError::Disconnected(_) => unavailable(),
-        })?;
-    wait.recv_timeout(timeout).map_err(|err| match err {
-        mpsc::RecvTimeoutError::Timeout => RpcError::timeout(),
-        mpsc::RecvTimeoutError::Disconnected => unavailable(),
-    })?
+            mpsc::RecvTimeoutError::Timeout => RpcError::timeout(),
+            mpsc::RecvTimeoutError::Disconnected => unavailable(),
+        })?
 }
 
 enum Response {
@@ -266,6 +361,8 @@ impl Drop for Slot {
 struct ConnectionLimits {
     ordinary: Arc<SlotPool>,
     long_lived: Arc<SlotPool>,
+    overflow: Arc<SlotPool>,
+    required: Arc<SlotPool>,
     first_request_timeout: Duration,
     idle_timeout: Duration,
     response_timeout: Duration,
@@ -277,6 +374,8 @@ impl Default for ConnectionLimits {
         Self {
             ordinary: SlotPool::new(MAX_ORDINARY_CLIENTS),
             long_lived: SlotPool::new(MAX_LONG_LIVED_CLIENTS),
+            overflow: SlotPool::new(MAX_OVERFLOW_CLIENTS),
+            required: SlotPool::new(MAX_REQUIRED_CLIENTS),
             first_request_timeout: FIRST_REQUEST_TIMEOUT,
             idle_timeout: IDLE_TIMEOUT,
             response_timeout: SCHEDULER_RESPONSE_TIMEOUT,
@@ -304,38 +403,52 @@ struct Session<'a> {
 
 impl Session<'_> {
     fn dispatch(&mut self, method: &str, params: Value) -> Result<Reply, RpcError> {
-        if self.timed_out {
+        if self.timed_out && !required(method) {
             return Err(RpcError::timeout());
         }
-        if matches!(
-            method,
-            "gate.acquire" | "gate.poll" | "events.follow" | "attach"
-        ) && !Arc::ptr_eq(&self.slot.0, &self.limits.long_lived)
+        let deadline = Instant::now()
+            + if lifecycle(method) {
+                self.limits.lifecycle_timeout
+            } else {
+                self.limits.response_timeout
+            };
+        if required(method) && Arc::ptr_eq(&self.slot.0, &self.limits.overflow) {
+            self.slot = loop {
+                if let Some(slot) = self.limits.required.acquire() {
+                    break slot;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    self.timed_out = true;
+                    return Err(RpcError::timeout());
+                }
+                thread::sleep(CAPACITY_RETRY.min(remaining));
+            };
+        } else if matches!(method, "gate.acquire" | "events.follow" | "attach")
+            && !Arc::ptr_eq(&self.slot.0, &self.limits.long_lived)
         {
             self.slot = self
                 .limits
                 .long_lived
                 .acquire()
-                .ok_or_else(RpcError::busy)?;
+                .ok_or_else(|| overload(method))?;
+        } else if Arc::ptr_eq(&self.slot.0, &self.limits.overflow)
+            || (Arc::ptr_eq(&self.slot.0, &self.limits.required) && !required(method))
+        {
+            self.slot = self
+                .limits
+                .ordinary
+                .acquire()
+                .ok_or_else(|| overload(method))?;
         }
-        let reply = call(
-            self.scheduler,
-            self.id,
-            method,
-            params,
-            if lifecycle(method) {
-                self.limits.lifecycle_timeout
-            } else {
-                self.limits.response_timeout
-            },
-        );
+        let reply = call(self.scheduler, self.id, method, params, deadline);
         if method == "gate.acquire"
             && self.gate == GateState::Idle
             && !matches!(&reply, Err(err) if err.code == BUSY)
         {
             self.gate = GateState::Unconfirmed;
         }
-        let reply = reply.inspect_err(|err| self.timed_out = err.code == RESPONSE_TIMEOUT)?;
+        let reply = reply.inspect_err(|err| self.timed_out |= err.code == RESPONSE_TIMEOUT)?;
         if let Reply::Value(value) = &reply {
             match (method, value["status"].as_str()) {
                 ("gate.acquire" | "gate.poll", Some("waiting" | "granted")) => {
@@ -366,7 +479,7 @@ fn refuse(mut stream: UnixStream) {
     // Refusals at accept time have no request ID. Do not stall the listener
     // while reporting overload to a client.
     if stream.set_nonblocking(true).is_ok() {
-        let _ = write_line(&mut stream, &error(Value::Null, RpcError::busy()));
+        let _ = write_line(&mut stream, &error(Value::Null, RpcError::timeout()));
     }
     let _ = stream.shutdown(Shutdown::Write);
 }
@@ -389,17 +502,15 @@ pub(crate) fn connection(stream: UnixStream, client: u64, scheduler: Scheduler) 
     )
 }
 
-fn serve_connection(stream: UnixStream, session: Session<'_>, accepted: Instant) -> Result<()> {
-    let (result, disconnect) = {
-        let mut session = session;
-        let result = serve_requests(stream, &mut session, accepted);
-        let disconnect =
-            (session.gate != GateState::Idle).then_some((session.scheduler, session.id));
-        (result, disconnect)
-    };
-    // Release the connection slot before scheduling required gate cleanup.
-    if let Some((scheduler, id)) = disconnect {
-        let _ = scheduler.send(Message::Disconnect(id));
+fn serve_connection(stream: UnixStream, mut session: Session<'_>, accepted: Instant) -> Result<()> {
+    let result = serve_requests(stream, &mut session, accepted);
+    if session.gate != GateState::Idle {
+        // Keep the slot while queuing cleanup so overload cannot accumulate
+        // an unbounded number of waiting connection threads.
+        let _ = session
+            .scheduler
+            .required
+            .send(Message::Disconnect(session.id));
     }
     result
 }
@@ -484,7 +595,6 @@ fn serve_requests(
             None
         } else {
             if !session.restore_ordinary_slot() {
-                refuse(stream);
                 break;
             }
             Some(Instant::now() + session.limits.idle_timeout)
@@ -496,7 +606,7 @@ fn serve_requests(
 fn follow(stream: &mut UnixStream, scheduler: &Scheduler, mut after: i64) -> Result<()> {
     while !peer_closed(stream, 0)? {
         let (reply, wait) = mpsc::channel();
-        scheduler.send(Message::Events { after, reply })?;
+        scheduler.ordinary.send(Message::Events { after, reply })?;
         let events = wait.recv()??;
         let has_more = events.len() == 256;
         for (sequence, event) in events {
@@ -617,7 +727,11 @@ fn start_client(
     if !same_user(&stream) {
         return None;
     }
-    let Some(slot) = limits.ordinary.acquire() else {
+    let Some(slot) = limits
+        .ordinary
+        .acquire()
+        .or_else(|| limits.overflow.acquire())
+    else {
         refuse(stream);
         return None;
     };
@@ -739,10 +853,10 @@ impl Client {
             };
             self.read_reply(timeout)?
         };
-        let connection_busy =
-            response.get("id").is_some_and(Value::is_null) && response["error"]["code"] == BUSY;
+        let connection_refused = response.get("id").is_some_and(Value::is_null)
+            && matches!(response["error"]["code"].as_i64(), Some(code) if code == i64::from(BUSY) || code == i64::from(RESPONSE_TIMEOUT));
         if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-            || (!connection_busy && response.get("id").and_then(Value::as_u64) != Some(id))
+            || (!connection_refused && response.get("id").and_then(Value::as_u64) != Some(id))
         {
             bail!("invalid JSON-RPC response");
         }
@@ -818,10 +932,10 @@ mod tests {
     }
 
     fn scheduler() -> (Scheduler, JoinHandle<()>) {
-        let (scheduler, messages) = mpsc::sync_channel(4);
+        let (scheduler, messages) = scheduler_channel(4);
         let worker = thread::spawn(move || {
             let mut gate = None;
-            for message in messages {
+            for message in messages.iter() {
                 match message {
                     Message::Request {
                         client,
@@ -933,7 +1047,7 @@ mod tests {
 
     #[test]
     fn scheduler_timeout_replies_with_error_and_releases_slot() {
-        let (scheduler, requests) = mpsc::sync_channel(1);
+        let (scheduler, requests) = scheduler_channel(1);
         let limits = Arc::new(ConnectionLimits {
             response_timeout: Duration::from_millis(40),
             ..limits()
@@ -950,7 +1064,7 @@ mod tests {
         worker.unwrap().join().unwrap();
         assert!(limits.ordinary.acquire().is_some());
 
-        let Message::Request { reply, .. } = requests.try_recv().unwrap() else {
+        let Message::Request { reply, .. } = requests.ordinary.try_recv().unwrap() else {
             panic!("expected the scheduler request");
         };
         assert!(reply.send(Ok(Reply::Value(json!([])))).is_err());
@@ -958,7 +1072,7 @@ mod tests {
 
     #[test]
     fn lifecycle_calls_wait_for_the_lifecycle_deadline() {
-        let (scheduler, requests) = mpsc::sync_channel(1);
+        let (scheduler, requests) = scheduler_channel(1);
         let limits = Arc::new(ConnectionLimits {
             response_timeout: Duration::from_millis(40),
             lifecycle_timeout: Duration::from_secs(5),
@@ -967,7 +1081,7 @@ mod tests {
         let (mut client, worker) = connect(1, &scheduler, &limits);
         client.response_timeout = Some(Duration::from_millis(40));
         let answer = thread::spawn(move || {
-            let Message::Request { method, reply, .. } = requests.recv().unwrap() else {
+            let Message::Request { method, reply, .. } = requests.ordinary.recv().unwrap() else {
                 panic!("expected the scheduler request");
             };
             assert_eq!(method, "run");
@@ -984,13 +1098,64 @@ mod tests {
 
     #[test]
     fn full_scheduler_queue_returns_busy() {
-        let (scheduler, _requests) = mpsc::sync_channel(0);
+        let (scheduler, _requests) = scheduler_channel(0);
         let limits = Arc::new(limits());
         let (mut client, worker) = connect(1, &scheduler, &limits);
         client.response_timeout = Some(Duration::from_secs(1));
         assert_busy(&mut client, "gate.acquire");
         drop(client);
         worker.unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn stop_uses_reserved_ingress_when_ordinary_connections_and_requests_are_full() {
+        let (scheduler, requests) = scheduler_channel(1);
+        let limits = Arc::new(limits());
+        let occupied = limits.ordinary.acquire().unwrap();
+        let (reply, _waiting) = mpsc::channel();
+        scheduler
+            .ordinary
+            .try_send(Message::Request {
+                client: 0,
+                method: "run".into(),
+                params: json!({}),
+                deadline: Instant::now() + Duration::from_secs(2),
+                reply,
+            })
+            .unwrap();
+
+        let (mut gate, gate_worker) = connect(1, &scheduler, &limits);
+        assert_busy(&mut gate, "gate.acquire");
+        drop(gate);
+        gate_worker.unwrap().join().unwrap();
+
+        let (mut client, stop_worker) = connect(2, &scheduler, &limits);
+        let finish = thread::spawn(move || {
+            let Message::Request {
+                method,
+                params,
+                reply,
+                ..
+            } = requests
+                .required
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+            else {
+                panic!("expected a stop request");
+            };
+            assert_eq!(method, "stop");
+            assert_eq!(params["id"], "a1");
+            reply
+                .send(Ok(Reply::Value(json!({"state": "Done"}))))
+                .unwrap();
+            assert!(requests.ordinary.try_recv().is_ok());
+        });
+        let response = client.call::<Value>("stop", json!({"id":"a1"})).unwrap();
+        assert_eq!(response["state"], "Done");
+        finish.join().unwrap();
+        drop(occupied);
+        drop(client);
+        stop_worker.unwrap().join().unwrap();
     }
 
     #[test]
@@ -1002,8 +1167,16 @@ mod tests {
         });
         let (mut idle, idle_worker) = connect(1, &scheduler, &limits);
         let (mut refused, worker) = connect(2, &scheduler, &limits);
-        assert!(worker.is_none());
-        assert_busy(&mut refused, "ls");
+        assert_eq!(
+            refused
+                .call::<Value>("ls", json!({}))
+                .unwrap_err()
+                .downcast_ref::<RpcError>()
+                .unwrap()
+                .code,
+            -32000
+        );
+        worker.unwrap().join().unwrap();
 
         assert_eq!(idle.stream.read(&mut [0]).unwrap(), 0);
         idle_worker.unwrap().join().unwrap();
@@ -1068,9 +1241,18 @@ mod tests {
             json!({"following":true})
         );
         let (mut client, worker) = connect(2, &scheduler, &limits);
-        for method in ["events.follow", "attach", "gate.acquire"] {
-            assert_busy(&mut client, method);
+        for method in ["events.follow", "attach"] {
+            assert_eq!(
+                client
+                    .call::<Value>(method, json!({}))
+                    .unwrap_err()
+                    .downcast_ref::<RpcError>()
+                    .unwrap()
+                    .code,
+                -32000
+            );
         }
+        assert_busy(&mut client, "gate.acquire");
         assert_eq!(client.call::<Value>("ls", json!({})).unwrap(), json!([]));
         drop(client);
         worker.unwrap().join().unwrap();

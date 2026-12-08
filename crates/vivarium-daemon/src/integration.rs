@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -273,27 +274,129 @@ pub(crate) fn executable(name: &OsStr) -> bool {
     })
 }
 
-/// Resolve the configured executable in the directory in which it will run.
-/// The per-agent shims wrap PATH commands; identify the underlying file.
+/// Resolve the configured executable before the per-agent PATH shims are added.
+/// Repo-local executables have the same identity in equivalent linked checkouts.
 pub(crate) fn binary_identity(
     cwd: &Path,
     program: &str,
 ) -> Option<vivarium_core::history::BinaryIdentity> {
-    let identity = |path: PathBuf| {
+    let cwd = fs::canonicalize(cwd).ok()?;
+    let identity = |path: PathBuf, relative: bool| {
         let path = fs::canonicalize(path).ok()?;
         let metadata = fs::metadata(&path).ok()?;
-        (metadata.is_file() && metadata.mode() & 0o111 != 0).then_some(
-            vivarium_core::history::BinaryIdentity {
-                path,
-                size: metadata.len(),
-                mtime_secs: metadata.mtime(),
-                mtime_nanos: metadata.mtime_nsec(),
-            },
-        )
+        if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+            return None;
+        }
+        let size = metadata.len();
+        let local = relative.then(|| path.strip_prefix(&cwd).ok()).flatten();
+        let (path, mtime_secs, mtime_nanos, fingerprint) = match local {
+            Some(relative) => (
+                relative.to_owned(),
+                0,
+                0,
+                Some(fingerprint(&path, &metadata)?),
+            ),
+            None => (path, metadata.mtime(), metadata.mtime_nsec(), None),
+        };
+        Some(vivarium_core::history::BinaryIdentity {
+            path,
+            size,
+            mtime_secs,
+            mtime_nanos,
+            fingerprint,
+        })
     };
     if program.contains('/') {
-        return identity(cwd.join(program));
+        return identity(cwd.join(program), Path::new(program).is_relative());
     }
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .find_map(|directory| identity(cwd.join(directory).join(program)))
+        .find_map(|directory| identity(cwd.join(&directory).join(program), directory.is_relative()))
+}
+
+fn fingerprint(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
+    const MAX_SIZE: u64 = 64 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 256;
+    type Key = (u64, u64, u64, i64, i64, i64, i64);
+    static CACHE: LazyLock<Mutex<BTreeMap<Key, u64>>> = LazyLock::new(Mutex::default);
+    let key = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    if metadata.len() > MAX_SIZE {
+        return None;
+    }
+    let expected = key(metadata);
+    if let Some(hash) = CACHE.lock().ok()?.get(&expected).copied() {
+        return Some(hash);
+    }
+    let mut file = File::open(path).ok()?;
+    if key(&file.metadata().ok()?) != expected {
+        return None;
+    }
+    // FNV-1a is stable across process restarts and requires no extra dependency.
+    let mut hash = 0xcbf29ce484222325_u64;
+    let mut buffer = [0; 8192];
+    let mut reader = (&mut file).take(MAX_SIZE + 1);
+    let mut len = 0;
+    loop {
+        let count = reader.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        len += count as u64;
+        for byte in &buffer[..count] {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    if len != metadata.len() || key(&file.metadata().ok()?) != expected {
+        return None;
+    }
+    let mut cache = CACHE.lock().ok()?;
+    if cache.len() >= MAX_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(expected, hash);
+    Some(hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_local_executable_identity_matches_across_checkouts() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let checkout = dir.path().join("checkout");
+        for (root, seconds) in [(&repo, 1), (&checkout, 2)] {
+            fs::create_dir(root).unwrap();
+            let program = root.join("agent");
+            fs::write(&program, "#!/bin/sh\necho first\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            File::open(program)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+
+        let admission = binary_identity(&repo, "./agent").unwrap();
+        let launch = binary_identity(&checkout, "./agent").unwrap();
+        assert_eq!(admission, launch);
+        assert_eq!(launch.path, Path::new("agent"));
+        let program = checkout.join("agent");
+        fs::write(&program, "#!/bin/sh\necho other\n").unwrap();
+        let changed = binary_identity(&checkout, "./agent").unwrap();
+        assert_eq!(changed.size, launch.size);
+        assert_ne!(changed, launch);
+    }
 }

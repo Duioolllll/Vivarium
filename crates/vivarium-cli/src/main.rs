@@ -190,7 +190,8 @@ fn execute(action: Action) -> Result<i32> {
             memory_max,
             cpu_max,
             cpu_weight,
-        } => print_agent(&client.call(
+        } => print_agent(&lifecycle_call(
+            &mut client,
             "run",
             json!({
                 "agent": agent,
@@ -253,9 +254,11 @@ fn execute(action: Action) -> Result<i32> {
             }
         }
         Action::Stop { id } => print_agent(&client.call("stop", json!({"id":id}))?),
-        Action::Resume { id } => print_agent(&client.call("resume", json!({"id":id}))?),
+        Action::Resume { id } => {
+            print_agent(&lifecycle_call(&mut client, "resume", json!({"id":id}))?)
+        }
         Action::Restore { id, cp } => {
-            let result: Value = client.call("restore", json!({"id":id,"cp":cp}))?;
+            let result: Value = lifecycle_call(&mut client, "restore", json!({"id":id,"cp":cp}))?;
             println!(
                 "restored cp-{cp}. Previous state archived as cp-{}",
                 result["saved"]
@@ -264,6 +267,42 @@ fn execute(action: Action) -> Result<i32> {
         _ => unreachable!("command handled before opening RPC client"),
     }
     Ok(0)
+}
+
+fn lifecycle_call<T: serde::de::DeserializeOwned>(
+    client: &mut Client,
+    method: &str,
+    mut params: Value,
+) -> Result<T> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("cannot generate a request ID"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let request_id = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    );
+    params["request_id"] = json!(request_id);
+
+    let id = params.get("id").and_then(Value::as_str).map(str::to_owned);
+    client.call(method, params).map_err(|err| {
+        let timed_out = err
+            .downcast_ref::<vivarium_daemon::RpcError>()
+            .is_some_and(vivarium_daemon::RpcError::is_timeout)
+            || err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|err| err.kind() == io::ErrorKind::TimedOut);
+        match (timed_out, id) {
+            (true, Some(id)) => anyhow::anyhow!("agent {id}: {err}"),
+            _ => err,
+        }
+    })
 }
 
 fn print_agent(agent: &AgentView) {

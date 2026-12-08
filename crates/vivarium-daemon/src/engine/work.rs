@@ -4,7 +4,8 @@ use std::sync::{
     Arc, Mutex,
 };
 
-use vivarium_core::pressure::Action;
+use vivarium_core::pressure::{memory_level, Action, Level};
+use vivarium_core::PsiResource;
 
 use super::enforce::{EndUsage, Monitor, PressureWork};
 use super::*;
@@ -69,14 +70,19 @@ pub(super) fn skip_busy(err: anyhow::Error) -> Result<()> {
 }
 
 pub(super) enum Completion {
-    Run(Run, Responder, Result<(PathBuf, Box<Config>)>),
+    Run(
+        Run,
+        Responder,
+        Option<Instant>,
+        Result<(PathBuf, Box<Config>)>,
+    ),
     Build {
         client: u64,
         generation: u64,
         ownership: Box<OwnershipRecord>,
         result: Result<Option<BuildCgroup>>,
     },
-    Agent(AgentId, u64, Box<Outcome>),
+    Agent(AgentId, u64, Duration, Box<Outcome>),
     Request(u64, Responder, Result<PreparedRequest>),
     BuildCleanup(BuildCgroup, bool, Result<bool>),
     #[cfg(test)]
@@ -119,7 +125,7 @@ pub(super) enum PreparedRequest {
 
 pub(super) enum Outcome {
     Launch(Result<()>, Option<OwnershipRecord>, Ownership),
-    Stop(Result<EndUsage>),
+    Stop(Result<Option<EndUsage>>),
     Evict(Result<u64>),
     Restore(Result<u64>),
     Monitor(Monitor),
@@ -147,6 +153,7 @@ pub(super) struct Flight {
     superseded: Option<u64>,
     cancel: Arc<AtomicBool>,
     eviction: Option<Eviction>,
+    restore_request: Option<(String, u64)>,
     pub(super) kind: Work,
     replies: Vec<Responder>,
     waiting_calls: Vec<(u64, String, Value, Responder)>,
@@ -332,7 +339,7 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    pub(super) fn schedule(&mut self, messages: mpsc::Receiver<Message>) {
+    pub(super) fn schedule(&mut self, messages: crate::rpc::Requests) {
         let mut next = Duration::ZERO;
         loop {
             self.scheduler_step(&mut next, self.start.elapsed());
@@ -346,9 +353,16 @@ impl<B: Backend> Engine<B> {
                     client,
                     method,
                     params,
+                    deadline,
                     reply,
                 }) => {
-                    self.dispatch(client, &method, params, reply);
+                    // A stop or cleanup already accepted at ingress remains required
+                    // even if the peer's reply deadline has passed.
+                    if Instant::now() >= deadline && !crate::rpc::required(&method) {
+                        let _ = reply.send(Err(RpcError::timeout()));
+                    } else {
+                        self.dispatch_before(client, &method, params, reply, Some(deadline));
+                    }
                 }
                 Ok(Message::Events { after, reply }) => {
                     let _ = reply.send(self.store.events(after));
@@ -386,6 +400,17 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn dispatch(&mut self, client: u64, method: &str, params: Value, reply: Responder) {
+        self.dispatch_before(client, method, params, reply, None);
+    }
+
+    fn dispatch_before(
+        &mut self,
+        client: u64,
+        method: &str,
+        params: Value,
+        reply: Responder,
+        deadline: Option<Instant>,
+    ) {
         // A workload can open its gate connection immediately after exec,
         // before the launch worker has handed the verified run back to us.
         let target = match method {
@@ -404,12 +429,20 @@ impl<B: Backend> Engine<B> {
         }
         let result = match method {
             "run" => parse(params).and_then(|run: Run| {
+                validate_request_id(run.request_id.as_deref())?;
+                if let Some(agent) = self.agent_for_run(&run) {
+                    let _ = reply.send(Ok(Reply::Value(json!(self.view(agent)))));
+                    return Ok(());
+                }
                 let config_path = self.paths.config.clone();
                 let reply = reply.clone();
                 self.workers
                     .submit(
                         Box::new(move |_| {
                             let result = (|| {
+                                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                                    return Err(RpcError::timeout().into());
+                                }
                                 let repo = repository(&run.repo)?;
                                 let config =
                                     load_config(&config_path, Some(&repo)).map_err(|err| {
@@ -421,22 +454,24 @@ impl<B: Backend> Engine<B> {
                                     })?;
                                 Ok((repo, Box::new(config)))
                             })();
-                            Completion::Run(run, reply, result)
+                            Completion::Run(run, reply, deadline, result)
                         }),
                         Lane::Lifecycle,
                     )
                     .map_err(public_error)
             }),
-            "resume" => parse(params).and_then(|ById { id }| {
-                self.resume(&id)
+            "resume" => parse(params).and_then(|Resume { id, request_id }| {
+                validate_request_id(request_id.as_deref())?;
+                self.resume(&id, request_id)
                     .map(|view| self.launch_reply(view, reply.clone()))
                     .map_err(public_error)
             }),
             "stop" => parse(params).and_then(|ById { id }| {
                 self.request_stop(&id, reply.clone()).map_err(public_error)
             }),
-            "restore" => parse(params).and_then(|Restore { id, cp }| {
-                self.start_restore(&id, cp, reply.clone())
+            "restore" => parse(params).and_then(|Restore { id, cp, request_id }| {
+                validate_request_id(request_id.as_deref())?;
+                self.start_restore(&id, cp, request_id, reply.clone(), deadline)
                     .map_err(public_error)
             }),
             "attach" => parse(params).and_then(|Attach { id, tty, term }| {
@@ -724,13 +759,10 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn drain_work(&mut self, now: Duration) {
-        self.expire_evictions(now);
-        for _ in 0..32 {
-            let Ok((lane, completion)) = self.workers.completions.try_recv() else {
-                break;
-            };
+        while let Ok((lane, completion)) = self.workers.completions.try_recv() {
             self.receive_work(lane, completion);
         }
+        self.expire_evictions(now);
     }
 
     #[cfg(test)]
@@ -803,7 +835,15 @@ impl<B: Backend> Engine<B> {
                 }
             },
             Completion::ShimCleanup => self.shims_cleanup_active = false,
-            Completion::Run(run, reply, result) => {
+            Completion::Run(run, reply, deadline, result) => {
+                if let Some(agent) = self.agent_for_run(&run) {
+                    let _ = reply.send(Ok(Reply::Value(json!(self.view(agent)))));
+                    return;
+                }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    let _ = reply.send(Err(RpcError::timeout()));
+                    return;
+                }
                 match result.and_then(|(repo, config)| self.run(run, repo, *config)) {
                     Ok(view) => self.launch_reply(view, reply),
                     Err(err) => {
@@ -819,12 +859,30 @@ impl<B: Backend> Engine<B> {
             } => {
                 self.finish_gate_preparation(client, generation, &ownership, result);
             }
-            Completion::Agent(id, generation, result) => {
+            Completion::Agent(id, generation, finished_at, result) => {
+                let mut result = *result;
+                if let Outcome::Evict(Ok(checkpoint)) = result {
+                    if let Err(err) = self.store.snapshot(&id, checkpoint, &timestamp()) {
+                        eprintln!(
+                            "vivarium: cannot register checkpoint {checkpoint} for {id}: {err}"
+                        );
+                        result = Outcome::Evict(Err(err));
+                    }
+                }
                 if self.detached_evictions.get(&id) == Some(&generation) {
                     self.detached_evictions.remove(&id);
                     return;
                 }
-                if let Err(err) = self.complete_work(&id, generation, *result) {
+                if self.flights.get(&id).is_some_and(|flight| {
+                    (flight.generation == generation || flight.superseded == Some(generation))
+                        && flight
+                            .eviction
+                            .as_ref()
+                            .is_some_and(|eviction| finished_at >= eviction.deadline)
+                }) {
+                    result = Outcome::Evict(Err(anyhow!("eviction snapshot deadline expired")));
+                }
+                if let Err(err) = self.complete_work(&id, generation, result) {
                     eprintln!("vivarium: {err}");
                 }
             }
@@ -859,11 +917,11 @@ impl<B: Backend> Engine<B> {
         );
         let generation = self.next_generation(&id);
         let cancel = Arc::new(AtomicBool::new(false));
-        let (token, target) = (cancel.clone(), id.clone());
+        let (token, target, start) = (cancel.clone(), id.clone(), self.start);
         self.workers.submit(
             Box::new(move |backend| {
                 let result = task(backend, &token);
-                Completion::Agent(target, generation, Box::new(result))
+                Completion::Agent(target, generation, start.elapsed(), Box::new(result))
             }),
             match kind {
                 Work::Monitor | Work::Pressure => Lane::Monitor,
@@ -876,6 +934,7 @@ impl<B: Backend> Engine<B> {
             superseded: None,
             cancel,
             eviction: None,
+            restore_request: None,
             kind,
             replies: Vec::new(),
             waiting_calls: Vec::new(),
@@ -916,24 +975,31 @@ impl<B: Backend> Engine<B> {
 
     fn request_stop(&mut self, id: &AgentId, reply: Responder) -> Result<()> {
         let mut agent = self.get(id)?;
-        let intent = StopIntent {
-            state: AgentState::Done,
-            reason: "user_stop".into(),
-            checkpoint: None,
-        };
+        let kind = self.flights.get(id).map(|flight| flight.kind);
+        if agent.ownership.is_some() || kind == Some(Work::Launch) {
+            let previous = agent.stop_intent.as_ref();
+            let intent = StopIntent {
+                state: AgentState::Done,
+                reason: "user_stop".into(),
+                checkpoint: previous.and_then(|intent| intent.checkpoint),
+                started: previous.is_some_and(|intent| intent.started),
+            };
+            if previous != Some(&intent) {
+                agent.stop_intent = Some(intent);
+                if kind == Some(Work::Launch) {
+                    self.store
+                        .cancel_launch(id, agent.stop_intent.as_ref().unwrap())?;
+                    self.agents.insert(id.clone(), agent.clone());
+                } else {
+                    self.put(agent.clone(), None)?;
+                }
+            }
+        }
         if let Some(flight) = self.flights.get(id) {
             match flight.kind {
                 Work::Launch | Work::Evict | Work::Monitor | Work::Pressure
                     if flight.superseded.is_none() =>
                 {
-                    if flight.kind == Work::Launch {
-                        self.store.cancel_launch(id, &intent)?;
-                        agent.stop_intent = Some(intent);
-                        self.agents.insert(id.clone(), agent);
-                    } else {
-                        agent.stop_intent = Some(intent);
-                        self.put(agent, None)?;
-                    }
                     let generation = self.next_generation(id);
                     let preempt_at = self.start.elapsed() + STOP_PREEMPT;
                     let flight = self.flights.get_mut(id).expect("pending work");
@@ -960,10 +1026,6 @@ impl<B: Backend> Engine<B> {
                 .replies
                 .push(reply);
         } else if agent.ownership.is_some() {
-            if agent.stop_intent.is_none() {
-                agent.stop_intent = Some(intent);
-                self.put(agent.clone(), None)?;
-            }
             self.queue_stop(agent, &mut vec![reply])?;
         } else {
             if agent.state != AgentState::Done {
@@ -1014,30 +1076,64 @@ impl<B: Backend> Engine<B> {
     }
 
     fn start_stop(&mut self, agent: Agent) -> Result<&mut Flight> {
-        let log_manifest = agent
-            .stop_intent
-            .as_ref()
-            .is_some_and(|intent| intent.reason == "memory_emergency_no_checkpoint");
+        let emergency = agent.stop_intent.as_ref().is_some_and(|intent| {
+            intent.state == AgentState::Evicted && intent.checkpoint.is_none()
+        });
+        let paths = self.paths.clone();
         let record = agent.ownership.context("no ownership record")?;
         self.submit(agent.id, Work::Stop, move |backend, token| {
             Outcome::Stop((|| {
                 check_cancelled(token)?;
-                let before = EndUsage::read(backend.platform(), &record);
-                if let Err(err) = verify(backend, &record) {
-                    if backend.exited(&record).unwrap_or(false) {
-                        return Ok(EndUsage::read(backend.platform(), &record).or_earlier(before));
+                let platform = backend.platform();
+                let before = EndUsage::read(platform, &record);
+                let verification = verify(backend, &record);
+                let exited = verification.is_err() && backend.exited(&record).unwrap_or(false);
+                let mut log_manifest = false;
+                if emergency {
+                    let store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
+                    let current = store.agent(&record.agent)?;
+                    anyhow::ensure!(
+                        current.ownership.as_ref() == Some(&record),
+                        "agent ownership changed"
+                    );
+                    let intent = current.stop_intent.context("no stop record")?;
+                    log_manifest = intent.state == AgentState::Evicted;
+                    if intent.pending_emergency() {
+                        if exited {
+                            return Ok(None);
+                        }
+                        let config = load_config(&paths.config, None)?;
+                        let critical = config.allow_eviction_without_checkpoint
+                            && platform.host_memory().is_ok_and(|host| {
+                                memory_level(
+                                    host,
+                                    platform
+                                        .host_psi(PsiResource::Memory)
+                                        .unwrap_or(Metric::Unavailable),
+                                    config.admission.headroom,
+                                    config.pressure.memory,
+                                ) == Level::Critical
+                            });
+                        if !critical {
+                            return Ok(None);
+                        }
+                        if verification.is_ok() {
+                            store.begin_emergency_stop(&record)?;
+                        }
                     }
-                    return Err(err);
                 }
+                if exited {
+                    return Ok(Some(EndUsage::read(platform, &record).or_earlier(before)));
+                }
+                verification?;
+                let left = platform
+                    .terminate(&record, TERM_GRACE)
+                    .context("cannot stop the agent")?;
+                anyhow::ensure!(left == 0, "processes remain after stop");
                 if log_manifest {
                     log_eviction_manifest(&record);
                 }
-                let left = backend
-                    .platform()
-                    .terminate(&record.agent, TERM_GRACE)
-                    .context("cannot stop the agent")?;
-                anyhow::ensure!(left == 0, "processes remain after stop");
-                Ok(EndUsage::read(backend.platform(), &record).or_earlier(before))
+                Ok(Some(EndUsage::read(platform, &record).or_earlier(before)))
             })())
         })
     }
@@ -1058,9 +1154,7 @@ impl<B: Backend> Engine<B> {
                 check_cancelled(token)?;
                 let platform = backend.platform();
                 let caps = platform.capabilities();
-                let frozen =
-                    caps.cgroup_freeze && platform.freeze_children(&record.agent, true).is_ok();
-                check_cancelled(token)?;
+                let frozen = caps.cgroup_freeze && platform.freeze_children(&record, true).is_ok();
                 if frozen {
                     status.store(CHECKPOINT_FROZEN, Ordering::Release);
                 } else if !agent.throttle.memory_high && caps.delegated_memory {
@@ -1071,7 +1165,7 @@ impl<B: Backend> Engine<B> {
                             memory_high: Some(usage.memory_current.min(agent.memory_max)),
                             ..Limits::default()
                         };
-                        if platform.set_limits(&record.agent, &limits).is_ok() {
+                        if platform.set_limits(&record, &limits).is_ok() {
                             status.store(CHECKPOINT_MEMORY_HIGH, Ordering::Release);
                         }
                     }
@@ -1150,8 +1244,37 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    fn start_restore(&mut self, id: &AgentId, cp: u64, reply: Responder) -> Result<()> {
+    fn start_restore(
+        &mut self,
+        id: &AgentId,
+        cp: u64,
+        request_id: Option<String>,
+        reply: Responder,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         let agent = self.get(id)?;
+        if let Some(request_id) = &request_id {
+            if let Some(&(requested, saved)) = agent.restore_requests.get(request_id) {
+                anyhow::ensure!(
+                    cp == requested,
+                    "request ID already used for a different checkpoint"
+                );
+                let _ = reply.send(Ok(Reply::Value(json!({"saved": saved}))));
+                return Ok(());
+            }
+            if let Some(flight) = self.flights.get_mut(id) {
+                if let Some((pending, requested)) = &flight.restore_request {
+                    if pending == request_id {
+                        anyhow::ensure!(
+                            cp == *requested,
+                            "request ID already used for a different checkpoint"
+                        );
+                        flight.replies.push(reply);
+                        return Ok(());
+                    }
+                }
+            }
+        }
         anyhow::ensure!(
             agent.ownership.is_none() && agent.state != AgentState::Starting,
             "stop the agent before restoring"
@@ -1160,11 +1283,14 @@ impl<B: Backend> Engine<B> {
         anyhow::ensure!(self.store.has_snapshot(id, cp)?, "checkpoint not found");
         let paths = self.paths.clone();
         let target = id.clone();
-        self.submit(id.clone(), Work::Restore, move |backend, token| {
+        let flight = self.submit(id.clone(), Work::Restore, move |backend, token| {
             Outcome::Restore((|| {
                 check_cancelled(token)?;
                 let config = load_config(&paths.config, Some(&agent.repo))?;
                 let store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Err(RpcError::timeout().into());
+                }
                 backend
                     .restore(
                         &worktree,
@@ -1175,9 +1301,9 @@ impl<B: Backend> Engine<B> {
                     )
                     .context("failed to restore the checkpoint")
             })())
-        })?
-        .replies
-        .push(reply);
+        })?;
+        flight.restore_request = request_id.map(|request_id| (request_id, cp));
+        flight.replies.push(reply);
         Ok(())
     }
 
@@ -1303,11 +1429,11 @@ impl<B: Backend> Engine<B> {
         let durable = self.store.agent(id)?;
         anyhow::ensure!(
             current.state == durable.state
-                && current.stop_intent == durable.stop_intent
+                && (flight.kind == Work::Stop || current.stop_intent == durable.stop_intent)
                 && (flight.kind == Work::Launch || current.ownership == durable.ownership),
             "agent changed during background work"
         );
-        let mut agent = if flight.kind == Work::Launch {
+        let mut agent = if matches!(flight.kind, Work::Launch | Work::Stop) {
             durable
         } else {
             current
@@ -1356,6 +1482,34 @@ impl<B: Backend> Engine<B> {
                 }
             }
             Outcome::Stop(result) => {
+                // Start markers and user upgrades can both be written while
+                // termination is in flight. Reconcile against the durable intent.
+                self.agents.insert(id.clone(), agent.clone());
+                if matches!(result, Ok(None)) {
+                    if agent
+                        .stop_intent
+                        .as_ref()
+                        .is_some_and(StopIntent::pending_emergency)
+                    {
+                        agent.stop_intent = None;
+                        let state = if agent.throttle.reason().is_some() {
+                            AgentState::Throttled
+                        } else {
+                            AgentState::Running
+                        };
+                        self.change(agent, state, "emergency_eviction_cancelled", None)?;
+                        self.stop_retry.remove(id);
+                        self.checkpoint_holds.remove(id);
+                        self.pressure.record_outcome(
+                            Action::Evict(id.clone()),
+                            false,
+                            self.start.elapsed(),
+                        );
+                    } else {
+                        self.queue_stop(agent, &mut flight.replies)?;
+                    }
+                    return Ok(None);
+                }
                 if result.is_err() {
                     let now = self.start.elapsed();
                     let delay = self
@@ -1377,16 +1531,12 @@ impl<B: Backend> Engine<B> {
                         result.as_ref().map(|_| ()).map_err(|err| anyhow!("{err}")),
                     );
                 }
-                self.complete_stop_with_usage(agent, result?)?;
+                self.complete_stop_with_usage(agent, result?.expect("stop result"))?;
             }
             Outcome::Evict(result) => {
+                let checkpoint = result.ok();
                 if agent.stop_intent.is_none() {
-                    let checkpoint = result
-                        .ok()
-                        .filter(|cp| self.store.snapshot(id, *cp, &timestamp()).is_ok());
-                    if checkpoint.is_none()
-                        && !(self.memory_critical && self.allow_eviction_without_checkpoint)
-                    {
+                    if checkpoint.is_none() {
                         let control = flight
                             .eviction
                             .as_ref()
@@ -1395,6 +1545,10 @@ impl<B: Backend> Engine<B> {
                             .load(Ordering::Acquire);
                         agent.throttle.cpu_freeze |= control == CHECKPOINT_FROZEN;
                         agent.throttle.memory_high |= control == CHECKPOINT_MEMORY_HIGH;
+                    }
+                    if checkpoint.is_none()
+                        && !(self.memory_critical && self.allow_eviction_without_checkpoint)
+                    {
                         let state = if agent.throttle.reason().is_some() {
                             AgentState::Throttled
                         } else {
@@ -1419,6 +1573,7 @@ impl<B: Backend> Engine<B> {
                         }
                         .into(),
                         checkpoint,
+                        started: false,
                     });
                     self.put(agent.clone(), None)?;
                 }
@@ -1440,6 +1595,11 @@ impl<B: Backend> Engine<B> {
             }
             Outcome::Restore(result) => {
                 let saved = result?;
+                if let Some((request_id, checkpoint)) = flight.restore_request.take() {
+                    agent
+                        .restore_requests
+                        .insert(request_id, (checkpoint, saved));
+                }
                 let state = agent.state;
                 self.change(agent, state, "checkpoint_restored", Some(saved))?;
                 return Ok(Some(saved));
@@ -1479,8 +1639,17 @@ fn log_eviction_manifest(record: &OwnershipRecord) {
     );
 }
 
+fn validate_request_id(request_id: Option<&str>) -> Result<(), RpcError> {
+    if request_id.is_some_and(|id| id.is_empty() || id.len() > 128) {
+        return Err(RpcError::invalid());
+    }
+    Ok(())
+}
+
 pub(super) fn work_error(err: &anyhow::Error) -> RpcError {
-    if err.is::<Busy>() {
+    if let Some(error) = err.downcast_ref::<RpcError>() {
+        error.clone()
+    } else if err.is::<Busy>() {
         RpcError::new(-32001, err.to_string())
     } else {
         RpcError::domain(err.to_string())
@@ -1578,7 +1747,7 @@ fn launch<B: Backend>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{blocked_launch, paths, row, FakePlatform};
+    use super::super::tests::{blocked_launch, eviction_fixture, paths, row, FakePlatform};
     use super::*;
     use crate::store::UsageSource;
 
@@ -2045,6 +2214,116 @@ mod tests {
         engine.tick_at(SAMPLE_INTERVAL).unwrap();
         assert!(matches!(engine.flights[&id].kind, Work::Monitor));
         engine.await_work();
+    }
+
+    #[test]
+    fn queued_checkpointed_eviction_upgrades_to_done() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut engine, _, id) = eviction_fixture(&dir, false);
+        for _ in 0..STOP_CAPACITY {
+            engine
+                .workers
+                .submit(Box::new(|_| Completion::History), Lane::Stop)
+                .unwrap();
+        }
+        let mut agent = engine.get(&id).unwrap();
+        engine.store.snapshot(&id, 1, &timestamp()).unwrap();
+        agent.stop_intent = Some(StopIntent {
+            state: AgentState::Evicted,
+            reason: "memory_pressure".into(),
+            checkpoint: Some(1),
+            started: false,
+        });
+        engine.put(agent.clone(), None).unwrap();
+        engine.queue_stop(agent, &mut Vec::new()).unwrap();
+        assert!(!engine.flights.contains_key(&id));
+        let intent = engine.store.agent(&id).unwrap().stop_intent.unwrap();
+        assert_eq!(
+            (intent.state, intent.checkpoint),
+            (AgentState::Evicted, Some(1))
+        );
+
+        let (reply, stopped) = mpsc::channel();
+        engine.dispatch(1, "stop", json!({"id":id}), reply);
+        let intent = engine.store.agent(&id).unwrap().stop_intent.unwrap();
+        assert_eq!(
+            (intent.state, intent.checkpoint),
+            (AgentState::Done, Some(1))
+        );
+        assert!(stopped.try_recv().is_err());
+        engine.await_work();
+        engine.tick_at(SAMPLE_INTERVAL).unwrap();
+        engine.await_work();
+        assert!(
+            matches!(stopped.try_recv(), Ok(Ok(Reply::Value(value))) if value["state"] == "Done")
+        );
+        assert!(engine.admission.queue_position(&id).is_none());
+    }
+
+    #[test]
+    fn queued_emergency_eviction_is_cancelled_when_pressure_clears() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut engine, _, id) = eviction_fixture(&dir, true);
+        for _ in 0..STOP_CAPACITY {
+            engine
+                .workers
+                .submit(Box::new(|_| Completion::History), Lane::Stop)
+                .unwrap();
+        }
+        let mut agent = engine.get(&id).unwrap();
+        agent.stop_intent = Some(StopIntent {
+            state: AgentState::Evicted,
+            reason: "memory_emergency_no_checkpoint".into(),
+            checkpoint: None,
+            started: false,
+        });
+        engine.put(agent.clone(), None).unwrap();
+        engine.queue_stop(agent, &mut Vec::new()).unwrap();
+        assert!(!engine.flights.contains_key(&id));
+        // A queued intention may reflect a prior critical sample. Only the
+        // stop worker's fresh sample decides if it can terminate.
+        engine.memory_critical = true;
+        engine.await_work();
+        engine
+            .retry_stop(engine.get(&id).unwrap(), SAMPLE_INTERVAL)
+            .unwrap();
+        engine.await_work();
+        let agent = engine.get(&id).unwrap();
+        assert!(agent.ownership.is_some());
+        assert!(agent.stop_intent.is_none());
+        assert_eq!(agent.state, AgentState::Running);
+        assert_eq!(
+            agent.reason.as_deref(),
+            Some("emergency_eviction_cancelled")
+        );
+    }
+
+    #[test]
+    fn snapshot_published_before_deadline_is_processed_even_if_drained_afterwards() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut engine, _, id) = eviction_fixture(&dir, false);
+        engine.start_eviction(&id).unwrap();
+        let deadline = engine.flights[&id].eviction.as_ref().unwrap().deadline;
+        let completion = engine
+            .workers
+            .completions
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert!(
+            matches!(&completion.1, Completion::Agent(_, _, finished_at, outcome)
+            if *finished_at < deadline && matches!(outcome.as_ref(), Outcome::Evict(Ok(1))))
+        );
+        // Put the work already published back on the receive queue and let
+        // the scheduler wake after the eviction's deadline.
+        let (publish, pending) = mpsc::channel();
+        let workers = std::mem::replace(&mut engine.workers.completions, pending);
+        publish.send(completion).unwrap();
+        engine.drain_work(deadline + Duration::from_millis(1));
+        engine.workers.completions = workers;
+        engine.await_work();
+
+        assert!(engine.store.has_snapshot(&id, 1).unwrap());
+        assert_eq!(engine.get(&id).unwrap().state, AgentState::Evicted);
     }
 
     #[test]

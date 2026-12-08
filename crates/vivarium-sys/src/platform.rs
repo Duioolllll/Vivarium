@@ -96,6 +96,18 @@ impl LinuxPlatform {
         Ok(())
     }
 
+    /// Register only the run still occupying the slot under the platform lock.
+    pub fn register_current_ownership(
+        &self,
+        record: &OwnershipRecord,
+    ) -> Result<(), PlatformError> {
+        let _guard = self.lock(&record.agent)?;
+        let dir = self.slot_dir(&record.agent)?;
+        let slot = load_owned(&dir, &record.agent)?;
+        ownership::record_matches(&dir, &slot, record)?;
+        self.register_ownership(record.clone())
+    }
+
     pub fn forget_ownership(&self, agent: &AgentId) -> Result<(), PlatformError> {
         self.records.lock().map_err(other)?.remove(agent);
         Ok(())
@@ -435,8 +447,8 @@ impl LinuxPlatform {
         wait_runtime(&dir, &slot)
     }
 
-    pub fn clear_cpu_max(&self, agent: &AgentId) -> Result<(), PlatformError> {
-        self.control_group(agent, |group| {
+    pub fn clear_cpu_max(&self, expected: &OwnershipRecord) -> Result<(), PlatformError> {
+        self.control_group(expected, |group| {
             let path = group.join("cpu.max");
             let text = cgroup::read(&path)?;
             let period = text
@@ -452,8 +464,12 @@ impl LinuxPlatform {
         })
     }
 
-    pub fn set_io_weight(&self, agent: &AgentId, weight: Option<u32>) -> Result<(), PlatformError> {
-        self.control_group(agent, |group| {
+    pub fn set_io_weight(
+        &self,
+        expected: &OwnershipRecord,
+        weight: Option<u32>,
+    ) -> Result<(), PlatformError> {
+        self.control_group(expected, |group| {
             let weight = weight.unwrap_or(100);
             if !(1..=10_000).contains(&weight) {
                 return Err(other("I/O weight must be between 1 and 10000"));
@@ -678,7 +694,11 @@ impl LinuxPlatform {
         lock(&self.slot_dir(agent)?.with_extension("lock"))
     }
 
-    fn verified(&self, agent: &AgentId) -> Result<(PathBuf, Slot, Members), PlatformError> {
+    fn verified(
+        &self,
+        agent: &AgentId,
+        expected: Option<&OwnershipRecord>,
+    ) -> Result<(PathBuf, Slot, Members), PlatformError> {
         let record = self
             .records
             .lock()
@@ -686,6 +706,9 @@ impl LinuxPlatform {
             .get(agent)
             .cloned()
             .ok_or_else(|| refused(agent, "no SQLite record was registered"))?;
+        if expected.is_some_and(|expected| expected != &record) {
+            return Err(refused(agent, "the requested run no longer owns the agent"));
+        }
         let dir = self.slot_dir(agent)?;
         let slot = load_owned(&dir, agent)?;
         let members = ownership::verify(&dir, &slot, &record)?;
@@ -743,11 +766,12 @@ impl LinuxPlatform {
 
     fn control_group<T>(
         &self,
-        agent: &AgentId,
+        expected: &OwnershipRecord,
         operation: impl FnOnce(&Path) -> Result<T, PlatformError>,
     ) -> Result<T, PlatformError> {
+        let agent = &expected.agent;
         let _guard = self.lock(agent)?;
-        let (_, slot, _) = self.verified(agent)?;
+        let (_, slot, _) = self.verified(agent, Some(expected))?;
         let scope = slot
             .scope
             .ok_or_else(|| unavailable("delegated agent cgroup"))?;
@@ -888,7 +912,7 @@ impl Platform for LinuxPlatform {
 
     fn pressure_controls(&self, agent: &AgentId) -> Result<PressureControls, PlatformError> {
         let _guard = self.lock(agent)?;
-        let (_, slot, _) = self.verified(agent)?;
+        let (_, slot, _) = self.verified(agent, None)?;
         let scope = slot
             .scope
             .ok_or_else(|| unavailable("delegated agent cgroup"))?;
@@ -968,17 +992,22 @@ impl Platform for LinuxPlatform {
         })
     }
 
-    fn set_limits(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError> {
-        self.control_group(agent, |group| cgroup::apply_limits(group, limits))
+    fn set_limits(&self, expected: &OwnershipRecord, limits: &Limits) -> Result<(), PlatformError> {
+        self.control_group(expected, |group| cgroup::apply_limits(group, limits))
     }
 
-    fn reclaim(&self, agent: &AgentId, bytes: u64) -> Result<u64, PlatformError> {
-        self.control_group(agent, |group| cgroup::reclaim(group, bytes))
+    fn reclaim(&self, expected: &OwnershipRecord, bytes: u64) -> Result<u64, PlatformError> {
+        self.control_group(expected, |group| cgroup::reclaim(group, bytes))
     }
 
-    fn freeze_children(&self, agent: &AgentId, frozen: bool) -> Result<(), PlatformError> {
+    fn freeze_children(
+        &self,
+        expected: &OwnershipRecord,
+        frozen: bool,
+    ) -> Result<(), PlatformError> {
+        let agent = &expected.agent;
         let _guard = self.lock(agent)?;
-        let (dir, slot, mut members) = self.verified(agent)?;
+        let (dir, slot, mut members) = self.verified(agent, Some(expected))?;
         let scope = slot
             .scope
             .as_ref()
@@ -1048,9 +1077,14 @@ impl Platform for LinuxPlatform {
         result
     }
 
-    fn terminate(&self, agent: &AgentId, grace: Duration) -> Result<usize, PlatformError> {
+    fn terminate(
+        &self,
+        expected: &OwnershipRecord,
+        grace: Duration,
+    ) -> Result<usize, PlatformError> {
+        let agent = &expected.agent;
         let _guard = self.lock(agent)?;
-        let (dir, slot, mut members) = self.verified(agent)?;
+        let (dir, slot, mut members) = self.verified(agent, Some(expected))?;
         // Frozen children cannot handle SIGINT/SIGTERM. Thaw them so the graceful
         // steps have a chance; cgroup.kill still covers a failed thaw.
         if let Some(scope) = slot.scope.as_ref() {

@@ -223,7 +223,6 @@ impl<B: Backend> PressureWork<'_, B> {
 
     fn enforce(&self, action: &Action) -> Result<()> {
         check_cancelled(self.token)?;
-        let id = &self.record.agent;
         let platform = self.backend.platform();
         let limits = match action {
             Action::SetMemoryHigh { bytes, .. } => Limits {
@@ -251,18 +250,27 @@ impl<B: Backend> PressureWork<'_, B> {
                     !self.memory_blocked.load(Ordering::Acquire),
                     "memory pressure prevents freezing"
                 );
-                return platform.freeze_children(id, true).map_err(Into::into);
+                return platform
+                    .freeze_children(self.record, true)
+                    .map_err(Into::into);
             }
             Action::ThawChildren(_) => {
-                return platform.freeze_children(id, false).map_err(Into::into)
+                return platform
+                    .freeze_children(self.record, false)
+                    .map_err(Into::into)
             }
             Action::Reclaim { bytes, .. } => {
-                return platform.reclaim(id, *bytes).map(|_| ()).map_err(Into::into);
+                return platform
+                    .reclaim(self.record, *bytes)
+                    .map(|_| ())
+                    .map_err(Into::into);
             }
             Action::StopIdleDevServer(_) => bail!("idle dev server control is unavailable"),
             _ => bail!("invalid per-agent pressure action"),
         };
-        platform.set_limits(id, &limits).map_err(Into::into)
+        platform
+            .set_limits(self.record, &limits)
+            .map_err(Into::into)
     }
 
     fn read_back(&self, action: &Action) -> Result<()> {

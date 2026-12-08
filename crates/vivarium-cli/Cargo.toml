@@ -21,6 +21,7 @@ clap = { version = "~4.5.0", features = ["derive", "env"] }
 crossterm = "0.28"
 ratatui = "0.29"
 libc = "0.2"
+getrandom = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 rustix = { version = "1", features = ["event", "fs", "net", "process"] }
 shlex = "2"

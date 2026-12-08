@@ -156,7 +156,7 @@ impl<B: Backend> Daemon<B> {
     pub fn serve(self) -> Result<()> {
         self.paths.prepare()?;
         let socket = Socket::bind(&self.paths.socket, &self.paths.runtime.join("daemon.lock"))?;
-        let (sender, messages) = mpsc::sync_channel(128);
+        let (sender, messages) = crate::rpc::scheduler_channel(128);
         let mut engine = Engine::new(self.backend, self.paths)?;
         let worker = std::thread::Builder::new()
             .name("vivarium-scheduler".into())
@@ -289,6 +289,7 @@ struct ById {
 #[derive(Default, Deserialize)]
 struct Run {
     agent: String,
+    request_id: Option<String>,
     repo: PathBuf,
     priority: Option<Priority>,
     memory_reserve_bytes: Option<u64>,
@@ -298,9 +299,16 @@ struct Run {
 }
 
 #[derive(Deserialize)]
+struct Resume {
+    id: AgentId,
+    request_id: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Restore {
     id: AgentId,
     cp: u64,
+    request_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -605,7 +613,17 @@ impl<B: Backend> Engine<B> {
         Ok((estimate, source))
     }
 
+    fn agent_for_run(&self, run: &Run) -> Option<&Agent> {
+        let request_id = run.request_id.as_ref()?;
+        self.agents
+            .values()
+            .find(|agent| agent.request_id.as_ref() == Some(request_id))
+    }
+
     fn run(&mut self, run: Run, repo: PathBuf, config: Config) -> Result<AgentView> {
+        if let Some(agent) = self.agent_for_run(&run) {
+            return Ok(self.view(agent));
+        }
         anyhow::ensure!(self.workers.lifecycle_available(), Busy);
         let provider = config
             .agents
@@ -618,6 +636,10 @@ impl<B: Backend> Engine<B> {
             provider.memory_max_mb.map(|mb| mb * MIB),
             &mut sources.memory_max,
         );
+        let enforced_max = max.filter(|_| self.caps.delegated_memory);
+        if max.is_some() && enforced_max.is_none() {
+            eprintln!("vivarium: this host cannot enforce the requested hard memory cap");
+        }
         let reserve = prefer_cli(
             run.memory_reserve_bytes,
             provider.memory_reserve_mb.map(|mb| mb * MIB),
@@ -628,14 +650,14 @@ impl<B: Backend> Engine<B> {
             config.admission.floor_bytes(reserve)
         } else {
             let (bytes, source) =
-                self.agent_estimate(&run, &repo, &config, capacity.unwrap_or(0), max)?;
+                self.agent_estimate(&run, &repo, &config, capacity.unwrap_or(0), enforced_max)?;
             sources.memory_reserve = source;
             bytes
         };
         // A workload capped by memory.max can never use more than that cap, so
         // an automatic estimate above a manual max only over-reserves. Lower
         // it to the cap. A reserve the user set explicitly is still validated.
-        let estimate = match (reserve, max) {
+        let estimate = match (reserve, enforced_max) {
             (None, Some(max)) if max > 0 => estimate.min(max),
             _ => estimate,
         };
@@ -647,7 +669,7 @@ impl<B: Backend> Engine<B> {
         }
         let memory_max = if let Some(max) = max {
             anyhow::ensure!(
-                max > 0 && max >= estimate,
+                max > 0 && (max >= estimate || (reserve.is_none() && enforced_max.is_none())),
                 "memory max must be positive and at least the memory reserve ({estimate} bytes)"
             );
             max
@@ -690,6 +712,9 @@ impl<B: Backend> Engine<B> {
         let agent = Agent {
             id: id.clone(),
             provider: run.agent,
+            request_id: run.request_id,
+            resume_requests: Default::default(),
+            restore_requests: Default::default(),
             repo,
             worktree: None,
             ownership: None,
@@ -811,6 +836,7 @@ impl<B: Backend> Engine<B> {
         if intent.state == AgentState::Evicted {
             self.admission.evict(&id);
         } else {
+            self.admission.cancel(&id);
             self.admission.finish(&id);
         }
         Ok(())
@@ -860,9 +886,21 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    fn resume(&mut self, id: &AgentId) -> Result<AgentView> {
+    fn resume(&mut self, id: &AgentId, request_id: Option<String>) -> Result<AgentView> {
         let mut agent = self.get(id)?;
+        if request_id
+            .as_ref()
+            .is_some_and(|request_id| agent.resume_requests.contains(request_id))
+        {
+            return Ok(self.view(&agent));
+        }
         if agent.state == AgentState::Starting {
+            // The launch worker owns the receipt fields while Starting.
+            if let Some(request_id) = request_id {
+                self.store.record_starting_resume(id, &request_id)?;
+                agent.resume_requests.insert(request_id);
+                self.agents.insert(id.clone(), agent.clone());
+            }
             return Ok(self.view(&agent));
         }
         if self.flights.contains_key(id) {
@@ -872,11 +910,15 @@ impl<B: Backend> Engine<B> {
             bail!("cannot resume: a run record still exists");
         }
         anyhow::ensure!(self.workers.lifecycle_available(), Busy);
+        let identified = request_id.is_some();
+        agent.resume_requests.extend(request_id);
         if agent.state != AgentState::Queued {
             self.next_generation(id);
             agent.stop_intent = None;
             self.change(agent, AgentState::Queued, "user_resume", None)?;
             agent = self.get(id)?;
+        } else if identified {
+            self.put(agent.clone(), None)?;
         }
         if self.admission.queue_position(id).is_some() {
             let sample = self.admission_memory();

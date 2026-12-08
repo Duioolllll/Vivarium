@@ -71,7 +71,7 @@ impl Backend for Linux {
     }
 
     fn register(&self, record: &OwnershipRecord) -> Result<()> {
-        Ok(self.0.register_ownership(record.clone())?)
+        Ok(self.0.register_current_ownership(record)?)
     }
 
     fn exited(&self, record: &OwnershipRecord) -> Result<bool> {
@@ -113,11 +113,11 @@ impl Backend for Linux {
     }
 
     fn clear_cpu_max(&self, record: &OwnershipRecord) -> Result<()> {
-        Ok(self.0.clear_cpu_max(&record.agent)?)
+        Ok(self.0.clear_cpu_max(record)?)
     }
 
     fn set_io_weight(&self, record: &OwnershipRecord, value: Option<u32>) -> Result<()> {
-        Ok(self.0.set_io_weight(&record.agent, value)?)
+        Ok(self.0.set_io_weight(record, value)?)
     }
 
     fn admission_usage(&self, record: &OwnershipRecord) -> Metric<u64> {

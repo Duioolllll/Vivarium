@@ -276,20 +276,20 @@ fn delegated_lifecycle() {
     assert!(orphan.unregistered_slots[agent].contains(&detached.pid));
     assert!(orphan.token_orphans.contains(&main.pid));
     assert!(matches!(
-        platform.terminate(agent, Duration::ZERO),
+        platform.terminate(&record, Duration::ZERO),
         Err(PlatformError::NotOwned { .. })
     ));
     let mut wrong = record.clone();
     wrong.root_start_ticks += 1;
     platform.register_ownership(wrong).unwrap();
     assert!(matches!(
-        platform.set_limits(agent, &limits),
+        platform.set_limits(&record, &limits),
         Err(PlatformError::NotOwned { .. })
     ));
     platform.register_ownership(record.clone()).unwrap();
     put_tmux_token(&record, "mismatch");
     assert!(matches!(
-        platform.terminate(agent, Duration::ZERO),
+        platform.terminate(&record, Duration::ZERO),
         Err(PlatformError::NotOwned { .. })
     ));
     put_tmux_token(&record, &record.owner_token);
@@ -299,7 +299,7 @@ fn delegated_lifecycle() {
     )
     .unwrap();
     assert!(matches!(
-        platform.set_limits(agent, &limits),
+        platform.set_limits(&record, &limits),
         Err(PlatformError::NotOwned { .. })
     ));
     assert!(platform.usage(agent).is_ok() && alive(&main) && alive(&detached));
@@ -354,12 +354,12 @@ fn delegated_lifecycle() {
         matches!(recovered.admission_usage(&record).unwrap(), Metric::Value(bytes) if bytes >= 40 * MIB)
     );
 
-    recovered.clear_cpu_max(agent).unwrap();
+    recovered.clear_cpu_max(&record).unwrap();
     assert_eq!(
         fs::read_to_string(group.join("cpu.max")).unwrap().trim(),
         "max 100000"
     );
-    recovered.freeze_children(agent, true).unwrap();
+    recovered.freeze_children(&record, true).unwrap();
     let controls = recovered.pressure_controls(agent).unwrap();
     assert_eq!(controls.children_frozen, Metric::Value((true, true)));
     assert_eq!(controls.cpu_max, Metric::Value(None));
@@ -384,7 +384,7 @@ fn delegated_lifecycle() {
     eventually(|| {
         (fs::read_to_string(fixture.root.join("progress")).unwrap() != progress).then_some(())
     });
-    recovered.freeze_children(agent, false).unwrap();
+    recovered.freeze_children(&record, false).unwrap();
     assert!(
         fs::read_to_string(agent_group.join("tasks/children/cgroup.events"))
             .unwrap()
@@ -396,7 +396,7 @@ fn delegated_lifecycle() {
     if let Metric::Value(bytes) = room {
         if bytes >= 8 * MIB {
             let started = Instant::now();
-            let freed = match recovered.reclaim(agent, 8 * MIB) {
+            let freed = match recovered.reclaim(&record, 8 * MIB) {
                 Ok(freed) => freed,
                 Err(PlatformError::Io { source, .. })
                     if source.kind() == std::io::ErrorKind::WouldBlock =>
@@ -421,7 +421,7 @@ fn delegated_lifecycle() {
     }
     let stop_at = Instant::now();
     let remaining = recovered
-        .terminate(agent, Duration::from_millis(120))
+        .terminate(&record, Duration::from_millis(120))
         .unwrap();
     println!(
         "delegated termination: {} observed live processes, {remaining} remaining, {:?}",
@@ -473,12 +473,12 @@ fn process_group_fallback() {
     assert_eq!(usage.swap_current, Metric::Unavailable);
     assert_eq!(usage.oom_kill, Metric::Unavailable);
     assert!(matches!(
-        platform.freeze_children(agent, true),
+        platform.freeze_children(&record, true),
         Err(PlatformError::Unavailable(_))
     ));
     let started = Instant::now();
     let remaining = platform
-        .terminate(agent, Duration::from_millis(80))
+        .terminate(&record, Duration::from_millis(80))
         .unwrap();
     println!(
         "process-group termination: {remaining} remaining in {:?}",

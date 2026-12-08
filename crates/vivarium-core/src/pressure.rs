@@ -229,7 +229,12 @@ impl PressureController {
         if !self.last_sample.is_some_and(|last| sample.now <= last.now) {
             let swap = self.swap_level(sample);
             self.levels = PressureLevels {
-                memory: classify_memory(sample, self.headroom, self.memory_config),
+                memory: memory_level(
+                    sample.memory,
+                    sample.memory_psi,
+                    self.headroom,
+                    self.memory_config,
+                ),
                 cpu: classify_cpu(sample.cpu_psi, self.cpu_config.psi_some_avg10),
                 io: classify_io(sample.io_psi),
                 swap,
@@ -653,11 +658,17 @@ fn is_live(id: &AgentId, agents: &[AgentPressure]) -> bool {
         .any(|agent| agent.id == *id && agent.state.treatment().has_live_scope)
 }
 
-fn classify_memory(sample: PressureSample, headroom: f64, config: MemoryPressureConfig) -> Level {
-    let (whole, fractional) = scale_bytes(sample.memory.total, headroom);
+/// Classify a fresh memory and PSI sample without advancing the pressure policy.
+pub fn memory_level(
+    memory: HostMemory,
+    memory_psi: Metric<Psi>,
+    headroom: f64,
+    config: MemoryPressureConfig,
+) -> Level {
+    let (whole, fractional) = scale_bytes(memory.total, headroom);
     let reserve = whole.saturating_add(u64::from(fractional));
-    let available = sample.memory.available;
-    let (some, full) = psi_avgs(sample.memory_psi).unwrap_or((0.0, 0.0));
+    let available = memory.available;
+    let (some, full) = psi_avgs(memory_psi).unwrap_or((0.0, 0.0));
     if full >= config.psi_full_avg10 || available < reserve.div_ceil(2) {
         Level::Critical
     } else if some >= config.psi_some_avg10 || available < reserve {

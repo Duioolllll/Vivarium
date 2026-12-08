@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -15,6 +15,12 @@ use crate::docker::Reservation;
 pub(crate) struct Agent {
     pub id: AgentId,
     pub provider: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub resume_requests: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub restore_requests: BTreeMap<String, (u64, u64)>,
     pub repo: PathBuf,
     pub worktree: Option<PathBuf>,
     pub ownership: Option<OwnershipRecord>,
@@ -97,6 +103,14 @@ pub(crate) struct StopIntent {
     pub state: AgentState,
     pub reason: String,
     pub checkpoint: Option<u64>,
+    #[serde(default)]
+    pub started: bool,
+}
+
+impl StopIntent {
+    pub fn pending_emergency(&self) -> bool {
+        self.state == AgentState::Evicted && self.checkpoint.is_none() && !self.started
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,6 +348,30 @@ impl Store {
             params![id.0, serde_json::to_string(intent)?],
         )?;
         anyhow::ensure!(count == 1, "agent is no longer starting");
+        Ok(())
+    }
+
+    pub fn record_starting_resume(&self, id: &AgentId, request_id: &str) -> Result<()> {
+        let count = self.0.execute(
+            "UPDATE agents SET record = json_set(record, '$.resume_requests',
+                 json_insert(COALESCE(json_extract(record, '$.resume_requests'), '[]'), '$[#]', ?2))
+             WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
+            params![id.0, request_id],
+        )?;
+        anyhow::ensure!(count == 1, "agent is no longer starting");
+        Ok(())
+    }
+
+    // Only the worker about to terminate may cross this boundary. A concurrent
+    // user stop can replace the intent, in which case it needs no emergency marker.
+    pub fn begin_emergency_stop(&self, record: &OwnershipRecord) -> Result<()> {
+        self.0.execute(
+            "UPDATE agents SET record = json_set(record, '$.stop_intent.started', json('true'))
+             WHERE id = ?1 AND json_extract(record, '$.ownership') = json(?2)
+               AND json_extract(record, '$.stop_intent.state') = 'Evicted'
+               AND json_extract(record, '$.stop_intent.checkpoint') IS NULL",
+            params![record.agent.0, serde_json::to_string(record)?],
+        )?;
         Ok(())
     }
 
@@ -660,6 +698,7 @@ mod tests {
             size: 12,
             mtime_secs: 1,
             mtime_nanos: 0,
+            fingerprint: None,
         };
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": "a3f2", "provider": "test-agent", "repo": directory.path(),

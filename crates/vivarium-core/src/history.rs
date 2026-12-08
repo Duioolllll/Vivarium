@@ -45,6 +45,8 @@ pub struct BinaryIdentity {
     pub size: u64,
     pub mtime_secs: i64,
     pub mtime_nanos: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

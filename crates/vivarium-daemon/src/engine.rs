@@ -346,9 +346,9 @@ struct Follow {
 impl<B: Backend> Engine<B> {
     fn new(backend: B, paths: Paths) -> Result<Self> {
         let config = load_config(&paths.config, None)?;
-        let store = Store::open(&paths.state.join("vivarium.sqlite3"))?;
+        let mut store = Store::open(&paths.state.join("vivarium.sqlite3"))?;
         let mut admission = Admission::new(config.admission);
-        let docker = crate::docker::Tracker::recover(&store, &mut admission)?;
+        let docker = crate::docker::Tracker::recover(&mut store, &mut admission)?;
         let cores = backend.platform().cpu_cores();
         let backend = Arc::new(backend);
         let mut engine = Self {

@@ -86,6 +86,10 @@ impl Endpoint {
 
     // The host's cgroups can only provide evidence for a local Docker endpoint.
     fn uses_local_cgroups(&self) -> bool {
+        self.unix_socket().is_some()
+    }
+
+    fn unix_socket(&self) -> Option<&Path> {
         let flag = |name: &str| {
             self.flags
                 .iter()
@@ -106,10 +110,19 @@ impl Endpoint {
                 None
             }
         });
-        context.map_or(true, |context| context == "default")
-            && host
-                .or_else(|| env("DOCKER_HOST"))
-                .map_or(true, |host| host.starts_with("unix://"))
+        if context.is_some_and(|context| context != "default") {
+            return None;
+        }
+        let host = host.or_else(|| env("DOCKER_HOST"));
+        match host {
+            None | Some("unix://") => Some(Path::new("/var/run/docker.sock")),
+            Some(host) => host.strip_prefix("unix://").map(Path::new),
+        }
+    }
+
+    fn canonical_socket(&self) -> Option<PathBuf> {
+        let path = self.unix_socket().filter(|path| path.is_absolute())?;
+        fs::canonicalize(path).ok()
     }
 
     fn probe(&self, program: &Path) -> Command {
@@ -775,8 +788,41 @@ pub(crate) struct Tracker {
 }
 
 impl Tracker {
-    pub fn recover(store: &Store, admission: &mut Admission) -> Result<Self> {
-        let reservations = store.docker_reservations()?;
+    pub fn recover(store: &mut Store, admission: &mut Admission) -> Result<Self> {
+        let mut reservations = store.docker_reservations()?;
+        let mut socket_keys = BTreeMap::new();
+        let mut duplicates = Vec::new();
+        for (key, record) in &mut reservations {
+            let Kind::Container { usage, .. } = &mut record.kind else {
+                continue;
+            };
+            // Host usage is current, but this saved sample predates startup.
+            *usage = None;
+            if let Some(socket) = record.endpoint.canonical_socket() {
+                let original = socket_keys
+                    .entry((socket, container_id(key).to_owned()))
+                    .or_insert_with(|| key.clone());
+                if original != key {
+                    duplicates.push((key.clone(), original.clone()));
+                }
+            }
+        }
+        let mut remove = Vec::new();
+        let mut upsert = BTreeMap::new();
+        for (key, original) in duplicates {
+            let duplicate = reservations.remove(&key).expect("duplicate reservation");
+            let kept = reservations
+                .get_mut(&original)
+                .expect("original reservation");
+            kept.bytes = kept.bytes.max(duplicate.bytes);
+            if kept.remaining().is_none() && duplicate.remaining().is_some() {
+                kept.endpoint = duplicate.endpoint;
+                kept.kind = duplicate.kind;
+            }
+            remove.push(key);
+            upsert.insert(original, kept.clone());
+        }
+        store.update_docker(&remove, &upsert)?;
         for (key, record) in &reservations {
             if let Some(remaining) = record.remaining() {
                 admission.set_external_reservation(key.clone(), remaining);
@@ -957,6 +1003,7 @@ impl Tracker {
         let mut remove = Vec::new();
         let mut released = Vec::new();
         let wall_time = chrono::Utc::now().timestamp();
+        let mut socket = None;
         let mut upsert: BTreeMap<String, Reservation> = BTreeMap::new();
         let listed = match result {
             Ok(listed) => {
@@ -1021,13 +1068,27 @@ impl Tracker {
                         let scoped = format!("docker:{}:{}", endpoint.diagnostic_id(), item.id);
                         let lookup =
                             |id: &str| upsert.get(id).or_else(|| self.reservations.get(id));
-                        let id = if lookup(&scoped).is_some()
-                            || lookup(&plain).is_some_and(|row| row.endpoint != endpoint)
-                        {
-                            scoped
-                        } else {
-                            plain
+                        let socket = socket.get_or_insert_with(|| endpoint.canonical_socket());
+                        let same_endpoint = |row: &Reservation| {
+                            row.endpoint == endpoint
+                                || socket.as_ref().is_some_and(|socket| {
+                                    row.endpoint.canonical_socket().as_ref() == Some(socket)
+                                })
                         };
+                        // Preserve scoped IDs even if the reservation that originally
+                        // held the unscoped ID was removed.
+                        let id = upsert
+                            .iter()
+                            .chain(&self.reservations)
+                            .find(|(id, row)| container_id(id) == item.id && same_endpoint(row))
+                            .map(|(id, _)| id.clone())
+                            .unwrap_or_else(|| {
+                                if lookup(&plain).is_some() {
+                                    scoped
+                                } else {
+                                    plain
+                                }
+                            });
                         let prior = lookup(&id);
                         let bytes =
                             prior.map_or(record.bytes, |prior| prior.bytes.max(record.bytes));
@@ -1239,7 +1300,7 @@ mod tests {
 
         let config = Config::default();
         let mut admission = Admission::new(config.admission);
-        let _tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let _tracker = Tracker::recover(&mut store, &mut admission).unwrap();
         let host = HostMemory {
             total: 1000,
             available: 1000,
@@ -1279,9 +1340,9 @@ mod tests {
                 (&ReservationId::LingeringBuild("lingering".into()), 40, 0),
             ]
         );
-        assert_eq!(memory.sum_bytes + memory.external_bytes, 520);
-        assert_eq!(memory.external["docker:container"], 90);
-        assert_eq!(memory.available_for_new_bytes, 330);
+        assert_eq!(memory.sum_bytes + memory.external_bytes, 580);
+        assert_eq!(memory.external["docker:container"], 150);
+        assert_eq!(memory.available_for_new_bytes, 270);
         assert!(!memory.fits());
     }
 
@@ -1320,7 +1381,7 @@ mod tests {
         let database = directory.path().join("db");
         let mut store = Store::open(&database).unwrap();
         let mut admission = Admission::new(Config::default().admission);
-        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
         tracker.cgroup_root = directory.path().join("cgroups");
         let target = endpoint();
         let discovery = Discovery {
@@ -1338,7 +1399,7 @@ mod tests {
 
         let mut store = Store::open(&database).unwrap();
         let mut admission = Admission::new(Config::default().admission);
-        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
         tracker.cgroup_root = directory.path().join("cgroups");
         let mut container = fake_container('a', &key, "");
         container.usage = Some(12);
@@ -1371,7 +1432,11 @@ mod tests {
         drop(tracker);
 
         let mut admission = Admission::new(Config::default().admission);
-        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(id.clone(), 29)])
+        );
         tracker.cgroup_root = directory.path().join("cgroups");
         tracker
             .reconcile(
@@ -1458,10 +1523,10 @@ mod tests {
                 rusqlite::params![id, legacy.to_string()],
             )
             .unwrap();
-        let store = Store::open(&path).unwrap();
+        let mut store = Store::open(&path).unwrap();
         let mut admission = Admission::new(Config::default().admission);
-        let tracker = Tracker::recover(&store, &mut admission).unwrap();
-        assert_eq!(reservations(&mut admission)[&id], 50);
+        let tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+        assert_eq!(reservations(&mut admission)[&id], 60);
         assert!(matches!(
             tracker.reservations[&id].kind,
             Kind::Container {
@@ -1473,11 +1538,79 @@ mod tests {
     }
 
     #[test]
+    fn unix_socket_aliases_share_a_reservation_and_recover_legacy_duplicates() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("docker.sock");
+        let alias = directory.path().join("alias.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::os::unix::fs::symlink(&socket, &alias).unwrap();
+        let host = |path: &Path| format!("unix://{}", path.display());
+        let direct = Endpoint {
+            flags: vec![format!("--host={}", host(&socket))],
+            env: BTreeMap::new(),
+        };
+        let via_alias = Endpoint {
+            flags: Vec::new(),
+            env: BTreeMap::from([("DOCKER_HOST".into(), host(&alias))]),
+        };
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+        tracker.cgroup_root = directory.path().join("cgroups");
+        let id = format!("docker:{}", "a".repeat(64));
+        for (endpoint, bytes) in [(direct.clone(), 40), (via_alias.clone(), 30)] {
+            let discovery = Discovery {
+                endpoint: endpoint.clone(),
+                selector: Selector::Run,
+            };
+            let key = tracker.watch(&mut store, &discovery, bytes, None).unwrap();
+            tracker.handoff(&mut admission, &key);
+            let mut container = fake_container('a', &key, "");
+            container.usage = Some(10);
+            tracker
+                .reconcile(
+                    &mut store,
+                    &mut admission,
+                    endpoint,
+                    Scan {
+                        keys: vec![key],
+                        active_at_start: BTreeSet::new(),
+                        result: Ok(vec![container]),
+                    },
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(id.clone(), 30)])
+        );
+
+        // Older versions could write separate rows for these two routes.
+        let mut old_duplicate = store.docker_reservations().unwrap().remove(&id).unwrap();
+        old_duplicate.endpoint = direct.clone();
+        old_duplicate.bytes = 55;
+        let scoped = format!("docker:{}:{}", direct.diagnostic_id(), container_id(&id));
+        store
+            .update_docker(&[], &BTreeMap::from([(scoped, old_duplicate)]))
+            .unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        Tracker::recover(&mut store, &mut admission).unwrap();
+        assert_eq!(
+            reservations(&mut admission)
+                .into_values()
+                .collect::<Vec<_>>(),
+            [55]
+        );
+        assert_eq!(store.docker_reservations().unwrap().len(), 1);
+    }
+
+    #[test]
     fn releases_are_scoped_to_the_endpoint_and_expire() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = Store::open(&directory.path().join("db")).unwrap();
         let mut admission = Admission::new(Config::default().admission);
-        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
         tracker.cgroup_root = directory.path().join("cgroups");
         let local = endpoint();
         let remote = Endpoint {
@@ -1541,7 +1674,7 @@ mod tests {
         store
             .update_docker(&[], &BTreeMap::from([(local_key.clone(), expired)]))
             .unwrap();
-        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
         tracker.cgroup_root = directory.path().join("cgroups");
         tracker
             .reconcile(
@@ -1574,7 +1707,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut store = Store::open(&directory.path().join("db")).unwrap();
         let mut admission = Admission::new(Config::default().admission);
-        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
         tracker.cgroup_root = directory.path().join("cgroups");
         let target = endpoint();
         let discovery = Discovery {
@@ -1666,7 +1799,7 @@ mod tests {
         drop(store);
         let mut store = Store::open(&directory.path().join("db")).unwrap();
         let mut admission = Admission::new(Config::default().admission);
-        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
         tracker.cgroup_root = root.clone();
         assert!(matches!(
             &tracker.reservations[&id].kind,
@@ -1695,7 +1828,7 @@ mod tests {
         drop(store);
         let mut store = Store::open(&directory.path().join("db")).unwrap();
         let mut admission = Admission::new(Config::default().admission);
-        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
         tracker.cgroup_root = root;
         assert!(reservations(&mut admission).is_empty());
 
@@ -1747,7 +1880,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut store = Store::open(&directory.path().join("db")).unwrap();
         let mut admission = Admission::new(Config::default().admission);
-        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
         tracker.cgroup_root = directory.path().join("cgroups");
         let target = endpoint();
         let discovery = Discovery {
@@ -1836,7 +1969,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut store = Store::open(&directory.path().join("db")).unwrap();
         let mut admission = Admission::new(Config::default().admission);
-        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
         tracker.cgroup_root = directory.path().join("cgroups");
         let target = endpoint();
         let discovery = Discovery {

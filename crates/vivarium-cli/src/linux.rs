@@ -84,30 +84,6 @@ impl Backend for Linux {
             .unwrap_or(Metric::Unavailable)
     }
 
-    fn snapshot(&self, record: &OwnershipRecord, copy: &[String]) -> Result<u64> {
-        Ok(worktree::snapshot(&record.worktree, &record.agent, copy)?)
-    }
-
-    fn restore(
-        &self,
-        worktree: &Path,
-        id: &AgentId,
-        cp: u64,
-        copy: &[String],
-        persist: impl FnOnce(u64) -> Result<()>,
-    ) -> Result<u64> {
-        Ok(worktree::restore_with_registration(
-            worktree,
-            id,
-            cp,
-            copy,
-            |saved| {
-                persist(saved)
-                    .map_err(|_| PlatformError::Other("checkpoint registration failed".into()))
-            },
-        )?)
-    }
-
     fn swap_room(&self, record: &OwnershipRecord) -> Metric<u64> {
         self.0.swap_room(&record.agent)
     }

@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use vivarium_core::config::{AgentConfig, ResourceSources};
 use vivarium_core::gate::{BuildCgroup, GateKey};
 use vivarium_core::history::{BinaryIdentity, BoundSample, SampleOutcome};
-use vivarium_core::{AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, Priority};
+use vivarium_core::{
+    AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, PlatformError, Priority,
+};
+use vivarium_sys::worktree::CheckpointRegistration;
 
 use crate::docker::Reservation;
 
@@ -188,6 +191,41 @@ impl Build {
 
 pub(crate) struct Store(Connection);
 
+pub(crate) struct CheckpointRow<'a> {
+    store: &'a Store,
+    agent: &'a AgentId,
+}
+
+impl CheckpointRegistration for CheckpointRow<'_> {
+    fn prepare(&self, minimum: u64, commit: &str) -> Result<u64, PlatformError> {
+        let register = || -> Result<u64> {
+            let tx = self.store.0.unchecked_transaction()?;
+            let number = tx.query_row(
+                "INSERT INTO snapshots (agent, number, ts, oid, status)
+                 SELECT ?1, MAX(?2, COALESCE(MAX(number), 0) + 1), ?3, ?4, 'pending'
+                 FROM snapshots WHERE agent = ?1
+                 RETURNING number",
+                params![self.agent.0, minimum, crate::engine::timestamp(), commit],
+                |row| row.get(0),
+            )?;
+            tx.commit()?;
+            Ok(number)
+        };
+        register().map_err(|err| PlatformError::Other(format!("register checkpoint: {err}")))
+    }
+
+    fn complete(&self, number: u64) -> Result<(), PlatformError> {
+        self.store
+            .0
+            .execute(
+                "UPDATE snapshots SET status = 'complete' WHERE agent = ?1 AND number = ?2",
+                params![self.agent.0, number],
+            )
+            .map_err(|err| PlatformError::Other(format!("complete checkpoint: {err}")))?;
+        Ok(())
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
@@ -264,8 +302,26 @@ impl Store {
         )?;
         // Version 1 adds oom_killed to the existing open TEXT domain and
         // exposes the outcome in the agent JSON. Older records need no rewrite.
-        if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
-            db.pragma_update(None, "user_version", 1)?;
+        let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        if version < 2 {
+            let tx = db.unchecked_transaction()?;
+            for (column, definition) in [
+                ("oid", "TEXT"),
+                ("status", "TEXT NOT NULL DEFAULT 'complete'"),
+            ] {
+                if !tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info('snapshots') WHERE name = ?1)",
+                    [column],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    tx.execute(
+                        &format!("ALTER TABLE snapshots ADD COLUMN {column} {definition}"),
+                        [],
+                    )?;
+                }
+            }
+            tx.pragma_update(None, "user_version", 2)?;
+            tx.commit()?;
         }
         Ok(Self(db))
     }
@@ -675,6 +731,52 @@ impl Store {
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
+    pub fn checkpoint_registration<'a>(&'a self, agent: &'a AgentId) -> CheckpointRow<'a> {
+        CheckpointRow { store: self, agent }
+    }
+
+    pub fn reconcile_checkpoints(
+        &self,
+        agent: &AgentId,
+        refs: &BTreeMap<u64, String>,
+    ) -> Result<Vec<u64>> {
+        let tx = self.0.unchecked_transaction()?;
+        let mut orphans: BTreeSet<_> = refs.keys().copied().collect();
+        let rows = {
+            let mut stmt =
+                tx.prepare("SELECT number, oid, status FROM snapshots WHERE agent = ?1")?;
+            let rows = stmt.query_map([&agent.0], |row| {
+                Ok((
+                    row.get::<_, u64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (number, oid, status) in rows {
+            orphans.remove(&number);
+            let matching_ref = refs
+                .get(&number)
+                .filter(|commit| oid.as_ref().map_or(true, |oid| oid == *commit));
+            let next = if matching_ref.is_some() {
+                "complete"
+            } else {
+                "failed"
+            };
+            if status != next || oid.is_none() && matching_ref.is_some() {
+                tx.execute(
+                    "UPDATE snapshots SET status = ?3, oid = COALESCE(oid, ?4)
+                     WHERE agent = ?1 AND number = ?2",
+                    params![agent.0, number, next, matching_ref],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(orphans.into_iter().collect())
+    }
+
+    #[cfg(test)]
     pub fn snapshot(&self, agent: &AgentId, number: u64, ts: &str) -> Result<()> {
         self.0.execute(
             "INSERT OR IGNORE INTO snapshots (agent, number, ts) VALUES (?1, ?2, ?3)",
@@ -687,7 +789,7 @@ impl Store {
         Ok(self
             .0
             .query_row(
-                "SELECT 1 FROM snapshots WHERE agent = ?1 AND number = ?2",
+                "SELECT 1 FROM snapshots WHERE agent = ?1 AND number = ?2 AND status = 'complete'",
                 params![agent.0, number],
                 |row| row.get::<_, u8>(0),
             )
@@ -700,6 +802,118 @@ impl Store {
 mod tests {
     use super::*;
     use vivarium_core::{config::AdmissionConfig, history::quantile};
+
+    #[test]
+    fn reconciles_interrupted_checkpoint_publication_and_legacy_refs() {
+        use std::process::Command;
+        use vivarium_sys::worktree;
+
+        struct Interrupted<'a> {
+            row: CheckpointRow<'a>,
+            before_publish: bool,
+        }
+
+        impl CheckpointRegistration for Interrupted<'_> {
+            fn prepare(&self, minimum: u64, commit: &str) -> Result<u64, PlatformError> {
+                let number = self.row.prepare(minimum, commit)?;
+                if self.before_publish {
+                    return Err(PlatformError::Other("crash before publication".into()));
+                }
+                Ok(number)
+            }
+
+            fn complete(&self, _: u64) -> Result<(), PlatformError> {
+                Err(PlatformError::Other("crash after publication".into()))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        assert!(git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "commit",
+            "-qm",
+            "initial",
+            "--allow-empty",
+        ])
+        .status
+        .success());
+
+        let db = root.join("db");
+        let store = Store::open(&db).unwrap();
+        let id = AgentId("checkpoint".into());
+        let path = worktree::create(root, &id, &[]).unwrap();
+        // A checkpoint from before this migration has no recorded OID.
+        assert_eq!(worktree::snapshot(&path, &id, &[]).unwrap(), 1);
+        store.snapshot(&id, 1, "legacy").unwrap();
+        assert_eq!(worktree::snapshot(&path, &id, &[]).unwrap(), 2); // Legacy orphan.
+                                                                     // Even a checkpoint-shaped name may refer to a user commit.
+        assert!(
+            git(&["update-ref", "refs/vivarium/checkpoint/cp-3", "HEAD"])
+                .status
+                .success()
+        );
+        assert!(git(&[
+            "update-ref",
+            "refs/tags/user",
+            "refs/vivarium/checkpoint/cp-2"
+        ])
+        .status
+        .success());
+        for before_publish in [true, false] {
+            let registration = Interrupted {
+                row: store.checkpoint_registration(&id),
+                before_publish,
+            };
+            assert!(worktree::snapshot_registered(&path, &id, &[], &registration).is_err());
+        }
+        for cp in [4, 5] {
+            assert!(!store.has_snapshot(&id, cp).unwrap());
+        }
+        // An existing complete row may have lost its ref.
+        store.snapshot(&id, 6, "missing").unwrap();
+        drop(store);
+
+        let store = Store::open(&db).unwrap();
+        worktree::reconcile_checkpoints(&path, &id, |refs| {
+            store
+                .reconcile_checkpoints(&id, refs)
+                .map_err(|err| PlatformError::Other(err.to_string()))
+        })
+        .unwrap();
+        for (cp, complete) in [(1, true), (2, false), (4, false), (5, true), (6, false)] {
+            assert_eq!(store.has_snapshot(&id, cp).unwrap(), complete, "cp-{cp}");
+        }
+        assert!(
+            !git(&["show-ref", "--verify", "refs/vivarium/checkpoint/cp-2"])
+                .status
+                .success()
+        );
+        assert!(
+            git(&["show-ref", "--verify", "refs/vivarium/checkpoint/cp-3"])
+                .status
+                .success()
+        );
+        assert!(git(&["show-ref", "--verify", "refs/tags/user"])
+            .status
+            .success());
+        assert_eq!(
+            worktree::snapshot_registered(&path, &id, &[], &store.checkpoint_registration(&id),)
+                .unwrap(),
+            7
+        );
+    }
 
     #[test]
     fn prepared_worktree_requires_its_marker_after_reopening_the_database() {
@@ -917,7 +1131,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            1
+            2
         );
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": "test", "provider": "test-agent", "repo": "/repo",
@@ -957,7 +1171,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        store.0.pragma_update(None, "user_version", 2).unwrap();
+        store.0.pragma_update(None, "user_version", 99).unwrap();
         drop(store);
         let store = Store::open(&path).unwrap();
         assert_eq!(
@@ -981,7 +1195,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            2
+            99
         );
     }
 }

@@ -882,14 +882,6 @@ impl<B: Backend> Engine<B> {
             }
             Completion::Agent(id, generation, finished_at, result) => {
                 let mut result = *result;
-                if let Outcome::Evict(Ok(checkpoint)) = result {
-                    if let Err(err) = self.store.snapshot(&id, checkpoint, &timestamp()) {
-                        eprintln!(
-                            "vivarium: cannot register checkpoint {checkpoint} for {id}: {err}"
-                        );
-                        result = Outcome::Evict(Err(err));
-                    }
-                }
                 if self.detached_evictions.get(&id) == Some(&generation) {
                     self.detached_evictions.remove(&id);
                     return;
@@ -1212,7 +1204,12 @@ impl<B: Backend> Engine<B> {
                 check_cancelled(token)?;
                 let config = load_config(&paths.config, Some(&agent.repo))?;
                 check_cancelled(token)?;
-                backend.snapshot(&record, &config.worktree.copy_untracked)
+                let store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
+                backend.snapshot(
+                    &record,
+                    &config.worktree.copy_untracked,
+                    &store.checkpoint_registration(&record.agent),
+                )
             })())
         })?;
         flight.eviction = Some(Eviction {
@@ -1336,7 +1333,7 @@ impl<B: Backend> Engine<B> {
                         &target,
                         cp,
                         &config.worktree.copy_untracked,
-                        |saved| store.snapshot(&target, saved, &timestamp()),
+                        &store.checkpoint_registration(&target),
                     )
                     .context("failed to restore the checkpoint")
             })())

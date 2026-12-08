@@ -334,7 +334,12 @@ impl Backend for FakePlatform {
     fn exited(&self, _: &OwnershipRecord) -> Result<bool> {
         Ok(self.0.lock().unwrap().exited)
     }
-    fn snapshot(&self, _: &OwnershipRecord, _: &[String]) -> Result<u64> {
+    fn snapshot(
+        &self,
+        _: &OwnershipRecord,
+        _: &[String],
+        registration: &dyn CheckpointRegistration,
+    ) -> Result<u64> {
         let mut state = self.0.lock().unwrap();
         assert!(state.owned);
         state.snapshots += 1;
@@ -349,7 +354,17 @@ impl Backend for FakePlatform {
             release.recv_timeout(Duration::from_secs(1))?;
         }
         anyhow::ensure!(!fail, "fixture could not create a checkpoint");
+        let checkpoint = registration.prepare(checkpoint, "fixture")?;
+        registration.complete(checkpoint)?;
         Ok(checkpoint)
+    }
+    fn reconcile_checkpoints(
+        &self,
+        _: &Path,
+        _: &AgentId,
+        _: impl FnOnce(&BTreeMap<u64, String>) -> Result<Vec<u64>>,
+    ) -> Result<()> {
+        Ok(())
     }
     fn restore(
         &self,
@@ -357,13 +372,14 @@ impl Backend for FakePlatform {
         _: &AgentId,
         _: u64,
         _: &[String],
-        persist: impl FnOnce(u64) -> Result<()>,
+        registration: &dyn CheckpointRegistration,
     ) -> Result<u64> {
-        persist(2)?;
+        let saved = registration.prepare(2, "fixture")?;
+        registration.complete(saved)?;
         if self.0.lock().unwrap().fail_restore {
             bail!("fixture blocked the restore after its snapshot");
         }
-        Ok(2)
+        Ok(saved)
     }
     fn attach(&self, _: &OwnershipRecord, _: &str) -> Command {
         Command::new("true")

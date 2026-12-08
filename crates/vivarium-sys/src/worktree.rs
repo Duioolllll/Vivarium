@@ -1,11 +1,13 @@
 //! Git worktrees and checkpoints for Vivarium agents.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -284,6 +286,91 @@ fn worktree_registered(root: &Path, path: &Path, branch: &str) -> Result<bool, P
     Ok(found)
 }
 
+/// The daemon reserves a number and records the expected object before Git
+/// publishes the ref. Both callbacks run under the checkpoint lock.
+pub trait CheckpointRegistration {
+    fn prepare(&self, minimum: u64, commit: &str) -> Result<u64, PlatformError>;
+    fn complete(&self, number: u64) -> Result<(), PlatformError>;
+}
+
+struct Unregistered;
+
+impl CheckpointRegistration for Unregistered {
+    fn prepare(&self, minimum: u64, _: &str) -> Result<u64, PlatformError> {
+        Ok(minimum)
+    }
+
+    fn complete(&self, _: u64) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+/// Reconcile database rows with refs while excluding checkpoint publishers.
+pub fn reconcile_checkpoints(
+    worktree: &Path,
+    agent: &AgentId,
+    reconcile: impl FnOnce(&BTreeMap<u64, String>) -> Result<Vec<u64>, PlatformError>,
+) -> Result<(), PlatformError> {
+    let worktree = Managed::open(worktree, agent)?;
+    let lock = worktree.lock_checkpoints()?;
+    let refs = checkpoint_refs(&worktree.path, agent)?;
+    let prefix = ref_prefix(agent);
+    for number in reconcile(&refs)? {
+        if let Some(commit) = refs.get(&number) {
+            let reference = format!("{prefix}{number}");
+            let mut cmd = git(&worktree.path);
+            hold_checkpoint_lock(&mut cmd, &lock);
+            checked_worktree(cmd.args(["update-ref", "--no-deref", "-d", &reference, commit]))?;
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_refs(path: &Path, agent: &AgentId) -> Result<BTreeMap<u64, String>, PlatformError> {
+    let prefix = ref_prefix(agent);
+    let output = text(git(path).args([
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)%00%(symref)%00%(objecttype)%00%(committeremail)%00%(subject)",
+        &format!("refs/vivarium/{agent}/"),
+    ]))?;
+    Ok(output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(6, '\0');
+            let suffix = fields.next()?.strip_prefix(&prefix)?;
+            let number: u64 = suffix.parse().ok()?;
+            let commit = fields.next()?;
+            // Older Vivarium versions also used this namespace and commit identity.
+            if number != 0
+                && number.to_string() == suffix
+                && fields.next()?.is_empty()
+                && fields.next()? == "commit"
+                && fields.next()? == "<vivarium@localhost>"
+                && fields.next()? == "Vivarium checkpoint"
+            {
+                Some((number, commit.to_owned()))
+            } else {
+                None
+            }
+        })
+        .collect())
+}
+
+// Git can outlive the daemon. Keep recovery excluded until the subprocess
+// releases its inherited copy of the lock.
+fn hold_checkpoint_lock(command: &mut Command, lock: &File) {
+    let fd = lock.as_raw_fd();
+    // SAFETY: the hook only calls async-signal-safe fcntl on the live descriptor.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Save the working files, the staged tree and listed untracked files. Returns
 /// the checkpoint number. The agent's index and both branch tips are preserved.
 pub fn snapshot(
@@ -291,9 +378,18 @@ pub fn snapshot(
     agent: &AgentId,
     copy_untracked: &[String],
 ) -> Result<u64, PlatformError> {
+    snapshot_registered(worktree, agent, copy_untracked, &Unregistered)
+}
+
+pub fn snapshot_registered(
+    worktree: &Path,
+    agent: &AgentId,
+    copy_untracked: &[String],
+    registration: &dyn CheckpointRegistration,
+) -> Result<u64, PlatformError> {
     let worktree = Managed::open(worktree, agent)?;
     let index = IndexLock::take(&worktree)?;
-    let checkpoint = save(&worktree, agent, copy_untracked)?;
+    let checkpoint = save(&worktree, agent, copy_untracked, &index, registration)?;
     index.release()?;
     Ok(checkpoint.number)
 }
@@ -318,6 +414,24 @@ pub fn restore_with_registration(
     copy_untracked: &[String],
     register: impl FnOnce(u64) -> Result<(), PlatformError>,
 ) -> Result<u64, PlatformError> {
+    restore_registered(
+        worktree,
+        agent,
+        target,
+        copy_untracked,
+        &Unregistered,
+        register,
+    )
+}
+
+pub fn restore_registered(
+    worktree: &Path,
+    agent: &AgentId,
+    target: u64,
+    copy_untracked: &[String],
+    registration: &dyn CheckpointRegistration,
+    register: impl FnOnce(u64) -> Result<(), PlatformError>,
+) -> Result<u64, PlatformError> {
     let worktree = Managed::open(worktree, agent)?;
     let held_index = IndexLock::take(&worktree)?;
     let reference = format!("{}{target}", ref_prefix(agent));
@@ -330,7 +444,7 @@ pub fn restore_with_registration(
         text(git(&worktree.path).args(["rev-parse", "--verify", &format!("{commit}^{{tree}}")]))?;
     let target_index =
         text(git(&worktree.path).args(["rev-parse", "--verify", &format!("{commit}^2^{{tree}}")]))?;
-    let prior = save(&worktree, agent, copy_untracked)?;
+    let prior = save(&worktree, agent, copy_untracked, &held_index, registration)?;
     register(prior.number)?;
     let scratch = Scratch::new(&worktree.gitdir)?;
     let stage = scratch.0.join("staged");
@@ -442,6 +556,13 @@ struct Managed {
 }
 
 impl Managed {
+    fn lock_checkpoints(&self) -> Result<File, PlatformError> {
+        lock_with_timeout(
+            &self.gitdir.join("vivarium-checkpoints.lock"),
+            CHECKPOINT_LOCK_TIMEOUT,
+        )
+    }
+
     fn open(path: &Path, agent: &AgentId) -> Result<Self, PlatformError> {
         validate_id(agent)?;
         let path = fs::canonicalize(path).map_err(|e| io_error(path, e))?;
@@ -486,7 +607,7 @@ struct IndexLock {
     staged: PathBuf,
     file: File,
     release_on_drop: bool,
-    _checkpoints: File,
+    checkpoints: File,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -522,10 +643,7 @@ impl IndexLock {
     }
 
     fn take_with_timeout(worktree: &Managed, timeout: Duration) -> Result<Self, PlatformError> {
-        let checkpoints = lock_with_timeout(
-            &worktree.gitdir.join("vivarium-checkpoints.lock"),
-            CHECKPOINT_LOCK_TIMEOUT,
-        )?;
+        let checkpoints = worktree.lock_checkpoints()?;
         let path = worktree.gitdir.join("index.lock");
         let marker = worktree.gitdir.join("vivarium-index.owner");
         let boot_id = ownership::boot_id()?;
@@ -572,7 +690,7 @@ impl IndexLock {
             staged,
             file,
             release_on_drop: true,
-            _checkpoints: checkpoints,
+            checkpoints,
         })
     }
 
@@ -743,6 +861,8 @@ fn save(
     worktree: &Managed,
     agent: &AgentId,
     copy_untracked: &[String],
+    index_lock: &IndexLock,
+    registration: &dyn CheckpointRegistration,
 ) -> Result<Checkpoint, PlatformError> {
     let path = &worktree.path;
     let head = text(git(path).args(["rev-parse", "--verify", "HEAD^{commit}"]))?;
@@ -796,15 +916,19 @@ fn save(
         "--format=%(refname)",
         &format!("refs/vivarium/{agent}/"),
     ]))?;
-    let number = output
+    let minimum = output
         .lines()
         .filter_map(|refer| refer.strip_prefix(&prefix)?.parse::<u64>().ok())
         .max()
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| other("checkpoint number overflow"))?;
+    let number = registration.prepare(minimum, &commit)?;
     let reference = format!("{prefix}{number}");
-    checked_worktree(git(path).args(["update-ref", &reference, &commit, ""]))?;
+    let mut cmd = git(path);
+    hold_checkpoint_lock(&mut cmd, &index_lock.checkpoints);
+    checked_worktree(cmd.args(["update-ref", "--no-deref", &reference, &commit, ""]))?;
+    registration.complete(number)?;
     Ok(Checkpoint { number, tree })
 }
 

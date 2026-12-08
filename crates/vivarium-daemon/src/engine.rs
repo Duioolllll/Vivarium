@@ -29,6 +29,8 @@ use vivarium_core::{
     Metric, OwnershipRecord, Platform, Priority, MIB,
 };
 
+use vivarium_sys::worktree::{self, CheckpointRegistration};
+
 use crate::integration::{
     binary_identity, executable, load_config, prepare_command, retire_shims, Paths, RETIRED_SHIMS,
 };
@@ -84,16 +86,47 @@ pub trait Backend: Send + Sync + 'static {
     fn exit_code(&self, _record: &OwnershipRecord) -> Metric<i32> {
         Metric::Unavailable
     }
-    fn snapshot(&self, record: &OwnershipRecord, copy: &[String]) -> Result<u64>;
-    /// Persist the auto-snapshot before applying the requested checkpoint.
+    fn snapshot(
+        &self,
+        record: &OwnershipRecord,
+        copy: &[String],
+        registration: &dyn CheckpointRegistration,
+    ) -> Result<u64> {
+        Ok(worktree::snapshot_registered(
+            &record.worktree,
+            &record.agent,
+            copy,
+            registration,
+        )?)
+    }
+    fn reconcile_checkpoints(
+        &self,
+        worktree: &Path,
+        id: &AgentId,
+        reconcile: impl FnOnce(&BTreeMap<u64, String>) -> Result<Vec<u64>>,
+    ) -> Result<()> {
+        worktree::reconcile_checkpoints(worktree, id, |refs| {
+            reconcile(refs).map_err(|err| vivarium_core::PlatformError::Other(err.to_string()))
+        })?;
+        Ok(())
+    }
     fn restore(
         &self,
         worktree: &Path,
         id: &AgentId,
         cp: u64,
         copy: &[String],
-        persist: impl FnOnce(u64) -> Result<()>,
-    ) -> Result<u64>;
+        registration: &dyn CheckpointRegistration,
+    ) -> Result<u64> {
+        Ok(worktree::restore_registered(
+            worktree,
+            id,
+            cp,
+            copy,
+            registration,
+            |_| Ok(()),
+        )?)
+    }
     fn swap_room(&self, _record: &OwnershipRecord) -> Metric<u64> {
         Metric::Unavailable
     }
@@ -241,7 +274,7 @@ struct Engine<B> {
     last_slow_step: Option<Duration>,
 }
 
-fn timestamp() -> String {
+pub(crate) fn timestamp() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
@@ -489,6 +522,24 @@ impl<B: Backend> Engine<B> {
                 }
             }
             self.agents.insert(agent.id.clone(), agent.clone());
+        }
+        for agent in &agents {
+            if let Some(path) = &agent.worktree {
+                let result = self
+                    .backend
+                    .verify_worktree(&agent.repo, &agent.id, path, agent.worktree_setup_required)
+                    .and_then(|()| {
+                        self.backend.reconcile_checkpoints(path, &agent.id, |refs| {
+                            self.store.reconcile_checkpoints(&agent.id, refs)
+                        })
+                    });
+                if let Err(err) = result {
+                    eprintln!(
+                        "vivarium: cannot reconcile checkpoints for {}: {err}",
+                        agent.id
+                    );
+                }
+            }
         }
         for agent in agents.iter().filter(|agent| agent.ownership.is_some()) {
             if agent.stop_intent.is_some() {

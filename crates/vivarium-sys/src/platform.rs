@@ -1077,27 +1077,41 @@ impl Platform for LinuxPlatform {
         result
     }
 
-    fn terminate(
+    fn terminate_if(
         &self,
         expected: &OwnershipRecord,
         grace: Duration,
-    ) -> Result<usize, PlatformError> {
+        mut authorize: Option<&mut dyn FnMut() -> Result<bool, PlatformError>>,
+    ) -> Result<Option<usize>, PlatformError> {
         let agent = &expected.agent;
         let _guard = self.lock(agent)?;
-        let (dir, slot, mut members) = self.verified(agent, Some(expected))?;
-        // Frozen children cannot handle SIGINT/SIGTERM. Thaw them so the graceful
-        // steps have a chance; cgroup.kill still covers a failed thaw.
-        if let Some(scope) = slot.scope.as_ref() {
-            if let Ok(children) = cgroup::Dir::open(
-                &scope.agent_group().join(cgroup::CHILDREN),
-                scope.children_inode,
-            ) {
-                let _ = cgroup::freeze(&children.path(), false);
+        let conditional = authorize.is_some();
+        let (dir, slot, mut members) = match self.verified(agent, Some(expected)) {
+            Err(_) if conditional && self.agent_exited_locked(expected).unwrap_or(false) => {
+                return Ok(Some(0));
             }
-            if let Ok(Some(dir)) = build_branch(scope) {
-                let _ = cgroup::freeze(&dir.path(), false);
-            }
+            result => result?,
+        };
+        if !conditional {
+            thaw_for_stop(&slot);
         }
+        let mut send_signals =
+            |send: &mut dyn FnMut() -> Result<(), PlatformError>| -> Result<bool, PlatformError> {
+                let checked = if let Some(check) = authorize.take() {
+                    if !check()? {
+                        return Ok(false);
+                    }
+                    true
+                } else {
+                    false
+                };
+                send()?;
+                if checked {
+                    // Deliver any pending graceful signal once the children thaw.
+                    thaw_for_stop(&slot);
+                }
+                Ok(true)
+            };
         let mut seen = BTreeMap::new();
         observe(&mut seen, &members);
         let main = match ownership::main_member(&dir, &members) {
@@ -1108,13 +1122,24 @@ impl Platform for LinuxPlatform {
             Err(err) => return Err(err),
         };
         if let Some(main) = main {
-            ownership::signal(main, libc::SIGINT)?;
+            if conditional && ownership::agent_exited(&dir, &slot, expected)? {
+                return Ok(Some(0));
+            }
+            if !send_signals(&mut || ownership::signal(main, libc::SIGINT))? {
+                return Ok(None);
+            }
         }
         settle(&dir, &slot, grace)?;
         if !ownership::agent_exited(&dir, &slot, &slot.record)? {
             if let Some(current) = recheck(&dir, &slot)? {
                 observe(&mut seen, &current);
-                signal_children(&current, slot.record.root_pid, libc::SIGTERM)?;
+                if (!conditional || current.keys().any(|pid| *pid != slot.record.root_pid))
+                    && !send_signals(&mut || {
+                        signal_children(&current, slot.record.root_pid, libc::SIGTERM)
+                    })?
+                {
+                    return Ok(None);
+                }
                 settle(&dir, &slot, Duration::from_millis(200))?;
             }
         }
@@ -1130,8 +1155,13 @@ impl Platform for LinuxPlatform {
             };
             members = current;
             observe(&mut seen, &members);
-            if !kill_tasks(agent, &slot)? {
-                signal_children(&members, slot.record.root_pid, libc::SIGKILL)?;
+            if !send_signals(&mut || {
+                if !kill_tasks(agent, &slot)? {
+                    signal_children(&members, slot.record.root_pid, libc::SIGKILL)?;
+                }
+                Ok(())
+            })? {
+                return Ok(None);
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -1152,7 +1182,23 @@ impl Platform for LinuxPlatform {
             wait_runtime(&dir, &slot)?;
             // Retain the launch receipt for restart/exited checks until this ID is reused.
         }
-        Ok(remaining.len())
+        Ok(Some(remaining.len()))
+    }
+}
+
+fn thaw_for_stop(slot: &Slot) {
+    // Frozen children cannot handle SIGINT/SIGTERM. Thaw them so the graceful
+    // steps have a chance; cgroup.kill still covers a failed thaw.
+    if let Some(scope) = slot.scope.as_ref() {
+        if let Ok(children) = cgroup::Dir::open(
+            &scope.agent_group().join(cgroup::CHILDREN),
+            scope.children_inode,
+        ) {
+            let _ = cgroup::freeze(&children.path(), false);
+        }
+        if let Ok(Some(dir)) = build_branch(scope) {
+            let _ = cgroup::freeze(&dir.path(), false);
+        }
     }
 }
 

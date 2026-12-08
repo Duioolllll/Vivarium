@@ -20,7 +20,9 @@ use vivarium_core::config::{
     AdmissionConfig, AgentConfig, Config, ResourceSource, ResourceSources, MB,
 };
 use vivarium_core::gate::{BuildCgroup, BuildGate, BuildUsage};
-use vivarium_core::history::{active_bound, quantile, CommandSignature, SampleOutcome};
+use vivarium_core::history::{
+    active_bound, quantile, BinaryIdentity, CommandSignature, SampleOutcome,
+};
 use vivarium_core::pressure::PressureController;
 use vivarium_core::{
     AgentId, AgentState, Capabilities, CgroupUsage, Event, HostMemory, Limits, MemoryEvents,
@@ -42,8 +44,19 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 pub trait Backend: Send + Sync + 'static {
     fn platform(&self) -> &dyn Platform;
     fn create_worktree(&self, repo: &Path, id: &AgentId, copy: &[String]) -> Result<PathBuf>;
-    fn verify_worktree(&self, repo: &Path, id: &AgentId, path: &Path) -> Result<()> {
-        Ok(vivarium_sys::worktree::verify_persisted(repo, id, path)?)
+    fn verify_worktree(
+        &self,
+        repo: &Path,
+        id: &AgentId,
+        path: &Path,
+        setup_required: bool,
+    ) -> Result<()> {
+        Ok(vivarium_sys::worktree::verify_persisted(
+            repo,
+            id,
+            path,
+            setup_required,
+        )?)
     }
     /// Persist the checked ownership record before releasing the workload.
     fn launch(
@@ -573,17 +586,16 @@ impl<B: Backend> Engine<B> {
         config: &Config,
         capacity: u64,
         manual_max: Option<u64>,
+        binary: Option<&BinaryIdentity>,
     ) -> Result<(u64, ResourceSource)> {
         let provider = &config.agents[&run.agent];
         let (signature, legacy) = agent_signatures(repo, &run.agent, provider)?;
         let peaks = self.store.agent_peaks(&signature, &legacy)?;
         let quantile = quantile(&peaks, config.admission.estimate_quantile);
-        let bound = if let Some(binary) =
-            binary_identity(repo, &provider.cmd).filter(|_| capacity > 0)
-        {
+        let bound = if let Some(binary) = binary.filter(|_| capacity > 0) {
             active_bound(
                 self.store
-                    .bound_samples(&signature, &binary, config.history.limited_ttl_runs)?,
+                    .bound_samples(&signature, binary, config.history.limited_ttl_runs)?,
                 config.history,
                 chrono::Utc::now().timestamp(),
                 capacity,
@@ -620,7 +632,13 @@ impl<B: Backend> Engine<B> {
             .find(|agent| agent.request_id.as_ref() == Some(request_id))
     }
 
-    fn run(&mut self, run: Run, repo: PathBuf, config: Config) -> Result<AgentView> {
+    fn run_prepared(
+        &mut self,
+        run: Run,
+        repo: PathBuf,
+        config: Config,
+        binary: Option<&BinaryIdentity>,
+    ) -> Result<AgentView> {
         if let Some(agent) = self.agent_for_run(&run) {
             return Ok(self.view(agent));
         }
@@ -649,8 +667,14 @@ impl<B: Backend> Engine<B> {
             anyhow::ensure!(reserve >= MIB, "memory reserve must be at least 1 MiB");
             config.admission.floor_bytes(reserve)
         } else {
-            let (bytes, source) =
-                self.agent_estimate(&run, &repo, &config, capacity.unwrap_or(0), enforced_max)?;
+            let (bytes, source) = self.agent_estimate(
+                &run,
+                &repo,
+                &config,
+                capacity.unwrap_or(0),
+                enforced_max,
+                binary,
+            )?;
             sources.memory_reserve = source;
             bytes
         };
@@ -717,6 +741,7 @@ impl<B: Backend> Engine<B> {
             restore_requests: Default::default(),
             repo,
             worktree: None,
+            worktree_setup_required: true,
             ownership: None,
             state: AgentState::Queued,
             priority,

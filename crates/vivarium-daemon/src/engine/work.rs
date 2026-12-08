@@ -5,7 +5,7 @@ use std::sync::{
 };
 
 use vivarium_core::pressure::{memory_level, Action, Level};
-use vivarium_core::PsiResource;
+use vivarium_core::{PlatformError, PsiResource};
 
 use super::enforce::{EndUsage, Monitor, PressureWork};
 use super::*;
@@ -70,12 +70,7 @@ pub(super) fn skip_busy(err: anyhow::Error) -> Result<()> {
 }
 
 pub(super) enum Completion {
-    Run(
-        Run,
-        Responder,
-        Option<Instant>,
-        Result<(PathBuf, Box<Config>)>,
-    ),
+    Run(Run, Responder, Option<Instant>, Result<Box<PreparedRun>>),
     Build {
         client: u64,
         generation: u64,
@@ -114,6 +109,20 @@ pub(super) struct RetryState {
     pub(super) attempts: u8,
     pub(super) retry_at: Duration,
     pub(super) failed: bool,
+}
+
+pub(super) struct PreparedRun {
+    repo: PathBuf,
+    config: Config,
+    binary: Option<BinaryIdentity>,
+}
+
+pub(super) fn run_binary(run: &Run, repo: &Path, config: &Config) -> Option<BinaryIdentity> {
+    let provider = config.agents.get(&run.agent)?;
+    if run.memory_reserve_bytes.is_some() || provider.memory_reserve_mb.is_some() {
+        return None;
+    }
+    binary_identity(repo, &provider.cmd)
 }
 
 pub(super) enum PreparedRequest {
@@ -452,7 +461,12 @@ impl<B: Backend> Engine<B> {
                                             err.context("cannot read the repository config")
                                         }
                                     })?;
-                                Ok((repo, Box::new(config)))
+                                let binary = run_binary(&run, &repo, &config);
+                                Ok(Box::new(PreparedRun {
+                                    repo,
+                                    config,
+                                    binary,
+                                }))
                             })();
                             Completion::Run(run, reply, deadline, result)
                         }),
@@ -844,7 +858,14 @@ impl<B: Backend> Engine<B> {
                     let _ = reply.send(Err(RpcError::timeout()));
                     return;
                 }
-                match result.and_then(|(repo, config)| self.run(run, repo, *config)) {
+                match result.and_then(|prepared| {
+                    let PreparedRun {
+                        repo,
+                        config,
+                        binary,
+                    } = *prepared;
+                    self.run_prepared(run, repo, config, binary.as_ref())
+                }) {
                     Ok(view) => self.launch_reply(view, reply),
                     Err(err) => {
                         let _ = reply.send(Err(public_error(err)));
@@ -1076,9 +1097,10 @@ impl<B: Backend> Engine<B> {
     }
 
     fn start_stop(&mut self, agent: Agent) -> Result<&mut Flight> {
-        let emergency = agent.stop_intent.as_ref().is_some_and(|intent| {
-            intent.state == AgentState::Evicted && intent.checkpoint.is_none()
-        });
+        let emergency = agent
+            .stop_intent
+            .as_ref()
+            .is_some_and(StopIntent::uncheckpointed_eviction);
         let paths = self.paths.clone();
         let record = agent.ownership.context("no ownership record")?;
         self.submit(agent.id, Work::Stop, move |backend, token| {
@@ -1087,24 +1109,35 @@ impl<B: Backend> Engine<B> {
                 let platform = backend.platform();
                 let before = EndUsage::read(platform, &record);
                 let verification = verify(backend, &record);
-                let exited = verification.is_err() && backend.exited(&record).unwrap_or(false);
+                if verification.is_err() && backend.exited(&record).unwrap_or(false) {
+                    return Ok(Some(EndUsage::read(platform, &record).or_earlier(before)));
+                }
+                verification?;
+
                 let mut log_manifest = false;
-                if emergency {
-                    let store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
-                    let current = store.agent(&record.agent)?;
-                    anyhow::ensure!(
-                        current.ownership.as_ref() == Some(&record),
-                        "agent ownership changed"
-                    );
-                    let intent = current.stop_intent.context("no stop record")?;
-                    log_manifest = intent.state == AgentState::Evicted;
-                    if intent.pending_emergency() {
-                        if exited {
-                            return Ok(None);
-                        }
-                        let config = load_config(&paths.config, None)?;
-                        let critical = config.allow_eviction_without_checkpoint
-                            && platform.host_memory().is_ok_and(|host| {
+                let left = if emergency {
+                    let mut authorize = || {
+                        let mut check = || -> Result<bool> {
+                            let store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
+                            let current = store.agent(&record.agent)?;
+                            anyhow::ensure!(
+                                current.ownership.as_ref() == Some(&record),
+                                "agent ownership changed"
+                            );
+                            let intent = current.stop_intent.context("no stop record")?;
+                            if !intent.uncheckpointed_eviction() {
+                                return Ok(true);
+                            }
+                            let config = load_config(&paths.config, None)?;
+                            if !config.allow_eviction_without_checkpoint {
+                                return Ok(false);
+                            }
+                            // This marker records the attempt. Recovery always
+                            // needs its own fresh authorization before signalling.
+                            if !intent.started {
+                                store.begin_emergency_stop(&record)?;
+                            }
+                            let critical = platform.host_memory().is_ok_and(|host| {
                                 memory_level(
                                     host,
                                     platform
@@ -1114,21 +1147,24 @@ impl<B: Backend> Engine<B> {
                                     config.pressure.memory,
                                 ) == Level::Critical
                             });
-                        if !critical {
-                            return Ok(None);
-                        }
-                        if verification.is_ok() {
-                            store.begin_emergency_stop(&record)?;
-                        }
+                            log_manifest = critical;
+                            Ok(critical)
+                        };
+                        check().map_err(|err| PlatformError::Other(format!("{err:#}")))
+                    };
+                    match platform
+                        .terminate_if(&record, TERM_GRACE, Some(&mut authorize))
+                        .context("cannot stop the agent")?
+                    {
+                        Some(left) => left,
+                        None if backend.exited(&record).unwrap_or(false) => 0,
+                        None => return Ok(None),
                     }
-                }
-                if exited {
-                    return Ok(Some(EndUsage::read(platform, &record).or_earlier(before)));
-                }
-                verification?;
-                let left = platform
-                    .terminate(&record, TERM_GRACE)
-                    .context("cannot stop the agent")?;
+                } else {
+                    platform
+                        .terminate(&record, TERM_GRACE)
+                        .context("cannot stop the agent")?
+                };
                 anyhow::ensure!(left == 0, "processes remain after stop");
                 if log_manifest {
                     log_eviction_manifest(&record);
@@ -1489,7 +1525,7 @@ impl<B: Backend> Engine<B> {
                     if agent
                         .stop_intent
                         .as_ref()
-                        .is_some_and(StopIntent::pending_emergency)
+                        .is_some_and(StopIntent::uncheckpointed_eviction)
                     {
                         agent.stop_intent = None;
                         let state = if agent.throttle.reason().is_some() {
@@ -1696,18 +1732,20 @@ fn launch<B: Backend>(
     let worktree = match &agent.worktree {
         Some(worktree) => {
             backend
-                .verify_worktree(&agent.repo, &agent.id, worktree)
+                .verify_worktree(
+                    &agent.repo,
+                    &agent.id,
+                    worktree,
+                    agent.worktree_setup_required,
+                )
                 .context("cannot reuse the persisted worktree")?;
             worktree.clone()
         }
-        None => {
-            let worktree = backend
-                .create_worktree(&agent.repo, &agent.id, &config.worktree.copy_untracked)
-                .context("cannot create the worktree")?;
-            store.prepare_launch(&agent.id, &worktree)?;
-            worktree
-        }
+        None => backend
+            .create_worktree(&agent.repo, &agent.id, &config.worktree.copy_untracked)
+            .context("cannot create the worktree")?,
     };
+    store.prepare_launch(&agent.id, &worktree)?;
     check_cancelled(token)?;
     let (shim_dir, argv) =
         prepare_command(&paths.runtime, &worktree, &agent.id, &config, provider)?;

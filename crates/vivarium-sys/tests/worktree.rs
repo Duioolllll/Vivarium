@@ -95,20 +95,18 @@ fn failed_copy_preserves_checkout_and_retry_finishes_setup() {
     let repo = Repo::new();
     let root = &repo.0;
     let agent = AgentId("interrupted".into());
-    fs::write(root.join("blocked"), "tracked blocker").unwrap();
     fs::write(root.join(".gitattributes"), "tracked filter=fixture\n").unwrap();
-    git(root, &["add", "blocked", ".gitattributes"], None);
-    git(root, &["commit", "-m", "add tracked blocker"], None);
+    git(root, &["add", ".gitattributes"], None);
+    git(root, &["commit", "-m", "configure checkout filter"], None);
     git(
         root,
         &[
             "config",
             "filter.fixture.smudge",
-            "echo 'written during checkout' > editor-note; cat",
+            "echo 'written during checkout' > editor-note; : > blocked; cat",
         ],
         None,
     );
-    fs::remove_file(root.join("blocked")).unwrap();
     fs::create_dir(root.join("blocked")).unwrap();
     fs::write(root.join("blocked/file"), "missing copy").unwrap();
     fs::write(root.join(".env"), "original").unwrap();
@@ -146,7 +144,7 @@ fn failed_copy_preserves_checkout_and_retry_finishes_setup() {
 }
 
 #[test]
-fn persisted_worktree_without_marker_is_adopted_but_strict_check_fails() {
+fn persisted_worktree_without_marker_is_adopted_only_for_legacy_rows() {
     let repo = Repo::new();
     let root = &repo.0;
     let agent = AgentId("legacy".into());
@@ -156,12 +154,59 @@ fn persisted_worktree_without_marker_is_adopted_but_strict_check_fails() {
     // Worktrees created before the setup marker existed have none.
     fs::remove_file(&marker).unwrap();
     assert!(worktree::verify_for_agent(root, &agent, &path).is_err());
-    worktree::verify_persisted(root, &agent, &path).unwrap();
+    assert!(worktree::verify_persisted(root, &agent, &path, true).is_err());
+    assert!(!marker.exists());
+    worktree::verify_persisted(root, &agent, &path, false).unwrap();
     assert!(marker.is_file());
     worktree::verify_for_agent(root, &agent, &path).unwrap();
     // A mismatched path still fails closed even for persisted worktrees.
     let other = AgentId("other".into());
-    assert!(worktree::verify_persisted(root, &other, &path).is_err());
+    assert!(worktree::verify_persisted(root, &other, &path, false).is_err());
+}
+
+#[test]
+fn registered_worktree_without_checkout_cannot_complete_setup() {
+    let repo = Repo::new();
+    let root = &repo.0;
+    let agent = AgentId("no-checkout".into());
+    let path = root.join(".vivarium/worktrees/no-checkout");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--no-checkout",
+            "-b",
+            "vivarium/no-checkout",
+            path.to_str().unwrap(),
+        ],
+        None,
+    );
+    let gitdir = git(&path, &["rev-parse", "--absolute-git-dir"], None);
+    let marker = Path::new(&gitdir).join("vivarium-setup.json");
+    fs::write(root.join(".env"), "original").unwrap();
+
+    let assert_incomplete = || {
+        let error = worktree::create(root, &agent, &[".env".into()]).unwrap_err();
+        assert!(
+            error.to_string().contains("tracked checkout is incomplete"),
+            "{error}"
+        );
+        assert!(path.is_dir());
+        assert!(!path.join(".env").exists());
+        assert!(!marker.exists());
+    };
+    assert_incomplete();
+    git(&path, &["read-tree", "HEAD"], None);
+    assert_incomplete();
+
+    git(&path, &["read-tree", "-u", "--reset", "HEAD"], None);
+    assert_eq!(
+        worktree::create(root, &agent, &[".env".into()]).unwrap(),
+        path
+    );
+    assert!(marker.is_file());
+    assert_eq!(fs::read_to_string(path.join(".env")).unwrap(), "original");
 }
 
 #[test]

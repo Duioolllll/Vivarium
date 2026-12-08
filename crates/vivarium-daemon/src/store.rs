@@ -23,6 +23,8 @@ pub(crate) struct Agent {
     pub restore_requests: BTreeMap<String, (u64, u64)>,
     pub repo: PathBuf,
     pub worktree: Option<PathBuf>,
+    #[serde(default)]
+    pub worktree_setup_required: bool,
     pub ownership: Option<OwnershipRecord>,
     pub state: AgentState,
     pub priority: Priority,
@@ -108,8 +110,8 @@ pub(crate) struct StopIntent {
 }
 
 impl StopIntent {
-    pub fn pending_emergency(&self) -> bool {
-        self.state == AgentState::Evicted && self.checkpoint.is_none() && !self.started
+    pub fn uncheckpointed_eviction(&self) -> bool {
+        self.state == AgentState::Evicted && self.checkpoint.is_none()
     }
 }
 
@@ -323,7 +325,8 @@ impl Store {
     ) -> Result<()> {
         let count = db.execute(
             "UPDATE agents SET record = json_set(record, '$.worktree', json(?2),
-                 '$.ownership', json(?3), '$.reason', ?4, '$.launch', json(?5))
+                 '$.ownership', json(?3), '$.reason', ?4, '$.launch', json(?5),
+                 '$.worktree_setup_required', json('true'))
              WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
             params![
                 id.0,
@@ -688,6 +691,27 @@ impl Store {
 mod tests {
     use super::*;
     use vivarium_core::{config::AdmissionConfig, history::quantile};
+
+    #[test]
+    fn prepared_worktree_requires_its_marker_after_reopening_the_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("db");
+        let mut store = Store::open(&db).unwrap();
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": "a3f2", "provider": "test-agent", "repo": directory.path(),
+            "state": "Starting", "priority": "interactive", "estimate": 100, "memory_max": 100,
+            "worktree": directory.path()
+        }))
+        .unwrap();
+        assert!(!agent.worktree_setup_required);
+        store.save(&agent, None).unwrap();
+        store.prepare_launch(&agent.id, directory.path()).unwrap();
+        drop(store);
+
+        let agent = Store::open(&db).unwrap().agent(&agent.id).unwrap();
+        assert!(agent.worktree_setup_required);
+        assert_eq!(agent.worktree.as_deref(), Some(directory.path()));
+    }
 
     #[test]
     fn run_expiry_counts_unfinished_launches_of_the_same_signature_and_binary() {

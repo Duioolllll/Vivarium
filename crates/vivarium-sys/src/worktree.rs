@@ -95,12 +95,14 @@ pub fn verify_for_agent(repo: &Path, agent: &AgentId, path: &Path) -> Result<(),
 }
 
 /// Verify a worktree that Vivarium's state database recorded as created.
-/// The database stores a worktree only after `create` returned, so a
-/// registered worktree at the deterministic path that lacks the setup marker
-/// predates the marker. It is adopted by writing the marker; every other
-/// identity check still fails closed.
-pub fn verify_persisted(repo: &Path, agent: &AgentId, path: &Path) -> Result<(), PlatformError> {
-    verify_setup(repo, agent, path, true)
+/// Permit marker adoption only for a legacy row without a recorded requirement.
+pub fn verify_persisted(
+    repo: &Path,
+    agent: &AgentId,
+    path: &Path,
+    setup_required: bool,
+) -> Result<(), PlatformError> {
+    verify_setup(repo, agent, path, !setup_required)
 }
 
 fn verify_setup(
@@ -120,6 +122,7 @@ fn verify_setup(
     let (worktree, identity) = setup_identity(path, agent, &branch, &git_common_dir(&root)?)?;
     if !completed_setup(&worktree, &identity)? {
         if adopt_legacy {
+            require_checkout_index(&worktree)?;
             return write_json(&worktree.gitdir.join(SETUP_MARKER), &identity);
         }
         return Err(other(format!(
@@ -191,6 +194,21 @@ fn completed_setup(worktree: &Managed, identity: &SetupIdentity) -> Result<bool,
     Ok(true)
 }
 
+fn require_checkout_index(worktree: &Managed) -> Result<(), PlatformError> {
+    let index = worktree.gitdir.join("index");
+    if !fs::symlink_metadata(&index).is_ok_and(|meta| meta.is_file()) {
+        return Err(incomplete_checkout(worktree));
+    }
+    Ok(())
+}
+
+fn incomplete_checkout(worktree: &Managed) -> PlatformError {
+    other(format!(
+        "tracked checkout is incomplete or has changes at {}",
+        worktree.path.display()
+    ))
+}
+
 fn complete_setup(
     root: &Path,
     worktree: &Managed,
@@ -198,6 +216,16 @@ fn complete_setup(
     paths: &[PathBuf],
 ) -> Result<(), PlatformError> {
     let result = (|| {
+        require_checkout_index(worktree)?;
+        let status = checked(
+            git(&worktree.path)
+                .args(["status", "--porcelain", "--untracked-files=no"])
+                .env("GIT_OPTIONAL_LOCKS", "0"),
+            GIT_WORKTREE_TIMEOUT,
+        )?;
+        if !status.stdout.is_empty() {
+            return Err(incomplete_checkout(worktree));
+        }
         for file in paths {
             copy_file(root, &worktree.path, file)?;
         }
@@ -455,6 +483,7 @@ impl Drop for Scratch {
 struct IndexLock {
     path: PathBuf,
     marker: PathBuf,
+    staged: PathBuf,
     file: File,
     release_on_drop: bool,
     _checkpoints: File,
@@ -466,6 +495,8 @@ struct IndexOwner {
     start_ticks: u64,
     boot_id: String,
     lock: LockIdentity,
+    #[serde(default)]
+    staging_id: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq, Serialize)]
@@ -499,50 +530,50 @@ impl IndexLock {
         let marker = worktree.gitdir.join("vivarium-index.owner");
         let boot_id = ownership::boot_id()?;
         recover_index_lock(&path, &marker, &boot_id)?;
+        let contended = || {
+            other(format!(
+                "index lock at {} may belong to another git process",
+                path.display()
+            ))
+        };
+        // A live or unreadable owner record must not be overwritten.
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => return Err(contended()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io_error(&marker, err)),
+        }
         let pid = std::process::id();
         let start_ticks = procfs::process(pid)?
             .ok_or_else(|| other("cannot identify the checkpoint process"))?
             .start_ticks;
+        let (file, staged) = stage_index_lock(&marker, pid, start_ticks, boot_id)?;
         let started = Instant::now();
-        let file = loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-            {
-                Ok(file) => break file,
+        let publish = loop {
+            // A hard link publishes the recorded inode without replacing Git's lock.
+            match fs::hard_link(&staged, &path) {
+                Ok(()) => break Ok(()),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                     let remaining = timeout.saturating_sub(started.elapsed());
                     if remaining.is_zero() {
-                        return Err(other(format!(
-                            "index lock at {} may belong to another git process",
-                            path.display()
-                        )));
+                        break Err(contended());
                     }
                     std::thread::sleep(remaining.min(INDEX_LOCK_RETRY));
                 }
-                Err(err) => return Err(io_error(&path, err)),
+                Err(err) => break Err(io_error(&path, err)),
             }
         };
-        let held = Self {
+        if let Err(err) = publish {
+            finish_index_unlock(&marker, Some(&staged))?;
+            return Err(err);
+        }
+        Ok(Self {
             path,
             marker,
+            staged,
             file,
             release_on_drop: true,
             _checkpoints: checkpoints,
-        };
-        let identity = held.file.metadata().map_err(|e| io_error(&held.path, e))?;
-        write_json(
-            &held.marker,
-            &IndexOwner {
-                pid,
-                start_ticks,
-                boot_id,
-                lock: (&identity).into(),
-            },
-        )?;
-        Ok(held)
+        })
     }
 
     fn verify_path(&self) -> Result<(), PlatformError> {
@@ -566,7 +597,7 @@ impl IndexLock {
     fn remove(&self) -> Result<(), PlatformError> {
         self.verify_path()?;
         fs::remove_file(&self.path).map_err(|e| io_error(&self.path, e))?;
-        finish_index_unlock(&self.marker)
+        finish_index_unlock(&self.marker, Some(&self.staged))
     }
 
     fn release(mut self) -> Result<(), PlatformError> {
@@ -589,10 +620,56 @@ fn sync_path(path: &Path) -> Result<(), PlatformError> {
         .map_err(|err| io_error(path, err))
 }
 
-fn finish_index_unlock(marker: &Path) -> Result<(), PlatformError> {
+fn staged_index_path(marker: &Path, id: &str) -> PathBuf {
+    marker.with_file_name(format!("vivarium-index-{id}.stage"))
+}
+
+fn stage_index_lock(
+    marker: &Path,
+    pid: u32,
+    start_ticks: u64,
+    boot_id: String,
+) -> Result<(File, PathBuf), PlatformError> {
+    let id = random_hex()?;
+    let staged = staged_index_path(marker, &id);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .map_err(|err| io_error(&staged, err))?;
+    let record = (|| {
+        file.sync_all().map_err(|err| io_error(&staged, err))?;
+        let metadata = file.metadata().map_err(|err| io_error(&staged, err))?;
+        write_json(
+            marker,
+            &IndexOwner {
+                pid,
+                start_ticks,
+                boot_id,
+                lock: (&metadata).into(),
+                staging_id: Some(id),
+            },
+        )
+    })();
+    if let Err(err) = record {
+        let _ = finish_index_unlock(marker, Some(&staged));
+        return Err(err);
+    }
+    Ok((file, staged))
+}
+
+fn finish_index_unlock(marker: &Path, staged: Option<&Path>) -> Result<(), PlatformError> {
     let dir = marker.parent().expect("marker in git directory");
     // Make removal of the lock durable before removing its recovery record.
     sync_path(dir)?;
+    if let Some(staged) = staged {
+        match fs::remove_file(staged) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io_error(staged, err)),
+        }
+    }
     match fs::remove_file(marker) {
         Ok(()) => sync_path(dir),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -617,18 +694,44 @@ fn recover_index_lock(path: &Path, marker: &Path, boot_id: &str) -> Result<(), P
     {
         return Ok(());
     }
+    let staged = if let Some(id) = owner.staging_id.as_deref() {
+        if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(other("invalid staged index lock identity"));
+        }
+        let staged = staged_index_path(marker, id);
+        match fs::symlink_metadata(&staged) {
+            Ok(meta)
+                if meta.is_file()
+                    && meta.dev() == owner.lock.dev
+                    && meta.ino() == owner.lock.ino =>
+            {
+                Some((staged, LockIdentity::from(&meta)))
+            }
+            Ok(_) => None,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(io_error(&staged, err)),
+        }
+    } else {
+        None
+    };
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            // Check at unlink time. Git only replaces a lock it acquired.
-            let matches = meta.is_file() && owner.lock == LockIdentity::from(&meta);
-            if matches {
+            let identity = LockIdentity::from(&meta);
+            // Linking changes ctime. The retained private link keeps the recorded
+            // inode allocated and provides its current identity for comparison.
+            let expected = if owner.staging_id.is_none() {
+                Some(&owner.lock)
+            } else {
+                staged.as_ref().map(|(_, identity)| identity)
+            };
+            if meta.is_file() && expected == Some(&identity) {
                 fs::remove_file(path).map_err(|err| io_error(path, err))?;
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(io_error(path, err)),
     }
-    finish_index_unlock(marker)
+    finish_index_unlock(marker, staged.as_ref().map(|(path, _)| path.as_path()))
 }
 
 struct Checkpoint {
@@ -934,6 +1037,7 @@ mod tests {
                 start_ticks,
                 boot_id: ownership::boot_id().unwrap(),
                 lock: (&fs::metadata(path).unwrap()).into(),
+                staging_id: None,
             },
         )
         .unwrap();
@@ -950,6 +1054,41 @@ mod tests {
             "{error}"
         );
         assert_eq!(fs::read_to_string(path).unwrap(), contents);
+    }
+
+    #[test]
+    fn recovers_a_staged_lock_before_and_after_publication() {
+        for publish in [false, true] {
+            let (_dir, _worktree, path, marker) = lock_fixture();
+            let boot_id = ownership::boot_id().unwrap();
+            let (_file, staged) = stage_index_lock(&marker, u32::MAX, 0, boot_id.clone()).unwrap();
+            if publish {
+                fs::remove_file(&path).unwrap();
+                fs::hard_link(&staged, &path).unwrap();
+            }
+
+            recover_index_lock(&path, &marker, &boot_id).unwrap();
+            if publish {
+                assert!(!path.exists());
+            } else {
+                assert_eq!(fs::read_to_string(&path).unwrap(), "original index lock");
+            }
+            assert!(!staged.exists());
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn keeps_published_lock_if_the_staged_link_is_missing() {
+        let (_dir, _worktree, path, marker) = lock_fixture();
+        let boot_id = ownership::boot_id().unwrap();
+        let (_file, staged) = stage_index_lock(&marker, u32::MAX, 0, boot_id.clone()).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&staged, &path).unwrap();
+        fs::remove_file(staged).unwrap();
+
+        recover_index_lock(&path, &marker, &boot_id).unwrap();
+        assert!(path.exists());
     }
 
     #[test]

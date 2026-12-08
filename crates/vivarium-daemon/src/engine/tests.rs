@@ -36,6 +36,7 @@ struct FakeState {
     fail_snapshot: bool,
     block_snapshot: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     block_freeze: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    block_before_terminate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     block_terminate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     block_verify: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     pressure_full: bool,
@@ -197,7 +198,29 @@ impl Platform for FakePlatform {
         state.frozen = frozen;
         Ok(())
     }
-    fn terminate(&self, expected: &OwnershipRecord, _: Duration) -> Result<usize, PlatformError> {
+    fn terminate_if(
+        &self,
+        expected: &OwnershipRecord,
+        _: Duration,
+        authorize: Option<&mut dyn FnMut() -> Result<bool, PlatformError>>,
+    ) -> Result<Option<usize>, PlatformError> {
+        let waiting = self.0.lock().unwrap().block_before_terminate.take();
+        if let Some((entered, release)) = waiting {
+            entered.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        {
+            let state = self.0.lock().unwrap();
+            if authorize.is_some() && state.exited {
+                return Ok(Some(0));
+            }
+            state.check_owner(expected)?;
+        }
+        if let Some(check) = authorize {
+            if !check()? {
+                return Ok(None);
+            }
+        }
         let block = self.0.lock().unwrap().block_terminate.take();
         if let Some((entered, release)) = block {
             entered.send(()).unwrap();
@@ -212,7 +235,7 @@ impl Platform for FakePlatform {
         state.ownership.remove(&expected.agent);
         state.exited = true;
         state.frozen = false;
-        Ok(0)
+        Ok(Some(0))
     }
 }
 
@@ -223,7 +246,7 @@ impl Backend for FakePlatform {
     fn create_worktree(&self, repo: &Path, _: &AgentId, _: &[String]) -> Result<PathBuf> {
         Ok(repo.to_owned())
     }
-    fn verify_worktree(&self, _: &Path, _: &AgentId, _: &Path) -> Result<()> {
+    fn verify_worktree(&self, _: &Path, _: &AgentId, _: &Path, _: bool) -> Result<()> {
         Ok(())
     }
     fn launch(
@@ -418,6 +441,7 @@ pub(super) fn row(dir: &Path) -> Agent {
         restore_requests: Default::default(),
         repo: dir.to_owned(),
         worktree: Some(dir.to_owned()),
+        worktree_setup_required: false,
         ownership: Some(record("a3f2", dir)),
         state: AgentState::Running,
         priority: Priority::Background,
@@ -486,6 +510,13 @@ fn fail_build_deletes(database: &Path, fail: bool) {
         connection
             .execute_batch("DROP TRIGGER fail_build_delete")
             .unwrap();
+    }
+}
+
+impl Engine<FakePlatform> {
+    fn run(&mut self, run: Run, repo: PathBuf, config: Config) -> Result<AgentView> {
+        let binary = work::run_binary(&run, &repo, &config);
+        self.run_prepared(run, repo, config, binary.as_ref())
     }
 }
 
@@ -1160,10 +1191,17 @@ fn stop_upgrades_an_eviction_already_terminating() {
 }
 
 #[test]
-fn restart_checks_policy_for_pending_emergency_stops_and_finishes_started_ones() {
-    for started in [false, true] {
+fn restart_rechecks_policy_for_all_live_emergency_stops() {
+    for (started, pressure_full, allow, exited) in [
+        (false, false, true, false),
+        (true, false, true, false),
+        (true, true, false, false),
+        (true, true, true, false),
+        (false, false, false, true),
+        (true, false, false, true),
+    ] {
         let dir = TempDir::new().unwrap();
-        let (mut engine, backend, id) = eviction_fixture(&dir, false);
+        let (mut engine, backend, id) = eviction_fixture(&dir, allow);
         let mut agent = engine.get(&id).unwrap();
         agent.stop_intent = Some(StopIntent {
             state: AgentState::Evicted,
@@ -1173,24 +1211,60 @@ fn restart_checks_policy_for_pending_emergency_stops_and_finishes_started_ones()
         });
         engine.put(agent, None).unwrap();
         drop(engine);
-        backend.0.lock().unwrap().pressure_full = true;
+        {
+            let mut state = backend.0.lock().unwrap();
+            state.pressure_full = pressure_full;
+            state.owned = !exited;
+            state.exited = exited;
+        }
 
         let mut engine = Engine::new(backend.clone(), paths(&dir)).unwrap();
         engine.await_work();
         let agent = engine.get(&id).unwrap();
         assert!(agent.stop_intent.is_none());
-        if started {
+        let terminated = pressure_full && allow && !exited;
+        assert_eq!(
+            backend.0.lock().unwrap().terminated,
+            usize::from(terminated)
+        );
+        if exited || terminated {
             assert_eq!(agent.state, AgentState::Evicted);
-            assert_eq!(backend.0.lock().unwrap().terminated, 1);
         } else {
             assert_eq!(agent.state, AgentState::Running);
             assert_eq!(
                 agent.reason.as_deref(),
                 Some("emergency_eviction_cancelled")
             );
-            assert_eq!(backend.0.lock().unwrap().terminated, 0);
         }
     }
+}
+
+#[test]
+fn emergency_rechecks_pressure_after_waiting_to_terminate() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, backend, id) = eviction_fixture(&dir, true);
+    let (entered, waiting) = mpsc::channel();
+    let (release, acquire) = mpsc::channel();
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.pressure_full = true;
+        state.block_before_terminate = Some((entered, acquire));
+    }
+    let mut agent = engine.get(&id).unwrap();
+    agent.stop_intent = Some(StopIntent {
+        state: AgentState::Evicted,
+        reason: "memory_emergency_no_checkpoint".into(),
+        checkpoint: None,
+        started: true,
+    });
+    engine.put(agent.clone(), None).unwrap();
+    engine.queue_stop(agent, &mut Vec::new()).unwrap();
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    backend.0.lock().unwrap().pressure_full = false;
+    release.send(()).unwrap();
+    engine.await_work();
+    assert_eq!(engine.get(&id).unwrap().state, AgentState::Running);
+    assert_eq!(backend.0.lock().unwrap().terminated, 0);
 }
 
 #[test]
@@ -2032,10 +2106,11 @@ fn history_records_launch_and_exit_events_and_bounds_only_the_same_binary_and_ag
 
         if expected == SampleOutcome::Evicted {
             let mut agent = agent;
+            engine.store.snapshot(&agent.id, 1, &timestamp()).unwrap();
             agent.stop_intent = Some(StopIntent {
                 state: AgentState::Evicted,
                 reason: "memory_pressure".into(),
-                checkpoint: None,
+                checkpoint: Some(1),
                 started: true,
             });
             engine.put(agent.clone(), None).unwrap();
@@ -2079,7 +2154,14 @@ fn history_records_launch_and_exit_events_and_bounds_only_the_same_binary_and_ag
             raised_max.memory_max_bytes = Some(6_000 * MB);
             let next = |run: &Run| {
                 engine
-                    .agent_estimate(run, &repo, &config, 8_000 * MB, run.memory_max_bytes)
+                    .agent_estimate(
+                        run,
+                        &repo,
+                        &config,
+                        8_000 * MB,
+                        run.memory_max_bytes,
+                        work::run_binary(run, &repo, &config).as_ref(),
+                    )
                     .unwrap()
             };
             // The original manual max still caps the bound with a higher

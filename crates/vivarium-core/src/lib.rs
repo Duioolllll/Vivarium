@@ -251,7 +251,19 @@ pub trait Platform: Send + Sync {
         &self,
         expected: &OwnershipRecord,
         grace: std::time::Duration,
-    ) -> Result<usize, PlatformError>;
+    ) -> Result<usize, PlatformError> {
+        self.terminate_if(expected, grace, None)?
+            .ok_or_else(|| PlatformError::Other("unconditional termination declined".into()))
+    }
+
+    /// Check the optional authorization under the run lock, just before the
+    /// first signal of this attempt. Returns None when authorization is declined.
+    fn terminate_if(
+        &self,
+        expected: &OwnershipRecord,
+        grace: std::time::Duration,
+        authorize: Option<&mut dyn FnMut() -> Result<bool, PlatformError>>,
+    ) -> Result<Option<usize>, PlatformError>;
 }
 
 /// The daemon's SQLite record for one agent: leg (a) of the triple ownership match.

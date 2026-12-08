@@ -13,6 +13,7 @@ pub use tmux::pane_entrypoint;
 mod platform;
 
 use serde::{de::DeserializeOwned, Serialize};
+use std::collections::VecDeque;
 use std::fmt::Display;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -32,7 +33,8 @@ pub(crate) const SYSTEMD_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_COMMAND_OUTPUT: usize = 16 * 1024 * 1024;
 const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const COMMAND_REAP_TIMEOUT: Duration = Duration::from_millis(250);
-static UNREAPED_COMMANDS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+const DEFERRED_REAP_BATCH: usize = 64;
+static UNREAPED_COMMANDS: Mutex<VecDeque<Child>> = Mutex::new(VecDeque::new());
 
 pub(crate) fn io_error(path: &Path, source: io::Error) -> PlatformError {
     PlatformError::Io {
@@ -75,6 +77,21 @@ pub fn run_bounded(cmd: &mut Command, timeout: Duration) -> Result<Output, Platf
     command_output(cmd, timeout, &[], true)
 }
 
+/// Poll helpers that could not be reaped within their command deadlines.
+/// Skip the pass if another caller is already accessing the queue.
+pub fn reap_deferred_commands() {
+    if let Ok(mut children) = UNREAPED_COMMANDS.try_lock() {
+        for _ in 0..children.len().min(DEFERRED_REAP_BATCH) {
+            let mut child = children.pop_front().unwrap();
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {}
+                _ => children.push_back(child),
+            }
+        }
+    }
+}
+
 /// Wait for the launcher of an intentionally detached service. Its
 /// descendants must never inherit capture pipes from Vivarium.
 pub(crate) fn checked_detached(cmd: &mut Command, timeout: Duration) -> Result<(), PlatformError> {
@@ -89,14 +106,7 @@ fn command_output(
     input: &[u8],
     capture: bool,
 ) -> Result<Output, PlatformError> {
-    UNREAPED_COMMANDS
-        .lock()
-        .unwrap()
-        .retain_mut(|child| match child.try_wait() {
-            Ok(None) => true,
-            Err(err) => err.raw_os_error() != Some(libc::ECHILD),
-            Ok(Some(_)) => false,
-        });
+    reap_deferred_commands();
     let program = PathBuf::from(cmd.get_program());
     let started = Instant::now();
     let mut child = cmd
@@ -205,9 +215,9 @@ fn command_output(
         Err(err) => Err(io_error(&program, err)),
         Ok(None) => {
             let pid = child.id();
-            // A later invocation can reap it after a pending kernel operation
-            // finishes. The capture descriptors have already been closed.
-            UNREAPED_COMMANDS.lock().unwrap().push(child);
+            // Defer reaping until any pending kernel operation finishes.
+            // The capture descriptors have already been closed.
+            UNREAPED_COMMANDS.lock().unwrap().push_back(child);
             let detail = result
                 .err()
                 .map_or_else(String::new, |err| format!("{err}. "));
@@ -502,6 +512,28 @@ mod command_tests {
         assert!(result.unwrap().is_none());
         assert!(elapsed >= Duration::from_millis(30));
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[test]
+    fn deferred_reap_keeps_live_children_and_drains_exited_children() {
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let pid = child.id();
+        UNREAPED_COMMANDS.lock().unwrap().push_back(child);
+        reap_deferred_commands();
+        assert!(UNREAPED_COMMANDS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|child| child.id() == pid));
+
+        drop(input);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while procfs::process(pid).unwrap().is_some() {
+            assert!(Instant::now() < deadline, "deferred child was not reaped");
+            reap_deferred_commands();
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn assert_group_stopped(pids: &[u32]) {

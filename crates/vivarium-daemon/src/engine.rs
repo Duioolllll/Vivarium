@@ -16,20 +16,22 @@ use serde_json::{json, Value};
 use vivarium_core::admission::{
     Admission, AdmissionSample, AvailableMemory, Decision, Job, MemoryDecision,
 };
-use vivarium_core::config::{AdmissionConfig, Config, MB};
+use vivarium_core::config::{
+    AdmissionConfig, AgentConfig, Config, ResourceSource, ResourceSources, MB,
+};
 use vivarium_core::gate::{BuildCgroup, BuildGate, BuildUsage};
-use vivarium_core::history::{CommandSignature, History};
+use vivarium_core::history::{active_bound, quantile, CommandSignature, SampleOutcome};
 use vivarium_core::pressure::PressureController;
 use vivarium_core::{
-    AgentId, AgentState, Capabilities, CgroupUsage, Event, HostMemory, Limits, Metric,
-    OwnershipRecord, Platform, Priority,
+    AgentId, AgentState, Capabilities, CgroupUsage, Event, HostMemory, Limits, MemoryEvents,
+    Metric, OwnershipRecord, Platform, Priority, MIB,
 };
 
 use crate::integration::{
-    executable, load_config, prepare_command, retire_shims, Paths, RETIRED_SHIMS,
+    binary_identity, executable, load_config, prepare_command, retire_shims, Paths, RETIRED_SHIMS,
 };
 use crate::rpc::{Message, Reply, RpcError, Socket};
-use crate::store::{Agent, StopIntent, Store, Throttle};
+use crate::store::{Agent, FinishedSample, StopIntent, Store, Throttle};
 use work::{skip_busy, Busy, Flight, Workers};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
@@ -115,6 +117,16 @@ pub struct AgentView {
     pub agent: String,
     pub state: AgentState,
     pub priority: Priority,
+    #[serde(default)]
+    pub memory_reserve_bytes: u64,
+    #[serde(default)]
+    pub memory_max_bytes: u64,
+    #[serde(default)]
+    pub cpu_weight: Option<u32>,
+    #[serde(default)]
+    pub cpu_max: Option<(u64, u64)>,
+    #[serde(default)]
+    pub resource_sources: ResourceSources,
     pub memory_mb: Metric<u64>,
     pub memory_peak_mb: Metric<u64>,
     pub cpu_percent: Metric<f64>,
@@ -161,6 +173,7 @@ struct LiveMetrics {
     sample: CgroupUsage,
     at: Instant,
     cpu_percent: Metric<f64>,
+    events: Option<MemoryEvents>,
 }
 
 struct Engine<B> {
@@ -225,6 +238,42 @@ fn signature_string(signature: &CommandSignature) -> Result<String> {
     Ok(serde_json::to_string(&(&signature.repo, &signature.argv))?)
 }
 
+fn agent_signatures(repo: &Path, agent: &str, provider: &AgentConfig) -> Result<(String, String)> {
+    // Generated hook arguments contain a session ID. Only the configured argv
+    // identifies a command for history.
+    let command = CommandSignature::new(repo, std::slice::from_ref(&provider.cmd));
+    let signature = serde_json::to_string(&(&command.repo, agent, &command.argv))?;
+    Ok((signature, signature_string(&command)?))
+}
+
+fn prefer_cli<T>(cli: Option<T>, config: Option<T>, source: &mut ResourceSource) -> Option<T> {
+    if cli.is_some() {
+        *source = ResourceSource::Cli;
+        cli
+    } else {
+        config
+    }
+}
+
+fn cpu_quota(cores: f64, available: usize) -> Result<(u64, u64)> {
+    anyhow::ensure!(
+        cores.is_finite() && cores > 0.0,
+        "CPU max must be greater than zero"
+    );
+    anyhow::ensure!(
+        cores <= available as f64,
+        "CPU max exceeds the {available} available CPU cores"
+    );
+    // Linux requires both quota and period to be at least 1 ms and
+    // the period to be at most 1 s. Use a slower period for small quotas.
+    let period = (1000.0 / cores).ceil().max(100_000.0);
+    anyhow::ensure!(
+        period <= 1_000_000.0,
+        "CPU max is below the cgroup minimum of 0.001 cores"
+    );
+    Ok(((cores * period).floor().max(1000.0) as u64, period as u64))
+}
+
 fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|_| RpcError::invalid())
 }
@@ -234,11 +283,15 @@ struct ById {
     id: AgentId,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Run {
     agent: String,
     repo: PathBuf,
-    priority: Priority,
+    priority: Option<Priority>,
+    memory_reserve_bytes: Option<u64>,
+    memory_max_bytes: Option<u64>,
+    cpu_weight: Option<u32>,
+    cpu_max: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -272,7 +325,7 @@ impl<B: Backend> Engine<B> {
         let store = Store::open(&paths.state.join("vivarium.sqlite3"))?;
         let mut admission = Admission::new(config.admission);
         let docker = crate::docker::Tracker::recover(&store, &mut admission)?;
-        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        let cores = backend.platform().cpu_cores();
         let backend = Arc::new(backend);
         let mut engine = Self {
             workers: Workers::new(backend.clone(), config.scheduler.workers)?,
@@ -419,13 +472,28 @@ impl<B: Backend> Engine<B> {
 
     fn change(
         &mut self,
-        mut agent: Agent,
+        agent: Agent,
         state: AgentState,
         reason: &str,
         cp: Option<u64>,
     ) -> Result<()> {
+        self.change_with_history(agent, state, reason, cp, None)
+    }
+
+    fn change_with_history(
+        &mut self,
+        mut agent: Agent,
+        state: AgentState,
+        reason: &str,
+        cp: Option<u64>,
+        history: Option<FinishedSample>,
+    ) -> Result<()> {
         let from = agent.state;
-        if !from.can_transition_to(state) {
+        if !(from.can_transition_to(state)
+            || (from == AgentState::Evicted
+                && state == AgentState::Queued
+                && reason == "user_resume"))
+        {
             bail!("invalid agent state transition from {from:?} to {state:?}");
         }
         let event = Event {
@@ -455,7 +523,22 @@ impl<B: Backend> Engine<B> {
             agent.throttle = Throttle::default();
         }
         let id = agent.id.clone();
-        self.put(agent, Some(event))?;
+        if ended {
+            let launch = agent.launch.take();
+            let history = launch
+                .zip(history)
+                .map(|(launch, sample)| (launch.seq, sample));
+            let history_error = self
+                .store
+                .save_with_history(&agent, Some(&event), history)
+                .context("failed to save agent")?;
+            if let (Some((launch, sample)), Some(err)) = (history, history_error) {
+                self.retry_finished_history(&id, launch, sample, &err);
+            }
+            self.agents.insert(id.clone(), agent);
+        } else {
+            self.put(agent, Some(event))?;
+        }
         if ended && self.retire_agent_shims(&id).is_err() {
             eprintln!("vivarium: cannot remove PATH shims for {id}");
         }
@@ -463,31 +546,137 @@ impl<B: Backend> Engine<B> {
     }
 
     fn estimate(&self, signature: &CommandSignature, config: AdmissionConfig) -> Result<u64> {
-        let mut history = History::default();
-        for sample in self.store.samples(&signature_string(signature)?)? {
-            history.record(
-                signature.clone(),
-                Metric::Value(sample.peak_bytes),
-                Metric::Value(sample.cpu_usec),
-            );
-        }
-        Ok(config.estimate_bytes(history.memory_quantile(signature, config.estimate_quantile)))
+        let peaks: Vec<_> = self
+            .store
+            .samples(&signature_string(signature)?)?
+            .into_iter()
+            .map(|sample| sample.peak_bytes)
+            .collect();
+        Ok(config.estimate_bytes(quantile(&peaks, config.estimate_quantile)))
+    }
+
+    fn agent_estimate(
+        &self,
+        run: &Run,
+        repo: &Path,
+        config: &Config,
+        capacity: u64,
+        manual_max: Option<u64>,
+    ) -> Result<(u64, ResourceSource)> {
+        let provider = &config.agents[&run.agent];
+        let (signature, legacy) = agent_signatures(repo, &run.agent, provider)?;
+        let peaks = self.store.agent_peaks(&signature, &legacy)?;
+        let quantile = quantile(&peaks, config.admission.estimate_quantile);
+        let bound = if let Some(binary) =
+            binary_identity(repo, &provider.cmd).filter(|_| capacity > 0)
+        {
+            active_bound(
+                self.store
+                    .bound_samples(&signature, &binary, config.history.limited_ttl_runs)?,
+                config.history,
+                chrono::Utc::now().timestamp(),
+                capacity,
+                manual_max,
+            )
+        } else {
+            None
+        };
+        let estimate = match (quantile, bound) {
+            (_, Some(bound)) => {
+                let inflated = config.admission.inflate_bytes(bound.bytes);
+                if bound.capped || inflated > bound.cap {
+                    eprintln!("vivarium: memory history for {} reached its reservation cap. Review or set a manual memory max with --memory-max or memory_max_mb.", run.agent);
+                }
+                let from_quantile = quantile.map_or(0, |peak| config.admission.inflate_bytes(peak));
+                config
+                    .admission
+                    .floor_bytes(from_quantile.max(inflated.min(bound.cap)))
+            }
+            (quantile, None) => config.admission.estimate_bytes(quantile),
+        };
+        let source = if quantile.is_some() || bound.is_some() {
+            ResourceSource::History
+        } else {
+            ResourceSource::Default
+        };
+        Ok((estimate, source))
     }
 
     fn run(&mut self, run: Run, repo: PathBuf, config: Config) -> Result<AgentView> {
         anyhow::ensure!(self.workers.lifecycle_available(), Busy);
-        if !config.agents.contains_key(&run.agent) {
-            bail!("specify a supported agent");
+        let provider = config
+            .agents
+            .get(&run.agent)
+            .context("specify a supported agent")?;
+        let mut sources = config.resource_sources(&run.agent);
+        let (sample, capacity) = self.admission_memory_and_capacity();
+        let max = prefer_cli(
+            run.memory_max_bytes,
+            provider.memory_max_mb.map(|mb| mb * MIB),
+            &mut sources.memory_max,
+        );
+        let reserve = prefer_cli(
+            run.memory_reserve_bytes,
+            provider.memory_reserve_mb.map(|mb| mb * MIB),
+            &mut sources.memory_reserve,
+        );
+        let estimate = if let Some(reserve) = reserve {
+            anyhow::ensure!(reserve >= MIB, "memory reserve must be at least 1 MiB");
+            config.admission.floor_bytes(reserve)
+        } else {
+            let (bytes, source) =
+                self.agent_estimate(&run, &repo, &config, capacity.unwrap_or(0), max)?;
+            sources.memory_reserve = source;
+            bytes
+        };
+        if let Some(capacity) = capacity {
+            anyhow::ensure!(
+                estimate <= capacity,
+                "memory reserve ({estimate} bytes) exceeds the admission total ({capacity} bytes)"
+            );
         }
+        let memory_max = if let Some(max) = max {
+            anyhow::ensure!(
+                max > 0 && max >= estimate,
+                "memory max must be positive and at least the memory reserve ({estimate} bytes)"
+            );
+            max
+        } else {
+            sources.memory_max = ResourceSource::Default;
+            config.admission.memory_max_bytes(estimate)
+        };
+        let cpu_weight = prefer_cli(run.cpu_weight, provider.cpu_weight, &mut sources.cpu_weight);
+        if let Some(weight) = cpu_weight {
+            anyhow::ensure!(
+                (1..=10_000).contains(&weight),
+                "CPU weight must be between 1 and 10000"
+            );
+        } else {
+            sources.cpu_weight = ResourceSource::Default;
+        }
+        let cpu_cores = if let Some(cores) = run.cpu_max {
+            sources.cpu_max = ResourceSource::Cli;
+            Some(cores)
+        } else if let Some(max) = &provider.cpu_max {
+            Some(max.cores().map_err(|err| anyhow!("{err}"))?)
+        } else {
+            sources.cpu_max = ResourceSource::Default;
+            None
+        };
+        let cpu_max = cpu_cores
+            .map(|cores| cpu_quota(cores, self.backend.platform().cpu_cores()))
+            .transpose()?;
+        let priority = prefer_cli(run.priority, provider.priority, &mut sources.priority)
+            .unwrap_or_else(|| {
+                sources.priority = ResourceSource::Default;
+                Priority::Interactive
+            });
         let mut random = [0u8; 6];
         getrandom::getrandom(&mut random).map_err(|_| anyhow!("cannot generate an agent ID"))?;
         let id = AgentId(random.iter().map(|byte| format!("{byte:02x}")).collect());
         if self.agents.contains_key(&id) {
             bail!("agent ID collision, please retry");
         }
-        let provider = &config.agents[&run.agent];
-        let signature = CommandSignature::new(&repo, std::slice::from_ref(&provider.cmd));
-        let estimate = self.estimate(&signature, config.admission)?;
         let agent = Agent {
             id: id.clone(),
             provider: run.agent,
@@ -495,21 +684,31 @@ impl<B: Backend> Engine<B> {
             worktree: None,
             ownership: None,
             state: AgentState::Queued,
-            priority: run.priority,
+            priority,
             estimate,
-            memory_max: config.admission.memory_max_bytes(estimate),
+            memory_max,
+            cpu_weight,
+            cpu_max,
+            resource_sources: sources,
+            command: Some(provider.clone()),
+            launch: None,
             reason: None,
             throttle: Throttle::default(),
             stop_intent: None,
         };
         self.change(agent.clone(), AgentState::Queued, "admission", None)?;
-        self.enqueue(&agent)?;
+        let decision = self.admission.submit(job(&agent), sample)?;
+        self.finish_submission(agent, decision)?;
         Ok(self.view(&self.get(&id)?))
     }
 
     fn enqueue(&mut self, agent: &Agent) -> Result<()> {
         let host = self.admission_memory();
         let decision = self.admission.submit(job(agent), host)?;
+        self.finish_submission(agent.clone(), decision)
+    }
+
+    fn finish_submission(&mut self, agent: Agent, decision: Decision) -> Result<()> {
         self.record_admission(
             "admission",
             Some(&agent.id),
@@ -518,6 +717,8 @@ impl<B: Backend> Engine<B> {
         );
         if decision.admitted() {
             self.apply_admission(decision)?;
+        } else if agent.reason.as_deref() != Some(decision.reason.as_str()) {
+            self.change(agent, AgentState::Queued, decision.reason.as_str(), None)?;
         }
         Ok(())
     }
@@ -576,14 +777,22 @@ impl<B: Backend> Engine<B> {
         Ok(agent)
     }
 
-    fn complete_stop(&mut self, mut agent: Agent) -> Result<()> {
+    fn complete_stop(&mut self, agent: Agent) -> Result<()> {
+        self.complete_stop_with_usage(agent, enforce::EndUsage::default())
+    }
+
+    fn complete_stop_with_usage(&mut self, mut agent: Agent, end: enforce::EndUsage) -> Result<()> {
         let intent = agent.stop_intent.take().context("no stop record")?;
         let id = agent.id.clone();
-        if let Err(err) = self.record_agent_history(&agent) {
-            eprintln!("vivarium: cannot retain agent history: {err}");
-        }
+        let history = self.finished_sample(&agent, end, false, intent.state == AgentState::Evicted);
         agent.ownership = None;
-        self.change(agent, intent.state, &intent.reason, intent.checkpoint)?;
+        self.change_with_history(
+            agent,
+            intent.state,
+            &intent.reason,
+            intent.checkpoint,
+            history,
+        )?;
         self.metrics.remove(&id);
         self.observations.remove(&id);
         self.forget_controls(&id);
@@ -602,12 +811,13 @@ impl<B: Backend> Engine<B> {
         mut agent: Agent,
         exited: bool,
         exit_code: Metric<i32>,
+        end: enforce::EndUsage,
     ) -> Result<()> {
         self.monitored.remove(&agent.id);
         self.admission.update_usage(&agent.id, Metric::Unavailable);
         if exited {
             if agent.stop_intent.is_some() {
-                return self.complete_stop(agent);
+                return self.complete_stop_with_usage(agent, end);
             }
             let id = agent.id.clone();
             let (state, reason) = if matches!(exit_code, Metric::Value(code) if code != 0) {
@@ -623,11 +833,12 @@ impl<B: Backend> Engine<B> {
             } else {
                 (AgentState::Done, "session_ended")
             };
-            if let Err(err) = self.record_agent_history(&agent) {
-                eprintln!("vivarium: cannot retain agent history: {err}");
-            }
+            let normal_exit = end
+                .normal_exit
+                .unwrap_or(matches!(exit_code, Metric::Value(0..=127)));
+            let history = self.finished_sample(&agent, end, normal_exit, false);
             agent.ownership = None;
-            self.change(agent, state, reason, None)?;
+            self.change_with_history(agent, state, reason, None, history)?;
             self.admission.finish(&id);
             self.forget_controls(&id);
             self.checkpoint_holds.remove(&id);
@@ -650,11 +861,19 @@ impl<B: Backend> Engine<B> {
         if agent.ownership.is_some() {
             bail!("cannot resume: a run record still exists");
         }
-        if !agent.state.treatment().requires_admission {
-            anyhow::ensure!(self.workers.lifecycle_available(), Busy);
+        anyhow::ensure!(self.workers.lifecycle_available(), Busy);
+        if agent.state != AgentState::Queued {
             self.next_generation(id);
             agent.stop_intent = None;
-            self.change(agent.clone(), AgentState::Queued, "user_resume", None)?;
+            self.change(agent, AgentState::Queued, "user_resume", None)?;
+            agent = self.get(id)?;
+        }
+        if self.admission.queue_position(id).is_some() {
+            let sample = self.admission_memory();
+            if let Some(decision) = self.admission.recheck(id, sample) {
+                self.finish_submission(agent, decision)?;
+            }
+        } else {
             self.enqueue(&agent)?;
         }
         Ok(self.view(&self.get(id)?))
@@ -702,6 +921,11 @@ impl<B: Backend> Engine<B> {
             agent: agent.provider.clone(),
             state: agent.state,
             priority: agent.priority,
+            memory_reserve_bytes: agent.estimate,
+            memory_max_bytes: agent.memory_max,
+            cpu_weight: agent.cpu_weight,
+            cpu_max: agent.cpu_max,
+            resource_sources: agent.resource_sources,
             memory_mb: sample.map_or(Metric::Unavailable, |m| {
                 Metric::Value(m.sample.memory_current / MB)
             }),

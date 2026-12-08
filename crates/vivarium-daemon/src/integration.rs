@@ -272,3 +272,28 @@ pub(crate) fn executable(name: &OsStr) -> bool {
         })
     })
 }
+
+/// Resolve the configured executable in the directory in which it will run.
+/// The per-agent shims wrap PATH commands; identify the underlying file.
+pub(crate) fn binary_identity(
+    cwd: &Path,
+    program: &str,
+) -> Option<vivarium_core::history::BinaryIdentity> {
+    let identity = |path: PathBuf| {
+        let path = fs::canonicalize(path).ok()?;
+        let metadata = fs::metadata(&path).ok()?;
+        (metadata.is_file() && metadata.mode() & 0o111 != 0).then_some(
+            vivarium_core::history::BinaryIdentity {
+                path,
+                size: metadata.len(),
+                mtime_secs: metadata.mtime(),
+                mtime_nanos: metadata.mtime_nsec(),
+            },
+        )
+    };
+    if program.contains('/') {
+        return identity(cwd.join(program));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .find_map(|directory| identity(cwd.join(directory).join(program)))
+}

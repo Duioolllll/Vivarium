@@ -1,6 +1,7 @@
 //! Per-repository command signatures and resource estimates.
 
-use crate::{admission::scale_bytes, Metric};
+use crate::{admission::scale_bytes, config::HistoryConfig, MemoryEvents, Metric};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -36,6 +37,152 @@ pub(crate) fn normalize_command(argv: &[String]) -> Vec<String> {
             .into_owned();
     }
     argv
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryIdentity {
+    pub path: PathBuf,
+    pub size: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleOutcome {
+    Clean,
+    Limited,
+    Evicted,
+    #[default]
+    Unknown,
+}
+
+impl SampleOutcome {
+    pub fn classify(
+        scoped: bool,
+        evicted: bool,
+        normal_exit: bool,
+        start: Option<MemoryEvents>,
+        end: Option<MemoryEvents>,
+        peak: Option<u64>,
+    ) -> Self {
+        if !scoped {
+            return Self::Unknown;
+        }
+        if evicted {
+            return Self::Evicted;
+        }
+        let limit = end
+            .and_then(|events| events.memory_max)
+            .or_else(|| start.and_then(|events| events.memory_max));
+        if peak.zip(limit).is_some_and(|(peak, limit)| peak >= limit) {
+            return Self::Limited;
+        }
+        if let Some((start, end)) = start.zip(end) {
+            if end.max > start.max || end.oom > start.oom || end.oom_kill > start.oom_kill {
+                return Self::Limited;
+            }
+            if normal_exit
+                && end.max == start.max
+                && end.oom == start.oom
+                && end.oom_kill == start.oom_kill
+            {
+                return Self::Clean;
+            }
+        }
+        Self::Unknown
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Limited => "limited",
+            Self::Evicted => "evicted",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str_or_unknown(value: &str) -> Self {
+        match value {
+            "clean" => Self::Clean,
+            "limited" => Self::Limited,
+            "evicted" => Self::Evicted,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BoundSample {
+    pub outcome: SampleOutcome,
+    pub peak: Option<u64>,
+    pub memory_limit: Option<u64>,
+    pub manual_max: Option<u64>,
+    pub finished_at: i64,
+    pub later_launches: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryBound {
+    pub bytes: u64,
+    pub cap: u64,
+    pub capped: bool,
+}
+
+/// Samples are supplied in launch order for one signature and binary.
+pub fn active_bound(
+    samples: impl IntoIterator<Item = BoundSample>,
+    config: HistoryConfig,
+    now: i64,
+    admission_total: u64,
+    manual_max: Option<u64>,
+) -> Option<MemoryBound> {
+    let cap = scale_bytes(admission_total, config.bound_cap_fraction)
+        .0
+        .min(manual_max.unwrap_or(u64::MAX));
+    let mut bound = None::<MemoryBound>;
+    let mut clean_runs = 0;
+    let mut clean_peak = 0;
+    for sample in samples {
+        if sample.outcome == SampleOutcome::Limited {
+            clean_runs = 0;
+            clean_peak = 0;
+            if sample.later_launches >= config.limited_ttl_runs
+                || now.saturating_sub(sample.finished_at).max(0) as u64
+                    >= config.limited_ttl_days.saturating_mul(86_400)
+            {
+                continue;
+            }
+            if let Some(limit) = sample.memory_limit {
+                let cap = cap.min(sample.manual_max.unwrap_or(u64::MAX));
+                let (whole, fractional) = scale_bytes(limit, config.limited_growth);
+                let growth = whole.saturating_add(u64::from(fractional));
+                bound = Some(MemoryBound {
+                    bytes: growth.min(cap),
+                    cap,
+                    capped: growth >= cap,
+                });
+            }
+            continue;
+        }
+        if let Some(current) = &mut bound {
+            let lower_peak = sample.peak.filter(|&peak| peak < current.bytes);
+            if let (SampleOutcome::Clean, Some(peak)) = (sample.outcome, lower_peak) {
+                clean_runs += 1;
+                clean_peak = clean_peak.max(peak);
+                if clean_runs >= config.relax_clean_runs {
+                    bound = None;
+                } else {
+                    current.bytes =
+                        clean_peak.max(scale_bytes(current.bytes, config.relax_factor).0);
+                    current.capped = false;
+                }
+            } else {
+                clean_runs = 0;
+            }
+        }
+    }
+    bound
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,7 +241,7 @@ impl History {
 }
 
 /// Nearest rank is ceil(p * n) in one-based indexing.
-fn quantile(samples: &[u64], p: f64) -> Option<u64> {
+pub fn quantile(samples: &[u64], p: f64) -> Option<u64> {
     if samples.is_empty() || !(p > 0.0 && p <= 1.0) {
         return None;
     }
@@ -114,6 +261,169 @@ mod tests {
             repo,
             &argv.iter().map(|arg| (*arg).into()).collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn classifies_memory_outcomes_from_launch_deltas_and_exit_evidence() {
+        use SampleOutcome::*;
+        let start = MemoryEvents {
+            max: 2,
+            oom: 3,
+            oom_kill: 4,
+            memory_max: Some(100),
+        };
+        for (scoped, evicted, normal, end, peak, expected) in [
+            (true, false, true, Some(start), Some(99), Clean),
+            (true, false, true, Some(start), Some(100), Limited),
+            (
+                true,
+                false,
+                true,
+                Some(MemoryEvents { max: 3, ..start }),
+                Some(50),
+                Limited,
+            ),
+            (
+                true,
+                false,
+                false,
+                Some(MemoryEvents { oom: 4, ..start }),
+                None,
+                Limited,
+            ),
+            (
+                true,
+                false,
+                false,
+                Some(MemoryEvents {
+                    oom_kill: 5,
+                    ..start
+                }),
+                None,
+                Limited,
+            ),
+            (
+                true,
+                true,
+                false,
+                Some(MemoryEvents { max: 3, ..start }),
+                Some(100),
+                Evicted,
+            ),
+            (true, false, true, None, Some(99), Unknown),
+            (true, false, false, Some(start), Some(99), Unknown),
+            (
+                true,
+                false,
+                true,
+                Some(MemoryEvents { max: 0, ..start }),
+                Some(99),
+                Unknown,
+            ),
+            (false, true, false, None, None, Unknown),
+        ] {
+            assert_eq!(
+                SampleOutcome::classify(scoped, evicted, normal, Some(start), end, peak),
+                expected
+            );
+        }
+        assert_eq!(
+            SampleOutcome::classify(true, false, true, None, Some(start), None),
+            Unknown
+        );
+    }
+
+    fn bound_sample(outcome: SampleOutcome, peak: Option<u64>) -> BoundSample {
+        BoundSample {
+            outcome,
+            peak,
+            memory_limit: Some(1_000),
+            manual_max: None,
+            finished_at: 100,
+            later_launches: 0,
+        }
+    }
+
+    #[test]
+    fn limited_bound_grows_caps_and_expires_at_either_boundary() {
+        let policy = HistoryConfig::default();
+        let limited = bound_sample(SampleOutcome::Limited, Some(800));
+        let end_of_ttl = 100 + 7 * 86_400;
+
+        let evaluate = |sample, now, total, max| active_bound([sample], policy, now, total, max);
+        assert_eq!(
+            evaluate(limited, end_of_ttl - 1, 10_000, None)
+                .unwrap()
+                .bytes,
+            1250
+        );
+        assert!(evaluate(limited, end_of_ttl, 10_000, None).is_none());
+
+        assert!(evaluate(
+            BoundSample {
+                later_launches: 4,
+                ..limited
+            },
+            100,
+            10_000,
+            None
+        )
+        .is_some());
+        assert!(evaluate(
+            BoundSample {
+                later_launches: 5,
+                ..limited
+            },
+            100,
+            10_000,
+            None
+        )
+        .is_none());
+        for (sample, total, max, expected) in [
+            (limited, 2200, None, 1100),
+            (limited, 10000, Some(1050), 1050),
+            (
+                BoundSample {
+                    manual_max: Some(1000),
+                    ..limited
+                },
+                10000,
+                None,
+                1000,
+            ),
+        ] {
+            let bound = evaluate(sample, 100, total, max).unwrap();
+            assert_eq!(
+                bound,
+                MemoryBound {
+                    bytes: expected,
+                    cap: expected,
+                    capped: true
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn only_consecutive_clean_runs_below_bound_relax_and_drop_it() {
+        use SampleOutcome::*;
+        let policy = HistoryConfig::default();
+        let limited = bound_sample(Limited, Some(999));
+        let high = bound_sample(Clean, Some(1050));
+        let low = bound_sample(Clean, Some(500));
+        let near_zero = bound_sample(Unknown, Some(1));
+        let evicted = bound_sample(Evicted, Some(1));
+        let evaluate = |samples| active_bound(samples, policy, 100, 10_000, None);
+        assert_eq!(evaluate(vec![limited, high]).unwrap().bytes, 1050);
+        assert_eq!(evaluate(vec![limited, high, low]).unwrap().bytes, 1050);
+        assert!(evaluate(vec![limited, high, low, low]).is_none());
+        assert_eq!(
+            evaluate(vec![limited, near_zero, evicted]).unwrap().bytes,
+            1250
+        );
+        assert_eq!(evaluate(vec![limited, low, high, low]).unwrap().bytes, 800);
+        assert!(evaluate(vec![near_zero, evicted]).is_none());
+        assert!(evaluate(vec![limited, low, near_zero, low, low]).is_some());
     }
 
     #[test]

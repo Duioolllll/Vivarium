@@ -69,8 +69,51 @@ pub(super) struct Monitored {
     controls: Option<PressureControls>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct EndUsage {
+    pub(super) events: Option<MemoryEvents>,
+    peak: Option<u64>,
+    cpu: Option<u64>,
+    pub(super) normal_exit: Option<bool>,
+    pub(super) terminal_events: bool,
+}
+
+impl EndUsage {
+    pub(super) fn read(platform: &dyn Platform, record: &OwnershipRecord) -> Self {
+        let normal_exit = platform.exited_normally(record);
+        let events = platform.memory_events(record);
+        let usage = platform.usage(&record.agent).ok();
+        Self {
+            events,
+            terminal_events: events.is_some(),
+            peak: usage.as_ref().and_then(|usage| value(usage.memory_peak)),
+            cpu: usage.as_ref().and_then(|usage| value(usage.cpu_usage_usec)),
+            normal_exit,
+        }
+    }
+
+    pub(super) fn or_earlier(mut self, earlier: Self) -> Self {
+        if self.events.is_none() {
+            self.events = earlier.events;
+            self.terminal_events = earlier.events.is_some() && earlier.normal_exit.is_some();
+        }
+        self.normal_exit = self.normal_exit.or(earlier.normal_exit);
+        self.peak = self.peak.max(earlier.peak);
+        self.cpu = self.cpu.max(earlier.cpu);
+        self
+    }
+}
+
+fn value<T>(metric: Metric<T>) -> Option<T> {
+    match metric {
+        Metric::Value(value) => Some(value),
+        Metric::Unavailable => None,
+    }
+}
+
 pub(super) struct MonitorSample {
     usage: Option<CgroupUsage>,
+    events: Option<MemoryEvents>,
     swap: Metric<u64>,
     controls: Option<Result<PressureControls>>,
     pane: Option<String>,
@@ -81,6 +124,7 @@ pub(super) enum Monitor {
     Unverified {
         exited: bool,
         exit_code: Metric<i32>,
+        end: EndUsage,
     },
     Cancelled,
 }
@@ -96,10 +140,16 @@ impl Monitor {
             check_cancelled(token)?;
             if verify(backend, record).is_err() {
                 check_cancelled(token)?;
+                let before = EndUsage::read(backend.platform(), record);
                 let exited = backend.exited(record).unwrap_or(false);
                 check_cancelled(token)?;
                 return Ok(Self::Unverified {
                     exited,
+                    end: if exited {
+                        EndUsage::read(backend.platform(), record).or_earlier(before)
+                    } else {
+                        EndUsage::default()
+                    },
                     exit_code: if exited {
                         backend.exit_code(record)
                     } else {
@@ -116,12 +166,14 @@ impl Monitor {
             });
             check_cancelled(token)?;
             let usage = platform.usage(&record.agent).ok();
+            let events = platform.memory_events(record);
             check_cancelled(token)?;
             let swap = backend.swap_room(record);
             check_cancelled(token)?;
             let pane = backend.capture_pane(record).ok();
             Ok(Self::Verified(Box::new(MonitorSample {
                 usage,
+                events,
                 swap,
                 controls,
                 pane,
@@ -134,7 +186,7 @@ impl Monitor {
 pub(super) struct PressureWork<'a, B> {
     pub(super) backend: &'a B,
     pub(super) record: &'a OwnershipRecord,
-    pub(super) memory_max: u64,
+    pub(super) agent: &'a Agent,
     pub(super) memory_blocked: &'a AtomicBool,
     pub(super) token: &'a AtomicBool,
 }
@@ -175,18 +227,22 @@ impl<B: Backend> PressureWork<'_, B> {
         let platform = self.backend.platform();
         let limits = match action {
             Action::SetMemoryHigh { bytes, .. } => Limits {
-                memory_high: Some(bytes.unwrap_or(self.memory_max)),
+                memory_high: Some(bytes.unwrap_or(self.agent.memory_max)),
                 ..Limits::default()
             },
             Action::SetAgentCpuWeight(_, value) => Limits {
-                cpu_weight: Some(value.unwrap_or(100)),
+                cpu_weight: Some(self.agent.cpu_weight_under(*value).unwrap_or(100)),
                 ..Limits::default()
             },
-            Action::SetAgentCpuMax(_, Some(limit)) => Limits {
-                cpu_max: Some(*limit),
-                ..Limits::default()
-            },
-            Action::SetAgentCpuMax(_, None) => return self.backend.clear_cpu_max(self.record),
+            Action::SetAgentCpuMax(_, value) => {
+                let Some(limit) = self.agent.cpu_max_under(*value) else {
+                    return self.backend.clear_cpu_max(self.record);
+                };
+                Limits {
+                    cpu_max: Some(limit),
+                    ..Limits::default()
+                }
+            }
             Action::SetAgentIoWeight(_, value) => {
                 return self.backend.set_io_weight(self.record, *value)
             }
@@ -219,7 +275,7 @@ impl<B: Backend> PressureWork<'_, B> {
             .platform()
             .pressure_controls(&self.record.agent)?;
         anyhow::ensure!(
-            controls_match(action, &controls, self.memory_max),
+            controls_match(action, &controls, self.agent),
             "{} did not reach the requested value",
             action.name()
         );
@@ -227,13 +283,13 @@ impl<B: Backend> PressureWork<'_, B> {
     }
 }
 
-fn controls_match(action: &Action, controls: &PressureControls, memory_max: u64) -> bool {
+fn controls_match(action: &Action, controls: &PressureControls, agent: &Agent) -> bool {
     match action {
         Action::SetMemoryHigh { bytes, .. } => {
             let page = controls.page_size.max(1);
             match (controls.memory_high, bytes) {
                 (Metric::Value(Some(actual)), Some(bytes)) => actual == bytes / page * page,
-                (Metric::Value(Some(actual)), None) => actual >= memory_max / page * page,
+                (Metric::Value(Some(actual)), None) => actual >= agent.memory_max / page * page,
                 (Metric::Value(None), None) => true,
                 _ => false,
             }
@@ -241,9 +297,11 @@ fn controls_match(action: &Action, controls: &PressureControls, memory_max: u64)
         Action::FreezeChildren(_) => controls.children_frozen == Metric::Value((true, true)),
         Action::ThawChildren(_) => controls.children_frozen == Metric::Value((false, false)),
         Action::SetAgentCpuWeight(_, value) => {
-            controls.cpu_weight == Metric::Value(value.unwrap_or(100))
+            controls.cpu_weight == Metric::Value(agent.cpu_weight_under(*value).unwrap_or(100))
         }
-        Action::SetAgentCpuMax(_, value) => controls.cpu_max == Metric::Value(*value),
+        Action::SetAgentCpuMax(_, value) => {
+            controls.cpu_max == Metric::Value(agent.cpu_max_under(*value))
+        }
         Action::SetAgentIoWeight(_, value) => {
             controls.io_weight == Metric::Value(value.unwrap_or(100))
         }
@@ -472,11 +530,12 @@ impl<B: Backend> Engine<B> {
             Monitor::Verified(sample) => {
                 let MonitorSample {
                     usage,
+                    events,
                     swap,
                     controls,
                     pane,
                 } = *sample;
-                self.record_usage(&agent.id, usage);
+                self.record_usage(&agent.id, usage, events);
                 let reason = if agent.state == AgentState::Starting
                     || agent.state.treatment().requires_admission
                     || agent.reason.as_deref() == Some("launch_failed")
@@ -516,32 +575,66 @@ impl<B: Backend> Engine<B> {
                 self.monitored
                     .insert(agent.id, Monitored { swap, controls });
             }
-            Monitor::Unverified { exited, exit_code } => {
-                self.observe_unverified(agent, exited, exit_code)?
-            }
+            Monitor::Unverified {
+                exited,
+                exit_code,
+                end,
+            } => self.observe_unverified(agent, exited, exit_code, end)?,
             Monitor::Cancelled => {}
         }
         Ok(())
     }
 
     pub(super) fn admission_memory(&mut self) -> AdmissionSample {
-        self.sample_builds();
-        self.refresh_agent_admission_usage();
-        let Ok(host) = self.backend.platform().host_memory() else {
+        let Some((host, psi)) = self.prepare_admission_sample() else {
             return AdmissionSample::UNAVAILABLE;
         };
+        self.admission_sample(host, psi)
+    }
+
+    fn prepare_admission_sample(&mut self) -> Option<(HostMemory, Metric<Psi>)> {
+        self.sample_builds();
+        self.refresh_agent_admission_usage();
+        let host = self.backend.platform().host_memory().ok()?;
         let memory_psi = if self.admission.uses_memory_psi() {
             self.psi(PsiResource::Memory)
         } else {
             Metric::Unavailable
         };
-        self.admission_sample(host, memory_psi)
+        Some((host, memory_psi))
+    }
+
+    pub(super) fn admission_memory_and_capacity(&mut self) -> (AdmissionSample, Option<u64>) {
+        let Some((host, memory_psi)) = self.prepare_admission_sample() else {
+            return (AdmissionSample::UNAVAILABLE, None);
+        };
+        let platform = self.backend.platform();
+        let Ok(limit) = platform.admission_cgroup_limit() else {
+            return (AdmissionSample::UNAVAILABLE, None);
+        };
+        let capacity = limit.as_ref().map_or(Some(host.total), |limit| {
+            platform
+                .admission_cgroup_capacity(limit)
+                .ok()
+                .map(|cap| host.total.min(cap))
+        });
+        (Self::with_cgroup_limit(host, memory_psi, limit), capacity)
     }
 
     fn admission_sample(&self, host: HostMemory, memory_psi: Metric<Psi>) -> AdmissionSample {
-        let Ok(limit) = self.backend.platform().admission_cgroup_limit() else {
-            return AdmissionSample::UNAVAILABLE;
-        };
+        self.backend
+            .platform()
+            .admission_cgroup_limit()
+            .map_or(AdmissionSample::UNAVAILABLE, |limit| {
+                Self::with_cgroup_limit(host, memory_psi, limit)
+            })
+    }
+
+    fn with_cgroup_limit(
+        host: HostMemory,
+        memory_psi: Metric<Psi>,
+        limit: Option<vivarium_core::admission::CgroupMemoryLimit>,
+    ) -> AdmissionSample {
         AdmissionSample {
             total_bytes: host.total,
             available: AvailableMemory::new(host, limit),
@@ -569,7 +662,12 @@ impl<B: Backend> Engine<B> {
             .unwrap_or(Metric::Unavailable)
     }
 
-    fn record_usage(&mut self, id: &AgentId, sample: Option<CgroupUsage>) {
+    fn record_usage(
+        &mut self,
+        id: &AgentId,
+        sample: Option<CgroupUsage>,
+        events: Option<MemoryEvents>,
+    ) {
         let Some(sample) = sample else {
             self.admission.update_usage(id, Metric::Unavailable);
             // Keep the previous counters for recording a completed session.
@@ -600,28 +698,61 @@ impl<B: Backend> Engine<B> {
                 sample,
                 at,
                 cpu_percent,
+                events,
             },
         );
     }
 
-    pub(super) fn record_agent_history(&mut self, agent: &Agent) -> Result<()> {
-        let Some(metrics) = self.metrics.get(&agent.id) else {
-            return Ok(());
+    pub(super) fn finished_sample(
+        &mut self,
+        agent: &Agent,
+        end: EndUsage,
+        normal_exit: bool,
+        evicted: bool,
+    ) -> Option<FinishedSample> {
+        let latest = self.metrics.get(&agent.id);
+        let peak = end
+            .peak
+            .max(latest.and_then(|m| value(m.sample.memory_peak)));
+        let cpu = end
+            .cpu
+            .max(latest.and_then(|m| value(m.sample.cpu_usage_usec)));
+        let Some(launch) = &agent.launch else {
+            // The old running row has no command receipt or event baseline.
+            if let (Some(peak_bytes), Some(cpu_usec)) = (peak, cpu) {
+                if let Err(err) = self.save_legacy_history(
+                    agent,
+                    Sample {
+                        peak_bytes,
+                        cpu_usec,
+                        memory_source: UsageSource::Cgroup,
+                        cpu_source: UsageSource::Cgroup,
+                    },
+                ) {
+                    eprintln!("vivarium: cannot retain agent history: {err}");
+                }
+            }
+            return None;
         };
-        let (Metric::Value(memory), Metric::Value(cpu)) =
-            (metrics.sample.memory_peak, metrics.sample.cpu_usage_usec)
-        else {
-            return Ok(());
-        };
-        self.save_history(
-            agent,
-            Sample {
-                peak_bytes: memory,
-                cpu_usec: cpu,
-                memory_source: UsageSource::Cgroup,
-                cpu_source: UsageSource::Cgroup,
-            },
-        )
+        let observed_events = end.events.or(latest.and_then(|m| m.events));
+        let limit = observed_events
+            .or(launch.start_events)
+            .and_then(|e| e.memory_max);
+        let scoped = launch.scoped;
+        Some(FinishedSample {
+            outcome: SampleOutcome::classify(
+                scoped,
+                evicted,
+                normal_exit && end.terminal_events,
+                launch.start_events,
+                observed_events,
+                peak,
+            ),
+            peak,
+            cpu,
+            limit,
+            finished_at: chrono::Utc::now().timestamp(),
+        })
     }
 
     pub(super) fn commit_pressure(
@@ -726,7 +857,7 @@ impl<B: Backend> Engine<B> {
         let bytes = self.pressure.memory_high(id);
         let freeze = self.pressure.children_frozen(id);
         let mut reconcile = |state_matches: bool, action: Action| {
-            if (!state_matches || !controls_match(&action, controls, agent.memory_max))
+            if (!state_matches || !controls_match(&action, controls, agent))
                 && self.pressure.can_apply(&action)
                 && !self.pressure.retry_pending(&action)
             {

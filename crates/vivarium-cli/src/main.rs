@@ -31,8 +31,20 @@ enum Action {
     /// Start an agent once admission allows it
     Run {
         agent: String,
-        #[arg(long, value_enum, default_value = "interactive")]
-        prio: Prio,
+        #[arg(long, value_enum)]
+        prio: Option<Prio>,
+        /// Admission reservation (bare numbers are MiB)
+        #[arg(long, value_parser = vivarium_core::config::parse_memory_size)]
+        memory_reserve: Option<u64>,
+        /// Cgroup memory limit (bare numbers are MiB)
+        #[arg(long, value_parser = vivarium_core::config::parse_memory_size)]
+        memory_max: Option<u64>,
+        /// CPU quota in cores or as a percentage of one core
+        #[arg(long, value_parser = vivarium_core::config::parse_cpu_cores)]
+        cpu_max: Option<f64>,
+        /// Relative cgroup CPU weight
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        cpu_weight: Option<u32>,
     },
     /// List agents
     Ls,
@@ -157,11 +169,22 @@ fn execute(action: Action) -> Result<i32> {
     }
     let mut client = Client::connect(&paths.socket)?;
     match action {
-        Action::Run { agent, prio } => print_agent(&client.call(
+        Action::Run {
+            agent,
+            prio,
+            memory_reserve,
+            memory_max,
+            cpu_max,
+            cpu_weight,
+        } => print_agent(&client.call(
             "run",
             json!({
                 "agent": agent,
-                "priority": Priority::from(prio),
+                "priority": prio.map(Priority::from),
+                "memory_reserve_bytes": memory_reserve,
+                "memory_max_bytes": memory_max,
+                "cpu_max": cpu_max,
+                "cpu_weight": cpu_weight,
                 "repo": std::env::current_dir()?,
             }),
         )?),
@@ -274,6 +297,62 @@ fn terminal_name() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_preserves_absent_overrides_and_parses_explicit_limits() {
+        let cli = Cli::try_parse_from(["vivarium", "run", "codex"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Action::Run {
+                memory_reserve: None,
+                memory_max: None,
+                cpu_weight: None,
+                cpu_max: None,
+                prio: None,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "vivarium",
+            "run",
+            "codex",
+            "--memory-reserve",
+            "2G",
+            "--memory-max",
+            "4GiB",
+            "--cpu-max",
+            "150%",
+            "--cpu-weight",
+            "1000",
+            "--prio",
+            "background",
+        ])
+        .unwrap();
+        let Action::Run {
+            memory_reserve,
+            memory_max,
+            cpu_weight,
+            cpu_max,
+            prio,
+            ..
+        } = cli.command
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(memory_reserve, Some(2048 * vivarium_core::MIB));
+        assert_eq!(memory_max, Some(4096 * vivarium_core::MIB));
+        assert_eq!(cpu_weight, Some(1000));
+        assert_eq!(cpu_max, Some(1.5));
+        assert!(matches!(prio, Some(Prio::Background)));
+        for (flag, value) in [
+            ("--memory-reserve", "2T"),
+            ("--memory-max", "0"),
+            ("--cpu-max", "-2"),
+            ("--cpu-weight", "10001"),
+        ] {
+            assert!(Cli::try_parse_from(["vivarium", "run", "codex", flag, value]).is_err());
+        }
+    }
 
     #[test]
     fn parses_v01_commands() {

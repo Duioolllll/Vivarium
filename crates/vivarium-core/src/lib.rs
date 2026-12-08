@@ -121,13 +121,22 @@ pub struct Capabilities {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Limits {
     pub memory_high: Option<u64>,
-    /// Hard cap: `R_i * hard_limit_factor`.
+    /// Hard cap, defaulting to `R_i * hard_limit_factor`.
     pub memory_max: Option<u64>,
     pub memory_swap_max: Option<u64>,
     pub pids_max: Option<u64>,
     pub cpu_weight: Option<u32>,
     /// (quota_usec, period_usec)
     pub cpu_max: Option<(u64, u64)>,
+}
+
+/// Cumulative memory events and the effective hard limit of one agent scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEvents {
+    pub max: u64,
+    pub oom: u64,
+    pub oom_kill: u64,
+    pub memory_max: Option<u64>,
 }
 
 /// Read-back of the controls used by the pressure policy.
@@ -203,6 +212,24 @@ pub trait Platform: Send + Sync {
         &self,
     ) -> Result<Option<admission::CgroupMemoryLimit>, PlatformError> {
         Ok(None)
+    }
+    /// The absolute cgroup ceiling can come from a different ancestor than
+    /// the current bound on available memory.
+    fn admission_cgroup_capacity(
+        &self,
+        limit: &admission::CgroupMemoryLimit,
+    ) -> Result<u64, PlatformError> {
+        Ok(limit.limit_bytes)
+    }
+    fn cpu_cores(&self) -> usize {
+        std::thread::available_parallelism().map_or(1, |cores| cores.get())
+    }
+    /// Best-effort read of just the recorded agent scope, including after exit.
+    fn memory_events(&self, _record: &OwnershipRecord) -> Option<MemoryEvents> {
+        None
+    }
+    fn exited_normally(&self, _record: &OwnershipRecord) -> Option<bool> {
+        None
     }
     fn host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError>;
 

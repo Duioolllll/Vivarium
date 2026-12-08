@@ -19,10 +19,16 @@ impl AdmissionConfig {
     /// Inflate the selected history sample, using the configured fallback when there is no history.
     pub fn estimate_bytes(self, historical_peak: Option<u64>) -> u64 {
         let peak = historical_peak.unwrap_or_else(|| self.default_estimate_mb.saturating_mul(MB));
+        self.floor_bytes(self.inflate_bytes(peak))
+    }
+
+    pub fn inflate_bytes(self, peak: u64) -> u64 {
         let (bytes, fractional) = scale_bytes(peak, self.estimate_gamma);
-        bytes
-            .saturating_add(u64::from(fractional))
-            .max(self.estimate_min_mb.saturating_mul(MB))
+        bytes.saturating_add(u64::from(fractional))
+    }
+
+    pub fn floor_bytes(self, bytes: u64) -> u64 {
+        bytes.max(self.estimate_min_mb.saturating_mul(MB))
     }
 }
 
@@ -322,6 +328,11 @@ impl Admission {
         Ok(self
             .decide(&sample.into(), Some(&id), |_| true)
             .expect("the submitted job has a queue ticket"))
+    }
+
+    pub fn recheck(&mut self, id: &AgentId, sample: AdmissionSample) -> Option<Decision> {
+        self.queue_position(id)?;
+        self.decide(&sample, Some(id), |_| true)
     }
 
     pub fn retry_next(&mut self, sample: impl Into<AdmissionSample>) -> Option<Decision> {

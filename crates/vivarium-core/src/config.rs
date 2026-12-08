@@ -1,5 +1,6 @@
 //! Parse configuration text supplied by the daemon from the global and repo paths.
 
+use crate::{Priority, MIB};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::BTreeMap, path::Path};
 use toml::Value;
@@ -31,6 +32,9 @@ pub struct Config {
     pub gate: GateConfig,
     pub external: ExternalConfig,
     pub agents: BTreeMap<String, AgentConfig>,
+    pub history: HistoryConfig,
+    #[serde(skip)]
+    agent_sources: BTreeMap<String, ResourceSources>,
     pub worktree: WorktreeConfig,
     /// Let the daemon stop a workload without a checkpoint under critical memory pressure.
     pub allow_eviction_without_checkpoint: bool,
@@ -44,11 +48,18 @@ impl Default for Config {
             pressure: PressureConfig::default(),
             gate: GateConfig::default(),
             external: ExternalConfig::default(),
+            history: HistoryConfig::default(),
+            agent_sources: BTreeMap::new(),
             agents: BTreeMap::from([(
                 "codex".into(),
                 AgentConfig {
                     cmd: "codex".into(),
                     hooks: Some("codex-notify".into()),
+                    memory_reserve_mb: None,
+                    memory_max_mb: None,
+                    cpu_weight: None,
+                    cpu_max: None,
+                    priority: None,
                 },
             )]),
             worktree: WorktreeConfig::default(),
@@ -254,6 +265,120 @@ impl Default for DockerConfig {
 pub struct AgentConfig {
     pub cmd: String,
     pub hooks: Option<String>,
+    /// Agent memory overrides are measured in MiB, like bare CLI sizes.
+    pub memory_reserve_mb: Option<u64>,
+    pub memory_max_mb: Option<u64>,
+    pub cpu_weight: Option<u32>,
+    pub cpu_max: Option<CpuMax>,
+    pub priority: Option<Priority>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CpuMax {
+    Percent(String),
+    Cores(f64),
+}
+
+impl CpuMax {
+    pub fn cores(&self) -> Result<f64, &'static str> {
+        match self {
+            Self::Cores(cores) => validate_cpu_cores(*cores),
+            Self::Percent(value) if value.ends_with('%') => parse_cpu_cores(value),
+            Self::Percent(_) => Err("a CPU max string must be a percentage"),
+        }
+    }
+}
+
+pub fn parse_cpu_cores(value: &str) -> Result<f64, &'static str> {
+    let (number, divisor) = value
+        .strip_suffix('%')
+        .map_or((value, 1.0), |number| (number, 100.0));
+    let number = number
+        .parse::<f64>()
+        .map_err(|_| "CPU max must be a number of cores or a percentage")?;
+    validate_cpu_cores(number / divisor)
+}
+
+fn validate_cpu_cores(cores: f64) -> Result<f64, &'static str> {
+    if !cores.is_finite() || cores <= 0.0 {
+        return Err("CPU max must be greater than zero");
+    }
+    Ok(cores)
+}
+
+pub fn parse_memory_size(value: &str) -> Result<u64, &'static str> {
+    const INVALID_SIZE: &str = "memory size must be a positive number with K, M, G, KiB, MiB or GiB units (bare numbers are MiB)";
+    let suffix = value.trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == '.');
+    let number = &value[..value.len() - suffix.len()];
+    let unit = match suffix.to_ascii_lowercase().as_str() {
+        "k" | "kib" => 1024,
+        "" | "m" | "mib" => MIB,
+        "g" | "gib" => 1024 * MIB,
+        _ => return Err(INVALID_SIZE),
+    };
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let whole: u64 = whole.parse().map_err(|_| INVALID_SIZE)?;
+    let fractional = if fraction.is_empty() {
+        0
+    } else {
+        let digits: u64 = fraction.parse().map_err(|_| INVALID_SIZE)?;
+        let divisor = 10u128
+            .checked_pow(fraction.len() as u32)
+            .ok_or(INVALID_SIZE)?;
+        (u128::from(digits) * u128::from(unit) / divisor) as u64
+    };
+    whole
+        .checked_mul(unit)
+        .and_then(|bytes| bytes.checked_add(fractional))
+        .filter(|&bytes| bytes > 0)
+        .ok_or(INVALID_SIZE)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceSource {
+    #[default]
+    Auto,
+    Cli,
+    Repo,
+    Global,
+    History,
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResourceSources {
+    pub memory_reserve: ResourceSource,
+    pub memory_max: ResourceSource,
+    pub cpu_weight: ResourceSource,
+    pub cpu_max: ResourceSource,
+    pub priority: ResourceSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryConfig {
+    pub limited_ttl_days: u64,
+    pub limited_ttl_runs: u64,
+    pub limited_growth: f64,
+    pub bound_cap_fraction: f64,
+    pub relax_factor: f64,
+    pub relax_clean_runs: u64,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            limited_ttl_days: 7,
+            limited_ttl_runs: 5,
+            limited_growth: 1.25,
+            bound_cap_fraction: 0.5,
+            relax_factor: 0.8,
+            relax_clean_runs: 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -277,7 +402,11 @@ impl Config {
         let default = Self::default();
         let agents = Value::try_from(&default.agents).expect("default agents are TOML-compatible");
         let mut merged = Value::Table(toml::Table::from_iter([("agents".into(), agents)]));
-        for (layer, input) in [("global", global), ("repo", repo)] {
+        let mut agent_sources = BTreeMap::<String, ResourceSources>::new();
+        for (layer, input, source) in [
+            ("global", global, ResourceSource::Global),
+            ("repo", repo, ResourceSource::Repo),
+        ] {
             let Some(input) = input else { continue };
             let table: Value =
                 toml::from_str(input).map_err(|source| ConfigError::Parse { layer, source })?;
@@ -290,14 +419,37 @@ impl Config {
             {
                 return Err(ConfigError::FailOpen);
             }
+            if let Some(agents) = table.get("agents").and_then(Value::as_table) {
+                for (name, agent) in agents {
+                    let sources = agent_sources.entry(name.clone()).or_default();
+                    for (field, slot) in [
+                        ("memory_reserve_mb", &mut sources.memory_reserve),
+                        ("memory_max_mb", &mut sources.memory_max),
+                        ("cpu_weight", &mut sources.cpu_weight),
+                        ("cpu_max", &mut sources.cpu_max),
+                        ("priority", &mut sources.priority),
+                    ] {
+                        if agent.get(field).is_some() {
+                            *slot = source;
+                        }
+                    }
+                }
+            }
             merge(&mut merged, table);
         }
-        let config: Self = merged.try_into().map_err(|source| ConfigError::Parse {
+        let mut config: Self = merged.try_into().map_err(|source| ConfigError::Parse {
             layer: "merged",
             source,
         })?;
+        // Omit empty entries so serializing and re-reading old configs is lossless.
+        agent_sources.retain(|_, sources| *sources != ResourceSources::default());
+        config.agent_sources = agent_sources;
         config.validate()?;
         Ok(config)
+    }
+
+    pub fn resource_sources(&self, agent: &str) -> ResourceSources {
+        self.agent_sources.get(agent).copied().unwrap_or_default()
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -305,6 +457,7 @@ impl Config {
         let memory = &self.pressure.memory;
         let cpu = &self.pressure.cpu;
         let build = &self.gate.build;
+        let history = self.history;
         for (valid, key) in [
             (
                 (0.0..=1.0).contains(&admission.headroom),
@@ -335,6 +488,21 @@ impl Config {
                 "admission.estimate_min_mb",
             ),
             (admission.max_agents > 0, "admission.max_agents"),
+            (history.limited_ttl_days > 0, "history.limited_ttl_days"),
+            (history.limited_ttl_runs > 0, "history.limited_ttl_runs"),
+            (
+                history.limited_growth.is_finite() && history.limited_growth >= 1.0,
+                "history.limited_growth",
+            ),
+            (
+                history.bound_cap_fraction > 0.0 && history.bound_cap_fraction <= 1.0,
+                "history.bound_cap_fraction",
+            ),
+            (
+                history.relax_factor > 0.0 && history.relax_factor < 1.0,
+                "history.relax_factor",
+            ),
+            (history.relax_clean_runs > 0, "history.relax_clean_runs"),
             (
                 (1..=16).contains(&self.scheduler.workers),
                 "scheduler.workers",
@@ -367,6 +535,39 @@ impl Config {
         ] {
             if !valid {
                 return Err(ConfigError::Invalid(key));
+            }
+        }
+        for agent in self.agents.values() {
+            for (valid, key) in [
+                (
+                    agent
+                        .memory_reserve_mb
+                        .map_or(true, |mb| (1..=u64::MAX / MIB).contains(&mb)),
+                    "agents.*.memory_reserve_mb",
+                ),
+                (
+                    agent
+                        .memory_max_mb
+                        .map_or(true, |mb| (1..=u64::MAX / MIB).contains(&mb)),
+                    "agents.*.memory_max_mb",
+                ),
+                (
+                    agent
+                        .cpu_weight
+                        .map_or(true, |weight| (1..=10_000).contains(&weight)),
+                    "agents.*.cpu_weight",
+                ),
+                (
+                    agent
+                        .cpu_max
+                        .as_ref()
+                        .map_or(true, |max| max.cores().is_ok()),
+                    "agents.*.cpu_max",
+                ),
+            ] {
+                if !valid {
+                    return Err(ConfigError::Invalid(key));
+                }
             }
         }
         Ok(())
@@ -551,6 +752,64 @@ mod tests {
             "[agents.custom]\nhooks = \"hook\"",
         ] {
             assert!(Config::from_toml(None, Some(input)).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn manual_resource_values_and_history_policy_validate() {
+        let config = Config::from_toml(None, Some(
+            "[agents.codex]\ncpu_max = 2\nmemory_reserve_mb = 1\n[history]\nlimited_growth = 1.5",
+        )).unwrap();
+        assert_eq!(
+            config.agents["codex"].cpu_max.as_ref().unwrap().cores(),
+            Ok(2.0)
+        );
+        assert_eq!(config.history.limited_growth, 1.5);
+        assert_eq!(config.history.limited_ttl_days, 7);
+
+        for input in [
+            "[agents.codex]\nmemory_reserve_mb = 0",
+            "[agents.codex]\nmemory_reserve_mb = -1",
+            "[agents.codex]\nmemory_max_mb = 0",
+            "[agents.codex]\ncpu_weight = 10001",
+            "[agents.codex]\ncpu_weight = 0",
+            "[agents.codex]\ncpu_max = 0.0",
+            "[agents.codex]\ncpu_max = \"two\"",
+            "[agents.codex]\npriority = \"normal\"",
+            "[agents.codex]\nmemory_max_mib = 1",
+            "[history]\nlimited_ttl_days = 0",
+            "[history]\nlimited_ttl_runs = 0",
+            "[history]\nlimited_growth = 0.5",
+            "[history]\nbound_cap_fraction = 1.1",
+            "[history]\nrelax_factor = 1",
+            "[history]\nrelax_clean_runs = 0",
+            "[history]\nrelax_clean_run = 1",
+        ] {
+            assert!(Config::from_toml(None, Some(input)).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn parses_cli_memory_and_cpu_units() {
+        for (input, bytes) in [
+            ("1024K", MIB),
+            ("1024KiB", MIB),
+            ("2M", 2 * MIB),
+            ("2MiB", 2 * MIB),
+            ("2", 2 * MIB),
+            ("2G", 2048 * MIB),
+            ("1.5GiB", 1536 * MIB),
+        ] {
+            assert_eq!(parse_memory_size(input), Ok(bytes));
+        }
+        for input in ["-1G", "0", "", "1T", "G", "99999999999999999G"] {
+            assert!(parse_memory_size(input).is_err(), "{input}");
+        }
+        for (input, cores) in [("150%", 1.5), ("2", 2.0), ("0.5", 0.5)] {
+            assert_eq!(parse_cpu_cores(input), Ok(cores));
+        }
+        for input in ["0", "-0.5", "0%", "nan", "inf", "two"] {
+            assert!(parse_cpu_cores(input).is_err(), "{input}");
         }
     }
 

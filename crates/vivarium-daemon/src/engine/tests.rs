@@ -18,6 +18,12 @@ struct FakeState {
     exited: bool,
     database: Option<PathBuf>,
     started: usize,
+    launch_limits: Vec<Limits>,
+    cpu_weight: Option<u32>,
+    cpu_max: Option<(u64, u64)>,
+    memory_events: Option<MemoryEvents>,
+    process_group: bool,
+    normal_exit: Option<bool>,
     fail_after_launch: bool,
     fail_before_spawn: bool,
     fail_restore: bool,
@@ -32,6 +38,7 @@ struct FakeState {
     pressure_full: bool,
     available: Option<u64>,
     cgroup_limit: Option<CgroupMemoryLimit>,
+    cgroup_capacity: Option<u64>,
     memory_current: Option<u64>,
     memory_high: Option<u64>,
     memory_errno: Option<i32>,
@@ -50,10 +57,19 @@ pub(super) struct FakePlatform(Arc<Mutex<FakeState>>);
 impl Platform for FakePlatform {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            delegated_memory: true,
+            delegated_memory: !self.0.lock().unwrap().process_group,
             cgroup_freeze: true,
             ..Capabilities::default()
         }
+    }
+    fn cpu_cores(&self) -> usize {
+        4
+    }
+    fn memory_events(&self, _: &OwnershipRecord) -> Option<MemoryEvents> {
+        self.0.lock().unwrap().memory_events
+    }
+    fn exited_normally(&self, _: &OwnershipRecord) -> Option<bool> {
+        self.0.lock().unwrap().normal_exit
     }
     fn host_memory(&self) -> Result<HostMemory, PlatformError> {
         Ok(HostMemory {
@@ -91,6 +107,14 @@ impl Platform for FakePlatform {
     fn admission_cgroup_limit(&self) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
         Ok(self.0.lock().unwrap().cgroup_limit.clone())
     }
+    fn admission_cgroup_capacity(&self, limit: &CgroupMemoryLimit) -> Result<u64, PlatformError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .cgroup_capacity
+            .unwrap_or(limit.limit_bytes))
+    }
     fn create_agent_scope(&self, _: &AgentId, _: &Limits) -> Result<(), PlatformError> {
         Ok(())
     }
@@ -111,8 +135,10 @@ impl Platform for FakePlatform {
             page_size: 1,
             memory_high: Metric::Value(state.memory_high),
             children_frozen: Metric::Value((state.frozen, state.frozen)),
-            cpu_weight: Metric::Unavailable,
-            cpu_max: Metric::Unavailable,
+            cpu_weight: state.cpu_weight.map_or(Metric::Unavailable, Metric::Value),
+            cpu_max: state
+                .cpu_max
+                .map_or(Metric::Unavailable, |limit| Metric::Value(Some(limit))),
             io_weight: Metric::Unavailable,
         })
     }
@@ -128,6 +154,8 @@ impl Platform for FakePlatform {
             }
             state.memory_high = limits.memory_high;
         }
+        state.cpu_weight = limits.cpu_weight.or(state.cpu_weight);
+        state.cpu_max = limits.cpu_max.or(state.cpu_max);
         state.limits.push(limits.clone());
         Ok(())
     }
@@ -181,6 +209,7 @@ impl Backend for FakePlatform {
         state.owned = true;
         state.exited = false;
         state.started += 1;
+        state.launch_limits.push(spec.limits.clone());
         let block = state.block_launch.take();
         let fail = state.fail_after_launch;
         drop(state);
@@ -346,6 +375,11 @@ pub(super) fn row(dir: &Path) -> Agent {
         priority: Priority::Background,
         estimate: 1500 * MB,
         memory_max: 3000 * MB,
+        cpu_weight: None,
+        cpu_max: None,
+        resource_sources: ResourceSources::default(),
+        command: None,
+        launch: None,
         reason: None,
         throttle: Throttle::default(),
         stop_intent: None,
@@ -1347,6 +1381,515 @@ fn agent_and_gate_decisions_and_retry_events_report_the_cgroup_bound() {
 }
 
 #[test]
+fn resource_settings_resolve_each_source_and_persist_the_effective_values() {
+    use ResourceSource::*;
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(0);
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let repo = dir.path().to_owned();
+    let global = "[agents.codex]\nmemory_reserve_mb=1200\nmemory_max_mb=2500\ncpu_weight=700\ncpu_max=2\npriority=\"background\"";
+    let local = "[agents.codex]\nmemory_reserve_mb=1300\nmemory_max_mb=2800\ncpu_weight=600\ncpu_max=\"150%\"\npriority=\"interactive\"";
+    let partial = "[agents.codex]\nmemory_reserve_mb=1300\ncpu_max=0.5";
+    let all_cli = Run {
+        memory_reserve_bytes: Some(1400 * MIB),
+        memory_max_bytes: Some(3000 * MIB),
+        cpu_weight: Some(500),
+        cpu_max: Some(2.5),
+        priority: Some(Priority::Background),
+        ..Run::default()
+    };
+
+    for (global, local, cli, sources, values) in [
+        (
+            None,
+            None,
+            Run::default(),
+            [Default; 5],
+            (1500 * MB, 3000 * MB, None, None, Priority::Interactive),
+        ),
+        (
+            Some(global),
+            None,
+            Run::default(),
+            [Global; 5],
+            (
+                1200 * MIB,
+                2500 * MIB,
+                Some(700),
+                Some((200_000, 100_000)),
+                Priority::Background,
+            ),
+        ),
+        (
+            Some(global),
+            Some(local),
+            Run::default(),
+            [Repo; 5],
+            (
+                1300 * MIB,
+                2800 * MIB,
+                Some(600),
+                Some((150_000, 100_000)),
+                Priority::Interactive,
+            ),
+        ),
+        (
+            Some(global),
+            Some(local),
+            all_cli,
+            [Cli; 5],
+            (
+                1400 * MIB,
+                3000 * MIB,
+                Some(500),
+                Some((250_000, 100_000)),
+                Priority::Background,
+            ),
+        ),
+        (
+            Some(global),
+            Some(partial),
+            Run {
+                cpu_weight: Some(800),
+                ..Run::default()
+            },
+            [Repo, Global, Cli, Repo, Global],
+            (
+                1300 * MIB,
+                2500 * MIB,
+                Some(800),
+                Some((50_000, 100_000)),
+                Priority::Background,
+            ),
+        ),
+    ] {
+        let config = Config::from_toml(global, local).unwrap();
+        let view = engine
+            .run(
+                Run {
+                    agent: "codex".into(),
+                    ..cli
+                },
+                repo.clone(),
+                config,
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                view.memory_reserve_bytes,
+                view.memory_max_bytes,
+                view.cpu_weight,
+                view.cpu_max,
+                view.priority
+            ),
+            values
+        );
+        let [memory_reserve, memory_max, cpu_weight, cpu_max, priority] = sources;
+        assert_eq!(
+            view.resource_sources,
+            ResourceSources {
+                memory_reserve,
+                memory_max,
+                cpu_weight,
+                cpu_max,
+                priority
+            }
+        );
+        assert_eq!(
+            engine.store.agent(&view.id).unwrap().resource_sources,
+            view.resource_sources
+        );
+        engine.admission.cancel(&view.id);
+    }
+}
+
+#[test]
+fn bad_resource_values_fail_before_getting_a_queue_ticket() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().cgroup_limit = Some(CgroupMemoryLimit {
+        path: "/sys/fs/cgroup/user.slice".into(),
+        control: MemoryControl::Max,
+        limit_bytes: 4_000 * MB,
+        current_bytes: 3_000 * MB,
+    });
+    backend.0.lock().unwrap().cgroup_capacity = Some(3_000 * MB);
+    let mut engine = Engine::new(backend, paths).unwrap();
+    for (run, message) in [
+        (
+            Run {
+                memory_reserve_bytes: Some(0),
+                ..Run::default()
+            },
+            "at least 1 MiB",
+        ),
+        (
+            Run {
+                memory_reserve_bytes: Some(MIB - 1),
+                ..Run::default()
+            },
+            "at least 1 MiB",
+        ),
+        (
+            Run {
+                memory_max_bytes: Some(0),
+                ..Run::default()
+            },
+            "at least the memory reserve",
+        ),
+        (
+            Run {
+                memory_reserve_bytes: Some(3001 * MB),
+                ..Run::default()
+            },
+            "exceeds the admission total",
+        ),
+        (
+            Run {
+                memory_reserve_bytes: Some(2 * MIB),
+                memory_max_bytes: Some(MIB),
+                ..Run::default()
+            },
+            "at least the memory reserve",
+        ),
+        (
+            Run {
+                cpu_weight: Some(10_001),
+                ..Run::default()
+            },
+            "between 1 and 10000",
+        ),
+        (
+            Run {
+                cpu_weight: Some(0),
+                ..Run::default()
+            },
+            "between 1 and 10000",
+        ),
+        (
+            Run {
+                cpu_max: Some(4.1),
+                ..Run::default()
+            },
+            "exceeds the 4 available CPU cores",
+        ),
+        (
+            Run {
+                cpu_max: Some(-0.5),
+                ..Run::default()
+            },
+            "greater than zero",
+        ),
+    ] {
+        let err = engine
+            .run(
+                Run {
+                    agent: "codex".into(),
+                    ..run
+                },
+                dir.path().to_owned(),
+                Config::default(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+        assert!(!engine.admission.has_queued());
+        assert!(engine.store.agents().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn manual_reserve_uses_the_memory_ledger_and_respects_capacity_and_pressure() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(
+        &paths.config,
+        "[admission]\nmax_agents=1\n[gate.build]\nmatch=[]",
+    )
+    .unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(1200 * MB + 2 * MIB - 1);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let config = Config::from_toml(None, Some("[admission]\nestimate_min_mb=2")).unwrap();
+    let run = || Run {
+        agent: "codex".into(),
+        memory_reserve_bytes: Some(2 * MIB),
+        ..Run::default()
+    };
+    let repo = dir.path().to_owned();
+
+    let memory = engine.run(run(), repo.clone(), config.clone()).unwrap();
+    assert_eq!(memory.reason.as_deref(), Some("memory"));
+    engine.admission.cancel(&memory.id);
+    backend.0.lock().unwrap().available = Some(1200 * MB + 2 * MIB);
+
+    engine.admission.set_blocked(true);
+    let blocked = engine.run(run(), repo.clone(), config.clone()).unwrap();
+    assert_eq!(blocked.reason.as_deref(), Some("pressure"));
+    engine.admission.set_blocked(false);
+    assert_eq!(
+        engine.resume(&blocked.id).unwrap().state,
+        AgentState::Starting
+    );
+    engine.await_work();
+    let at_capacity = engine.run(run(), repo, config).unwrap();
+    assert_eq!(at_capacity.reason.as_deref(), Some("max_agents"));
+
+    let floored = Config::from_toml(None, Some("[admission]\nestimate_min_mb=3")).unwrap();
+    let view = engine.run(run(), dir.path().to_owned(), floored).unwrap();
+    assert_eq!(view.memory_reserve_bytes, 3 * MB);
+}
+
+#[test]
+fn pressure_applies_stricter_cpu_limits_and_restores_the_manual_values() {
+    use vivarium_core::pressure::Action;
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().owned = true;
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut agent = row(dir.path());
+    agent.cpu_weight = Some(25);
+    agent.cpu_max = Some((150_000, 100_000));
+    let id = agent.id.clone();
+    engine.put(agent, None).unwrap();
+    for (weight, quota, expected) in [
+        (Some(50), Some((100_000, 100_000)), (25, (100_000, 100_000))),
+        (Some(10), Some((200_000, 100_000)), (10, (150_000, 100_000))),
+        (None, None, (25, (150_000, 100_000))),
+    ] {
+        engine
+            .start_pressure(
+                &id,
+                vec![
+                    Action::SetAgentCpuWeight(id.clone(), weight),
+                    Action::SetAgentCpuMax(id.clone(), quota),
+                ],
+            )
+            .unwrap();
+        engine.await_work();
+        let state = backend.0.lock().unwrap();
+        assert_eq!(
+            (state.cpu_weight.unwrap(), state.cpu_max.unwrap()),
+            expected
+        );
+    }
+    assert!(!engine
+        .store
+        .events(0)
+        .unwrap()
+        .iter()
+        .any(|(_, event)| event.kind == "enforcement_failed"));
+}
+
+#[test]
+fn resume_keeps_the_stored_resources_and_readmits_after_config_edits() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let global = "[gate.build]\nmatch=[]\n[agents.codex]\nmemory_reserve_mb=1200\nmemory_max_mb=2500\ncpu_weight=700\ncpu_max=2\npriority=\"background\"";
+    std::fs::write(&paths.config, global).unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+    let view = engine
+        .run(
+            Run {
+                agent: "codex".into(),
+                cpu_weight: Some(300),
+                ..Run::default()
+            },
+            dir.path().to_owned(),
+            Config::from_toml(Some(global), None).unwrap(),
+        )
+        .unwrap();
+    engine.await_work();
+    assert_eq!(state_reply(&mut engine, "stop", &view.id), AgentState::Done);
+    std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n[agents.codex]\nmemory_reserve_mb=1\nmemory_max_mb=2\ncpu_weight=5\ncpu_max=0.5\npriority=\"interactive\"").unwrap();
+    drop(engine);
+
+    backend.0.lock().unwrap().available = Some(1500 * MB);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let resumed = engine.resume(&view.id).unwrap();
+    assert_eq!(resumed.state, AgentState::Queued);
+    assert_eq!(resumed.reason.as_deref(), Some("memory"));
+    assert_eq!(resumed.resource_sources, view.resource_sources);
+    assert_eq!(resumed.priority, Priority::Background);
+    assert_eq!(resumed.memory_reserve_bytes, 1200 * MIB);
+    assert_eq!(resumed.memory_max_bytes, 2500 * MIB);
+    assert_eq!(backend.0.lock().unwrap().started, 1);
+
+    backend.0.lock().unwrap().available = Some(7000 * MB);
+    assert_eq!(engine.resume(&view.id).unwrap().state, AgentState::Starting);
+    engine.await_work();
+    let backend = backend.0.lock().unwrap();
+    assert_eq!(backend.started, 2);
+    assert_eq!(backend.launch_limits[0], backend.launch_limits[1]);
+    assert_eq!(
+        backend.launch_limits[1],
+        Limits {
+            memory_max: Some(2500 * MIB),
+            cpu_weight: Some(300),
+            cpu_max: Some((200_000, 100_000)),
+            ..Limits::default()
+        }
+    );
+}
+
+#[test]
+fn history_records_launch_and_exit_events_and_bounds_only_the_same_binary_and_agent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for expected in [
+        SampleOutcome::Clean,
+        SampleOutcome::Limited,
+        SampleOutcome::Evicted,
+        SampleOutcome::Unknown,
+    ] {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        let binary = dir.path().join("test-agent");
+        std::fs::write(&binary, "fixture").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = format!(
+            "[gate.build]\nmatch=[]\n[admission]\nestimate_gamma=1.2\n[agents.codex]\ncmd={:?}\n[agents.alternate]\ncmd={:?}",
+            binary, binary,
+        );
+        std::fs::write(&paths.config, &config).unwrap();
+        let config = Config::from_toml(Some(&config), None).unwrap();
+        let repo = dir.path().to_owned();
+        let limit = 2750 * MIB;
+        let initial = MemoryEvents {
+            max: 4,
+            oom: 3,
+            oom_kill: 2,
+            memory_max: Some(limit),
+        };
+        let backend = FakePlatform::default();
+        {
+            let mut state = backend.0.lock().unwrap();
+            state.process_group = expected == SampleOutcome::Unknown;
+            state.memory_events = (!state.process_group).then_some(initial);
+        }
+        let mut engine = Engine::new(backend.clone(), paths).unwrap();
+        let run = |agent: &str| Run {
+            agent: agent.into(),
+            ..Run::default()
+        };
+        let launched = engine
+            .run(
+                Run {
+                    memory_max_bytes: Some(limit),
+                    ..run("codex")
+                },
+                repo.clone(),
+                config.clone(),
+            )
+            .unwrap();
+        engine.await_work();
+        let agent = engine.get(&launched.id).unwrap();
+        assert_eq!(agent.state, AgentState::Running);
+        assert_eq!(
+            agent.launch.as_ref().unwrap().start_events,
+            (expected != SampleOutcome::Unknown).then_some(initial),
+        );
+
+        if expected == SampleOutcome::Evicted {
+            let mut agent = agent;
+            agent.stop_intent = Some(StopIntent {
+                state: AgentState::Evicted,
+                reason: "memory_pressure".into(),
+                checkpoint: None,
+            });
+            engine.put(agent.clone(), None).unwrap();
+            engine.queue_stop(agent, &mut Vec::new()).unwrap();
+        } else {
+            {
+                let mut state = backend.0.lock().unwrap();
+                state.exited = true;
+                state.owned = false;
+                state.normal_exit = Some(expected != SampleOutcome::Limited);
+                if expected == SampleOutcome::Limited {
+                    state.memory_events = Some(MemoryEvents {
+                        max: initial.max + 1,
+                        ..initial
+                    });
+                }
+            }
+            engine.start_monitor(agent).unwrap();
+        }
+        engine.await_work();
+
+        let provider = &config.agents["codex"];
+        let (signature, legacy) = agent_signatures(&repo, "codex", provider).unwrap();
+        let identity = binary_identity(&repo, &provider.cmd).unwrap();
+        let samples = engine
+            .store
+            .bound_samples(&signature, &identity, 5)
+            .unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].outcome, expected);
+        assert_eq!(
+            engine.store.agent_peaks(&signature, &legacy).unwrap(),
+            match expected {
+                SampleOutcome::Clean | SampleOutcome::Unknown => vec![2200 * MB],
+                _ => vec![],
+            }
+        );
+
+        if expected == SampleOutcome::Limited {
+            let mut raised_max = run("codex");
+            raised_max.memory_max_bytes = Some(6_000 * MB);
+            let next = |run: &Run| {
+                engine
+                    .agent_estimate(run, &repo, &config, 8_000 * MB, run.memory_max_bytes)
+                    .unwrap()
+            };
+            // The original manual max still caps the bound with a higher
+            // maximum on the next run and a gamma above one.
+            assert_eq!(next(&raised_max), (limit, ResourceSource::History));
+            assert_eq!(
+                next(&run("alternate")),
+                (1800 * MB, ResourceSource::Default)
+            );
+            assert!(engine
+                .store
+                .bound_samples(&signature, &identity, 0)
+                .unwrap()
+                .is_empty());
+            for changed in [
+                vivarium_core::history::BinaryIdentity {
+                    size: identity.size + 1,
+                    ..identity.clone()
+                },
+                vivarium_core::history::BinaryIdentity {
+                    mtime_nanos: identity.mtime_nanos + 1,
+                    ..identity.clone()
+                },
+                vivarium_core::history::BinaryIdentity {
+                    path: repo.join("moved"),
+                    ..identity.clone()
+                },
+            ] {
+                assert!(engine
+                    .store
+                    .bound_samples(&signature, &changed, 5)
+                    .unwrap()
+                    .is_empty());
+            }
+            std::fs::write(&binary, "a different fixture").unwrap();
+            assert_eq!(next(&raised_max), (1800 * MB, ResourceSource::Default));
+        }
+    }
+}
+
+#[test]
 fn history_quantile_inflation_and_minimum_change_the_agent_estimate() {
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);
@@ -1385,12 +1928,18 @@ fn history_quantile_inflation_and_minimum_change_the_agent_estimate() {
         let run = Run {
             agent: "codex".into(),
             repo: repo.clone(),
-            priority: Priority::Interactive,
+            priority: Some(Priority::Interactive),
+            ..Run::default()
         };
         let agent = engine.run(run, repo.clone(), config).unwrap();
         let stored = engine.get(&agent.id).unwrap();
         assert_eq!(stored.state, AgentState::Queued);
         assert_eq!(stored.estimate, expected_mb * MB);
+        assert_eq!(
+            agent.resource_sources.memory_reserve,
+            ResourceSource::History
+        );
+        assert_eq!(agent.resource_sources.memory_max, ResourceSource::Default);
         assert_eq!(stored.memory_max, 2 * expected_mb * MB);
         let decision = engine
             .admission

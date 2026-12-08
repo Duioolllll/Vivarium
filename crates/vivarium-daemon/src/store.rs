@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use vivarium_core::config::{AgentConfig, ResourceSources};
 use vivarium_core::gate::{BuildCgroup, GateKey};
-use vivarium_core::{AgentId, AgentState, Event, OwnershipRecord, Priority};
+use vivarium_core::history::{BinaryIdentity, BoundSample, SampleOutcome};
+use vivarium_core::{AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, Priority};
 
 use crate::docker::Reservation;
 
@@ -20,12 +22,68 @@ pub(crate) struct Agent {
     pub priority: Priority,
     pub estimate: u64,
     pub memory_max: u64,
+    #[serde(default)]
+    pub cpu_weight: Option<u32>,
+    #[serde(default)]
+    pub cpu_max: Option<(u64, u64)>,
+    #[serde(default)]
+    pub resource_sources: ResourceSources,
+    #[serde(default)]
+    pub command: Option<AgentConfig>,
+    #[serde(default)]
+    pub launch: Option<AgentLaunch>,
     pub reason: Option<String>,
     #[serde(default)]
     pub throttle: Throttle,
     // Set before stopping the workload so recovery can resume an interrupted stop.
     #[serde(default)]
     pub stop_intent: Option<StopIntent>,
+}
+
+impl Agent {
+    pub fn cpu_weight_under(&self, pressure: Option<u32>) -> Option<u32> {
+        match (self.cpu_weight, pressure) {
+            (Some(manual), Some(pressure)) => Some(manual.min(pressure)),
+            (manual, pressure) => manual.or(pressure),
+        }
+    }
+
+    pub fn cpu_max_under(&self, pressure: Option<(u64, u64)>) -> Option<(u64, u64)> {
+        match (self.cpu_max, pressure) {
+            (Some(manual), Some(pressure)) => {
+                let manual_rate = u128::from(manual.0) * u128::from(pressure.1);
+                let pressure_rate = u128::from(pressure.0) * u128::from(manual.1);
+                Some(if manual_rate <= pressure_rate {
+                    manual
+                } else {
+                    pressure
+                })
+            }
+            (manual, pressure) => manual.or(pressure),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct AgentLaunch {
+    pub seq: i64,
+    pub scoped: bool,
+    pub start_events: Option<MemoryEvents>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FinishedSample {
+    pub outcome: SampleOutcome,
+    pub peak: Option<u64>,
+    pub cpu: Option<u64>,
+    pub limit: Option<u64>,
+    pub finished_at: i64,
+}
+
+impl FinishedSample {
+    pub fn sample_id(launch: i64) -> String {
+        format!("launch:{launch}")
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -131,9 +189,20 @@ impl Store {
                  cpu_usec INTEGER NOT NULL,
                  memory_source TEXT NOT NULL DEFAULT 'unknown',
                  cpu_source TEXT NOT NULL DEFAULT 'unknown',
+                 outcome TEXT NOT NULL DEFAULT 'unknown',
+                 launch_seq INTEGER,
+                 memory_limit TEXT,
+                 finished_at INTEGER,
                  sample_id TEXT
              );
              CREATE INDEX IF NOT EXISTS history_signature ON history (signature, seq);
+             CREATE TABLE IF NOT EXISTS agent_launches (
+                 seq INTEGER PRIMARY KEY,
+                 signature TEXT NOT NULL,
+                 binary TEXT,
+                 manual_max TEXT
+             );
+             CREATE INDEX IF NOT EXISTS launches_command ON agent_launches (signature, binary, seq);
              CREATE TABLE IF NOT EXISTS docker_reservations (
                  id TEXT PRIMARY KEY,
                  record TEXT NOT NULL
@@ -149,17 +218,20 @@ impl Store {
                  PRIMARY KEY (agent, number)
              );",
         )?;
-        for column in ["memory_source", "cpu_source", "sample_id"] {
+        for (column, definition) in [
+            ("memory_source", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("cpu_source", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("outcome", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("launch_seq", "INTEGER"),
+            ("memory_limit", "TEXT"),
+            ("finished_at", "INTEGER"),
+            ("sample_id", "TEXT"),
+        ] {
             if !db.query_row(
                 "SELECT EXISTS (SELECT 1 FROM pragma_table_info('history') WHERE name = ?1)",
                 [column],
                 |row| row.get::<_, bool>(0),
             )? {
-                let definition = if column == "sample_id" {
-                    "TEXT"
-                } else {
-                    "TEXT NOT NULL DEFAULT 'unknown'"
-                };
                 db.execute(
                     &format!("ALTER TABLE history ADD COLUMN {column} {definition}"),
                     [],
@@ -190,15 +262,54 @@ impl Store {
 
     // State and stop intent belong to the scheduler. Publish only launch
     // evidence, so a concurrent stop intent survives either write order.
-    pub fn prepare_launch(
-        &self,
+    pub fn prepare_launch(&self, id: &AgentId, worktree: &Path) -> Result<()> {
+        Self::write_launch(&self.0, id, worktree, None, None)
+    }
+
+    pub fn register_launch(
+        &mut self,
+        record: &OwnershipRecord,
+        signature: &str,
+        binary: Option<&BinaryIdentity>,
+        manual_max: Option<u64>,
+        scoped: bool,
+        start_events: Option<MemoryEvents>,
+    ) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "INSERT INTO agent_launches (signature, binary, manual_max) VALUES (?1, ?2, ?3)",
+            params![
+                signature,
+                binary.map(serde_json::to_string).transpose()?,
+                manual_max.map(|n| n.to_string())
+            ],
+        )?;
+        let launch = AgentLaunch {
+            seq: tx.last_insert_rowid(),
+            scoped,
+            start_events,
+        };
+        Self::write_launch(
+            &tx,
+            &record.agent,
+            &record.worktree,
+            Some(record),
+            Some(launch),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_launch(
+        db: &Connection,
         id: &AgentId,
         worktree: &Path,
         record: Option<&OwnershipRecord>,
+        launch: Option<AgentLaunch>,
     ) -> Result<()> {
-        let count = self.0.execute(
+        let count = db.execute(
             "UPDATE agents SET record = json_set(record, '$.worktree', json(?2),
-                 '$.ownership', json(?3), '$.reason', ?4)
+                 '$.ownership', json(?3), '$.reason', ?4, '$.launch', json(?5))
              WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
             params![
                 id.0,
@@ -208,7 +319,8 @@ impl Store {
                     "launch_prepared"
                 } else {
                     "launching"
-                }
+                },
+                serde_json::to_string(&launch)?,
             ],
         )?;
         anyhow::ensure!(count == 1, "agent is no longer starting");
@@ -319,7 +431,16 @@ impl Store {
     }
 
     pub fn save(&mut self, agent: &Agent, event: Option<&Event>) -> Result<()> {
-        let tx = self.0.transaction()?;
+        self.save_with_history(agent, event, None).map(|_| ())
+    }
+
+    pub fn save_with_history(
+        &mut self,
+        agent: &Agent,
+        event: Option<&Event>,
+        history: Option<(i64, FinishedSample)>,
+    ) -> Result<Option<rusqlite::Error>> {
+        let mut tx = self.0.transaction()?;
         tx.execute(
             "INSERT INTO agents (id, record) VALUES (?1, ?2)
              ON CONFLICT (id) DO UPDATE SET record = excluded.record",
@@ -328,7 +449,49 @@ impl Store {
         if let Some(event) = event {
             Self::insert_event(&tx, event)?;
         }
+        let mut history_error = None;
+        if let Some((launch, sample)) = history {
+            // Let the caller retry a failed history insert after the state commits.
+            let savepoint = tx.savepoint()?;
+            match Self::insert_finished_sample(&savepoint, launch, &sample) {
+                Ok(()) => savepoint.commit()?,
+                Err(err) => {
+                    savepoint.finish()?;
+                    history_error = Some(err);
+                }
+            }
+        }
         tx.commit()?;
+        Ok(history_error)
+    }
+
+    pub fn finished_sample_once(&self, launch: i64, sample: &FinishedSample) -> Result<()> {
+        Self::insert_finished_sample(&self.0, launch, sample)?;
+        Ok(())
+    }
+
+    fn insert_finished_sample(
+        db: &Connection,
+        launch: i64,
+        sample: &FinishedSample,
+    ) -> rusqlite::Result<()> {
+        db.execute(
+            "INSERT INTO history (signature, peak_bytes, cpu_usec, memory_source, cpu_source,
+                outcome, launch_seq, memory_limit, finished_at, sample_id)
+             SELECT signature, ?2, ?3, ?4, ?5, ?6, seq, ?7, ?8, ?9 FROM agent_launches WHERE seq = ?1
+             ON CONFLICT (sample_id) WHERE sample_id IS NOT NULL DO NOTHING",
+            params![
+                launch,
+                sample.peak.unwrap_or(0),
+                sample.cpu.unwrap_or(0),
+                if sample.peak.is_some() { "cgroup" } else { "unknown" },
+                if sample.cpu.is_some() { "cgroup" } else { "unknown" },
+                sample.outcome.as_str(),
+                sample.limit.map(|n| n.to_string()),
+                sample.finished_at,
+                FinishedSample::sample_id(launch),
+            ],
+        )?;
         Ok(())
     }
 
@@ -405,6 +568,63 @@ impl Store {
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
+    pub fn agent_peaks(&self, signature: &str, legacy: &str) -> Result<Vec<u64>> {
+        let mut statement = self.0.prepare(
+            "SELECT peak_bytes FROM history
+             WHERE signature IN (?1, ?2) AND outcome IN ('clean', 'unknown')
+               AND (launch_seq IS NULL OR memory_source != 'unknown')
+             ORDER BY seq DESC LIMIT 100",
+        )?;
+        let rows = statement.query_map([signature, legacy], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    pub fn bound_samples(
+        &self,
+        signature: &str,
+        binary: &BinaryIdentity,
+        ttl_runs: u64,
+    ) -> Result<Vec<BoundSample>> {
+        let mut statement = self.0.prepare(
+            "WITH recent AS (
+                 SELECT seq, manual_max, row_number() OVER (ORDER BY seq DESC) - 1 AS later
+                 FROM agent_launches WHERE signature = ?1 AND binary = ?2
+                 ORDER BY seq DESC LIMIT ?3
+             )
+             SELECT h.outcome, h.peak_bytes, h.memory_source, h.memory_limit,
+                    recent.manual_max, h.finished_at, recent.later
+             FROM history h JOIN recent ON h.launch_seq = recent.seq
+             WHERE h.signature = ?1 ORDER BY recent.seq",
+        )?;
+        let field = |row: &rusqlite::Row<'_>, index| -> rusqlite::Result<Option<u64>> {
+            Ok(row
+                .get::<_, Option<String>>(index)?
+                .and_then(|s| s.parse().ok()))
+        };
+        let rows = statement.query_map(
+            params![
+                signature,
+                serde_json::to_string(binary)?,
+                i64::try_from(ttl_runs).unwrap_or(i64::MAX)
+            ],
+            |row| {
+                Ok(BoundSample {
+                    outcome: SampleOutcome::from_str_or_unknown(&row.get::<_, String>(0)?),
+                    peak: if row.get::<_, String>(2)? == "unknown" {
+                        None
+                    } else {
+                        Some(row.get(1)?)
+                    },
+                    memory_limit: field(row, 3)?,
+                    manual_max: field(row, 4)?,
+                    finished_at: row.get(5)?,
+                    later_launches: row.get(6)?,
+                })
+            },
+        )?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
     pub fn snapshot(&self, agent: &AgentId, number: u64, ts: &str) -> Result<()> {
         self.0.execute(
             "INSERT OR IGNORE INTO snapshots (agent, number, ts) VALUES (?1, ?2, ?3)",
@@ -429,6 +649,73 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vivarium_core::{config::AdmissionConfig, history::quantile};
+
+    #[test]
+    fn run_expiry_counts_unfinished_launches_of_the_same_signature_and_binary() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let binary = BinaryIdentity {
+            path: "/bin/test-agent".into(),
+            size: 12,
+            mtime_secs: 1,
+            mtime_nanos: 0,
+        };
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": "a3f2", "provider": "test-agent", "repo": directory.path(),
+            "state": "Starting", "priority": "interactive", "estimate": 100, "memory_max": 100,
+            "ownership": {
+                "agent": "a3f2", "owner_token": "test", "tmux_session": "test",
+                "tmux_socket": "test", "root_pid": 100, "root_start_ticks": 1,
+                "cgroup": "/test", "worktree": directory.path()
+            }
+        }))
+        .unwrap();
+        let record = agent.ownership.as_ref().unwrap();
+        store.save(&agent, None).unwrap();
+        store
+            .register_launch(record, "target", Some(&binary), None, true, None)
+            .unwrap();
+        let launch = store.agent(&agent.id).unwrap().launch.unwrap().seq;
+        store
+            .save_with_history(
+                &agent,
+                None,
+                Some((
+                    launch,
+                    FinishedSample {
+                        outcome: SampleOutcome::Limited,
+                        peak: None,
+                        cpu: None,
+                        limit: Some(100),
+                        finished_at: 100,
+                    },
+                )),
+            )
+            .unwrap();
+
+        let changed_binary = BinaryIdentity {
+            size: 13,
+            ..binary.clone()
+        };
+        store
+            .register_launch(record, "target", Some(&changed_binary), None, true, None)
+            .unwrap();
+        store
+            .register_launch(record, "other-agent", Some(&binary), None, true, None)
+            .unwrap();
+        for later in 0..5 {
+            let samples = store.bound_samples("target", &binary, 5).unwrap();
+            assert_eq!(samples[0].later_launches, later);
+            store
+                .register_launch(record, "target", Some(&binary), None, true, None)
+                .unwrap();
+        }
+        assert!(store
+            .bound_samples("target", &binary, 5)
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn migrates_existing_history_without_guessing_measurement_sources() {
@@ -441,17 +728,58 @@ mod tests {
                     seq INTEGER PRIMARY KEY, signature TEXT NOT NULL,
                     peak_bytes INTEGER NOT NULL, cpu_usec INTEGER NOT NULL
                 );
-                INSERT INTO history (signature, peak_bytes, cpu_usec) VALUES ('build', 600, 95);",
+                INSERT INTO history (signature, peak_bytes, cpu_usec) VALUES ('build', 600, 95);
+                INSERT INTO history (signature, peak_bytes, cpu_usec) VALUES ('build', 800, 96);
+                CREATE TABLE agents (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+                INSERT INTO agents VALUES ('old', '{
+                    \"id\":\"old\",\"provider\":\"codex\",\"repo\":\"/repo\",\"state\":\"Done\",
+                    \"priority\":\"interactive\",\"estimate\":1500000000,\"memory_max\":3000000000
+                }');",
             )
             .unwrap();
+        let config = AdmissionConfig {
+            estimate_gamma: 1.2,
+            ..AdmissionConfig::default()
+        };
+        let legacy_peaks = previous
+            .prepare("SELECT peak_bytes FROM history ORDER BY seq DESC LIMIT 100")
+            .unwrap()
+            .query_map([], |row| row.get::<_, u64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let before = config.estimate_bytes(quantile(&legacy_peaks, config.estimate_quantile));
         drop(previous);
         for _ in 0..2 {
             let store = Store::open(&path).unwrap();
             let samples = store.samples("build").unwrap();
-            assert_eq!(samples[0].peak_bytes, 600);
-            assert_eq!(samples[0].cpu_usec, 95);
+            assert_eq!(samples[1].peak_bytes, 600);
+            assert_eq!(samples[1].cpu_usec, 95);
             assert_eq!(samples[0].memory_source, UsageSource::Unknown);
             assert_eq!(samples[0].cpu_source, UsageSource::Unknown);
+            assert_eq!(
+                store
+                    .0
+                    .query_row(
+                        "SELECT count(*) FROM history WHERE outcome = 'unknown'",
+                        [],
+                        |row| row.get::<_, u32>(0),
+                    )
+                    .unwrap(),
+                2
+            );
+            let migrated_peaks = store.agent_peaks("new-key", "build").unwrap();
+            assert_eq!(
+                config.estimate_bytes(quantile(&migrated_peaks, config.estimate_quantile)),
+                before
+            );
+            let legacy = store.agent(&AgentId("old".into())).unwrap();
+            assert_eq!(legacy.resource_sources, ResourceSources::default());
+            assert_eq!(legacy.memory_max, 3_000_000_000);
+            assert_eq!(legacy.priority, Priority::Interactive);
+            assert!(
+                legacy.cpu_weight.is_none() && legacy.cpu_max.is_none() && legacy.launch.is_none()
+            );
         }
     }
 

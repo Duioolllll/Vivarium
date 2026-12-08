@@ -6,7 +6,7 @@ use std::sync::{
 
 use vivarium_core::pressure::Action;
 
-use super::enforce::{Monitor, PressureWork};
+use super::enforce::{EndUsage, Monitor, PressureWork};
 use super::*;
 
 const MONITOR_WORKERS: usize = 2;
@@ -88,12 +88,20 @@ pub(super) enum Completion {
 #[derive(Clone)]
 pub(super) struct HistoryRecord {
     sample_id: String,
-    repo: PathBuf,
-    provider: String,
-    sample: crate::store::Sample,
+    sample: HistorySample,
     attempts: u8,
     retry_at: Duration,
     failed: bool,
+}
+
+#[derive(Clone)]
+enum HistorySample {
+    Legacy {
+        repo: PathBuf,
+        provider: String,
+        sample: crate::store::Sample,
+    },
+    Finished(i64, FinishedSample),
 }
 
 pub(super) struct RetryState {
@@ -111,7 +119,7 @@ pub(super) enum PreparedRequest {
 
 pub(super) enum Outcome {
     Launch(Result<()>, Option<OwnershipRecord>, Ownership),
-    Stop(Result<()>),
+    Stop(Result<EndUsage>),
     Evict(Result<u64>),
     Restore(Result<u64>),
     Monitor(Monitor),
@@ -120,7 +128,7 @@ pub(super) enum Outcome {
 
 pub(super) enum Ownership {
     Verified,
-    Exited(Metric<i32>),
+    Exited(Metric<i32>, EndUsage),
     Unknown,
 }
 
@@ -403,8 +411,14 @@ impl<B: Backend> Engine<B> {
                         Box::new(move |_| {
                             let result = (|| {
                                 let repo = repository(&run.repo)?;
-                                let config = load_config(&config_path, Some(&repo))
-                                    .context("cannot read the repository config")?;
+                                let config =
+                                    load_config(&config_path, Some(&repo)).map_err(|err| {
+                                        if err.is::<vivarium_core::config::ConfigError>() {
+                                            err
+                                        } else {
+                                            err.context("cannot read the repository config")
+                                        }
+                                    })?;
                                 Ok((repo, Box::new(config)))
                             })();
                             Completion::Run(run, reply, result)
@@ -517,7 +531,7 @@ impl<B: Backend> Engine<B> {
         result.map_err(public_error)
     }
 
-    pub(super) fn save_history(
+    pub(super) fn save_legacy_history(
         &mut self,
         agent: &Agent,
         sample: crate::store::Sample,
@@ -529,21 +543,52 @@ impl<B: Backend> Engine<B> {
             "{}:{}:{}",
             agent.id.0, ownership.root_pid, ownership.root_start_ticks
         );
+        self.queue_history(
+            sample_id,
+            &agent.id,
+            HistorySample::Legacy {
+                repo: agent.repo.clone(),
+                provider: agent.provider.clone(),
+                sample,
+            },
+        )
+    }
+
+    pub(super) fn retry_finished_history(
+        &mut self,
+        agent: &AgentId,
+        launch: i64,
+        sample: FinishedSample,
+        cause: &rusqlite::Error,
+    ) {
+        eprintln!("vivarium: cannot save agent history for {agent}: {cause}");
+        if let Err(err) = self.queue_history(
+            FinishedSample::sample_id(launch),
+            agent,
+            HistorySample::Finished(launch, sample),
+        ) {
+            eprintln!("vivarium: cannot retain agent history: {err}");
+        }
+    }
+
+    fn queue_history(
+        &mut self,
+        sample_id: String,
+        id: &AgentId,
+        sample: HistorySample,
+    ) -> Result<()> {
         if self.pending_history_ids.contains(&sample_id) {
             return Ok(());
         }
         if self.pending_history.len() >= HISTORY_PENDING_CAPACITY {
             self.history_failures = self.history_failures.saturating_add(1);
             return Err(anyhow!(
-                "history queue full; failed to retain sample for {}",
-                agent.id
+                "history queue full; failed to retain sample for {id}"
             ));
         }
         self.pending_history_ids.insert(sample_id.clone());
         self.pending_history.push_back(HistoryRecord {
             sample_id,
-            repo: agent.repo.clone(),
-            provider: agent.provider.clone(),
             sample,
             attempts: 0,
             retry_at: Duration::ZERO,
@@ -567,17 +612,29 @@ impl<B: Backend> Engine<B> {
             let task_record = record.clone();
             let task = Box::new(move |_: &B| {
                 let result = (|| -> Result<()> {
-                    let config = load_config(&paths.config, Some(&task_record.repo))?;
-                    if let Some(provider) = config.agents.get(&task_record.provider) {
-                        let signature = CommandSignature::new(
-                            task_record.repo.clone(),
-                            std::slice::from_ref(&provider.cmd),
-                        );
-                        Store::connect(&paths.state.join("vivarium.sqlite3"))?.sample_once(
-                            &signature_string(&signature)?,
-                            &task_record.sample,
-                            &task_record.sample_id,
-                        )?;
+                    let database = paths.state.join("vivarium.sqlite3");
+                    match &task_record.sample {
+                        HistorySample::Legacy {
+                            repo,
+                            provider,
+                            sample,
+                        } => {
+                            let config = load_config(&paths.config, Some(repo))?;
+                            if let Some(provider) = config.agents.get(provider) {
+                                let signature = CommandSignature::new(
+                                    repo.clone(),
+                                    std::slice::from_ref(&provider.cmd),
+                                );
+                                Store::connect(&database)?.sample_once(
+                                    &signature_string(&signature)?,
+                                    sample,
+                                    &task_record.sample_id,
+                                )?;
+                            }
+                        }
+                        HistorySample::Finished(launch, sample) => {
+                            Store::connect(&database)?.finished_sample_once(*launch, sample)?;
+                        }
                     }
                     Ok(())
                 })();
@@ -832,8 +889,8 @@ impl<B: Backend> Engine<B> {
         let background = agent.priority == Priority::Background;
         let limits = Limits {
             memory_max: Some(agent.memory_max),
-            cpu_weight: background.then_some(self.cpu_weight).flatten(),
-            cpu_max: background.then_some(self.cpu_max).flatten(),
+            cpu_weight: agent.cpu_weight_under(background.then_some(self.cpu_weight).flatten()),
+            cpu_max: agent.cpu_max_under(background.then_some(self.cpu_max).flatten()),
             ..Limits::default()
         };
         self.change(agent.clone(), AgentState::Starting, "launching", None)?;
@@ -844,7 +901,10 @@ impl<B: Backend> Engine<B> {
                 if verify(backend, record).is_ok() {
                     Ownership::Verified
                 } else if backend.exited(record).unwrap_or(false) {
-                    Ownership::Exited(backend.exit_code(record))
+                    Ownership::Exited(
+                        backend.exit_code(record),
+                        EndUsage::read(backend.platform(), record),
+                    )
                 } else {
                     Ownership::Unknown
                 }
@@ -962,9 +1022,10 @@ impl<B: Backend> Engine<B> {
         self.submit(agent.id, Work::Stop, move |backend, token| {
             Outcome::Stop((|| {
                 check_cancelled(token)?;
+                let before = EndUsage::read(backend.platform(), &record);
                 if let Err(err) = verify(backend, &record) {
                     if backend.exited(&record).unwrap_or(false) {
-                        return Ok(());
+                        return Ok(EndUsage::read(backend.platform(), &record).or_earlier(before));
                     }
                     return Err(err);
                 }
@@ -976,7 +1037,7 @@ impl<B: Backend> Engine<B> {
                     .terminate(&record.agent, TERM_GRACE)
                     .context("cannot stop the agent")?;
                 anyhow::ensure!(left == 0, "processes remain after stop");
-                Ok(())
+                Ok(EndUsage::read(backend.platform(), &record).or_earlier(before))
             })())
         })
     }
@@ -1069,14 +1130,17 @@ impl<B: Backend> Engine<B> {
 
     pub(super) fn start_pressure(&mut self, id: &AgentId, actions: Vec<Action>) -> Result<()> {
         let agent = self.get(id)?;
-        let record = agent.ownership.context("no ownership record")?;
+        anyhow::ensure!(agent.ownership.is_some(), "no ownership record");
         let memory_blocked = self.memory_blocked.clone();
         self.submit(id.clone(), Work::Pressure, move |backend, token| {
             Outcome::Pressure(
                 PressureWork {
                     backend,
-                    record: &record,
-                    memory_max: agent.memory_max,
+                    record: agent
+                        .ownership
+                        .as_ref()
+                        .expect("validated ownership record"),
+                    agent: &agent,
                     memory_blocked: &memory_blocked,
                     token,
                 }
@@ -1259,9 +1323,9 @@ impl<B: Backend> Engine<B> {
                     agent.ownership == persisted,
                     "persisted launch identity changed"
                 );
-                if let Ownership::Exited(exit_code) = ownership {
+                if let Ownership::Exited(exit_code, end) = ownership {
                     if result.is_ok() {
-                        self.observe_unverified(agent, true, exit_code)?;
+                        self.observe_unverified(agent, true, exit_code, end)?;
                         return Ok(None);
                     }
                     agent.ownership = None;
@@ -1313,8 +1377,7 @@ impl<B: Backend> Engine<B> {
                         result.as_ref().map(|_| ()).map_err(|err| anyhow!("{err}")),
                     );
                 }
-                result?;
-                self.complete_stop(agent)?;
+                self.complete_stop_with_usage(agent, result?)?;
             }
             Outcome::Evict(result) => {
                 if agent.stop_intent.is_none() {
@@ -1449,11 +1512,12 @@ fn launch<B: Backend>(
     check_cancelled(token)?;
     let config = load_config(&paths.config, Some(&agent.repo))?;
     check_cancelled(token)?;
-    let provider = config
-        .agents
-        .get(&agent.provider)
+    let provider = agent
+        .command
+        .as_ref()
+        .or_else(|| config.agents.get(&agent.provider))
         .context("no config for this agent")?;
-    let store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
+    let mut store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
     check_cancelled(token)?;
     let worktree = match &agent.worktree {
         Some(worktree) => worktree.clone(),
@@ -1461,7 +1525,7 @@ fn launch<B: Backend>(
             let worktree = backend
                 .create_worktree(&agent.repo, &agent.id, &config.worktree.copy_untracked)
                 .context("cannot create the worktree")?;
-            store.prepare_launch(&agent.id, &worktree, None)?;
+            store.prepare_launch(&agent.id, &worktree)?;
             worktree
         }
     };
@@ -1469,6 +1533,13 @@ fn launch<B: Backend>(
     let (shim_dir, argv) =
         prepare_command(&paths.runtime, &worktree, &agent.id, &config, provider)?;
     check_cancelled(token)?;
+    let (signature, _) = agent_signatures(&agent.repo, &agent.provider, provider)?;
+    let binary = binary_identity(&worktree, &provider.cmd);
+    let manual_max = matches!(
+        agent.resource_sources.memory_max,
+        ResourceSource::Cli | ResourceSource::Repo | ResourceSource::Global
+    )
+    .then_some(agent.memory_max);
     backend
         .launch(
             &Launch {
@@ -1484,7 +1555,14 @@ fn launch<B: Backend>(
                     record.agent == agent.id && record.worktree == worktree,
                     "unexpected launch identity"
                 );
-                store.prepare_launch(&agent.id, &worktree, Some(record))?;
+                store.register_launch(
+                    record,
+                    &signature,
+                    binary.as_ref(),
+                    manual_max,
+                    backend.platform().capabilities().delegated_memory,
+                    backend.platform().memory_events(record),
+                )?;
                 *persisted = Some(record.clone());
                 check_cancelled(token)
             },
@@ -1529,8 +1607,8 @@ mod tests {
                 .submit(Box::new(|_| Completion::History), Lane::Monitor)
                 .unwrap();
         }
-        engine.save_history(&agent, sample()).unwrap();
-        engine.save_history(&agent, sample()).unwrap();
+        engine.save_legacy_history(&agent, sample()).unwrap();
+        engine.save_legacy_history(&agent, sample()).unwrap();
         assert_eq!(engine.pending_history.len(), 1);
         engine.await_work();
         allow_history_retry(&mut engine);
@@ -1538,7 +1616,7 @@ mod tests {
         let signature = CommandSignature::new(&agent.repo, &["codex".into()]);
         let key = signature_string(&signature).unwrap();
         assert_eq!(engine.store.samples(&key).unwrap().len(), 1);
-        engine.save_history(&agent, sample()).unwrap();
+        engine.save_legacy_history(&agent, sample()).unwrap();
         engine.await_work();
         assert_eq!(engine.store.samples(&key).unwrap().len(), 1);
         assert_eq!(engine.pending_history_ids.len(), 0);
@@ -1559,7 +1637,7 @@ mod tests {
             )
             .unwrap();
 
-        engine.save_history(&agent, sample()).unwrap();
+        engine.save_legacy_history(&agent, sample()).unwrap();
         engine.await_work();
         assert_eq!(engine.pending_history.front().unwrap().attempts, 1);
         database
@@ -1595,7 +1673,7 @@ mod tests {
             )
             .unwrap();
 
-        engine.save_history(&agent, sample()).unwrap();
+        engine.save_legacy_history(&agent, sample()).unwrap();
         engine.await_work();
         for _ in 1..HISTORY_RETRY_LIMIT {
             allow_history_retry(&mut engine);
@@ -1621,6 +1699,135 @@ mod tests {
             1
         );
         assert!(engine.pending_history.is_empty());
+    }
+
+    fn running_launch(engine: &mut Engine<FakePlatform>, repo: &Path) -> Agent {
+        let mut agent = row(repo);
+        agent.state = AgentState::Starting;
+        engine.store.save(&agent, None).unwrap();
+        engine
+            .store
+            .register_launch(
+                agent.ownership.as_ref().unwrap(),
+                "finished-agent",
+                None,
+                None,
+                true,
+                None,
+            )
+            .unwrap();
+        agent = engine.store.agent(&agent.id).unwrap();
+        agent.state = AgentState::Running;
+        engine.put(agent.clone(), None).unwrap();
+        agent
+    }
+
+    fn finish_launch(engine: &mut Engine<FakePlatform>, mut agent: Agent, sample: FinishedSample) {
+        agent.ownership = None;
+        engine
+            .change_with_history(agent, AgentState::Done, "session_ended", None, Some(sample))
+            .unwrap();
+    }
+
+    fn clean_launch_sample() -> FinishedSample {
+        FinishedSample {
+            outcome: SampleOutcome::Clean,
+            peak: Some(600),
+            cpu: Some(95),
+            limit: Some(1000),
+            finished_at: 123,
+        }
+    }
+
+    #[test]
+    fn finished_history_retries_and_keeps_first_durable_sample_across_replay_and_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        let mut engine = Engine::new(FakePlatform::default(), paths.clone()).unwrap();
+        let agent = running_launch(&mut engine, dir.path());
+        let launch = agent.launch.as_ref().unwrap().seq;
+        let db = rusqlite::Connection::open(paths.state.join("vivarium.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_history BEFORE INSERT ON history
+             BEGIN SELECT RAISE(ABORT, 'temporary database failure'); END;",
+        )
+        .unwrap();
+
+        let sample = clean_launch_sample();
+        finish_launch(&mut engine, agent.clone(), sample);
+        engine.await_work();
+        assert_eq!(
+            engine.store.agent(&agent.id).unwrap().state,
+            AgentState::Done
+        );
+        assert!(engine.store.samples("finished-agent").unwrap().is_empty());
+        assert_eq!(engine.pending_history.front().unwrap().attempts, 1);
+        db.execute_batch("DROP TRIGGER reject_history").unwrap();
+        allow_history_retry(&mut engine);
+        assert!(engine.pending_history_ids.is_empty());
+
+        let duplicate = FinishedSample {
+            outcome: SampleOutcome::Evicted,
+            peak: Some(900),
+            ..sample
+        };
+        finish_launch(&mut engine, agent.clone(), duplicate);
+        drop(engine);
+        let mut engine = Engine::new(FakePlatform::default(), paths).unwrap();
+        finish_launch(&mut engine, agent, duplicate);
+
+        let mut query = db
+            .prepare(
+                "SELECT peak_bytes, cpu_usec, memory_source, cpu_source,
+                        outcome, launch_seq, memory_limit, finished_at, sample_id
+                 FROM history WHERE signature = 'finished-agent'",
+            )
+            .unwrap();
+        let mut rows = query.query([]).unwrap();
+        let stored = rows.next().unwrap().unwrap();
+        assert_eq!(stored.get::<_, u64>(0).unwrap(), 600);
+        assert_eq!(stored.get::<_, u64>(1).unwrap(), 95);
+        assert_eq!(stored.get::<_, String>(2).unwrap(), "cgroup");
+        assert_eq!(stored.get::<_, String>(3).unwrap(), "cgroup");
+        assert_eq!(stored.get::<_, String>(4).unwrap(), "clean");
+        assert_eq!(stored.get::<_, i64>(5).unwrap(), launch);
+        assert_eq!(stored.get::<_, String>(6).unwrap(), "1000");
+        assert_eq!(stored.get::<_, i64>(7).unwrap(), 123);
+        assert_eq!(
+            stored.get::<_, String>(8).unwrap(),
+            FinishedSample::sample_id(launch)
+        );
+        assert!(rows.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn restart_loses_a_finished_history_sample_still_waiting_for_retry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        let mut engine = Engine::new(FakePlatform::default(), paths.clone()).unwrap();
+        let agent = running_launch(&mut engine, dir.path());
+        let db = rusqlite::Connection::open(paths.state.join("vivarium.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_history BEFORE INSERT ON history
+             BEGIN SELECT RAISE(ABORT, 'temporary database failure'); END;",
+        )
+        .unwrap();
+
+        finish_launch(&mut engine, agent.clone(), clean_launch_sample());
+        engine.await_work();
+        assert_eq!(engine.pending_history.len(), 1);
+        drop(engine);
+        db.execute_batch("DROP TRIGGER reject_history").unwrap();
+
+        let engine = Engine::new(FakePlatform::default(), paths).unwrap();
+        assert_eq!(
+            engine.store.agent(&agent.id).unwrap().state,
+            AgentState::Done
+        );
+        assert!(engine.pending_history_ids.is_empty());
+        assert!(engine.store.samples("finished-agent").unwrap().is_empty());
     }
 
     #[test]
@@ -1650,7 +1857,7 @@ mod tests {
             if let Some(record) = &mut agent.ownership {
                 record.agent = agent.id.clone();
             }
-            let result = engine.save_history(&agent, sample());
+            let result = engine.save_legacy_history(&agent, sample());
             if index == HISTORY_PENDING_CAPACITY {
                 assert!(result.is_err());
                 assert!(!engine.pending_history_ids.contains("agent-256:90123:10"));

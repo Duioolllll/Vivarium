@@ -9,10 +9,10 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
-use vivarium_core::admission::CgroupMemoryLimit;
+use vivarium_core::admission::{CgroupMemoryLimit, MemoryControl};
 use vivarium_core::{
-    AgentId, Capabilities, CgroupUsage, HostMemory, Limits, Metric, OwnershipRecord, Platform,
-    PlatformError, PressureControls, Psi, PsiResource,
+    AgentId, Capabilities, CgroupUsage, HostMemory, Limits, MemoryEvents, Metric, OwnershipRecord,
+    Platform, PlatformError, PressureControls, Psi, PsiResource,
 };
 
 use crate::ownership::{self, refused, OrphanReport, Scope, Slot};
@@ -177,10 +177,7 @@ impl LinuxPlatform {
         if !self.agent_exited_locked(record)? {
             return Ok(Metric::Unavailable);
         }
-        let dir = self.slot_dir(&record.agent)?;
-        let status = fs::read_to_string(dir.join(tmux::EXITED))
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok());
+        let status = self.workload_exit_status(record);
         Ok(procfs::metric(status.and_then(|status| {
             if libc::WIFEXITED(status) {
                 Some(libc::WEXITSTATUS(status))
@@ -190,6 +187,17 @@ impl LinuxPlatform {
                 None
             }
         })))
+    }
+
+    fn workload_exit_status(&self, record: &OwnershipRecord) -> Option<i32> {
+        let dir = self.slot_dir(&record.agent).ok()?;
+        let slot = load_owned(&dir, &record.agent).ok()?;
+        ownership::record_matches(&dir, &slot, record).ok()?;
+        fs::read_to_string(dir.join(tmux::EXITED))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     /// Launch an agent in its worktree. Persist the returned record and pass
@@ -801,6 +809,28 @@ impl Platform for LinuxPlatform {
         }
     }
 
+    fn admission_cgroup_capacity(&self, limit: &CgroupMemoryLimit) -> Result<u64, PlatformError> {
+        let mut capacity = limit.limit_bytes;
+        let Some(manager) = &self.manager_group else {
+            return Ok(capacity);
+        };
+        let slice = manager.join(cgroup::VIVARIUM_SLICE);
+        let root = Path::new(cgroup::MOUNT);
+        for ancestor in slice.ancestors().take_while(|path| path.starts_with(root)) {
+            for control in [MemoryControl::Max, MemoryControl::High] {
+                let path = ancestor.join(control.file_name());
+                match cgroup::read(&path) {
+                    Ok(text) if text.trim() == "max" => {}
+                    Ok(text) => capacity = capacity.min(text.trim().parse().map_err(other)?),
+                    Err(PlatformError::Io { source, .. })
+                        if source.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(capacity)
+    }
+
     fn host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError> {
         Ok(procfs::host_psi(resource))
     }
@@ -823,6 +853,37 @@ impl Platform for LinuxPlatform {
         } else {
             process_usage(&slot.record)
         }
+    }
+
+    fn memory_events(&self, record: &OwnershipRecord) -> Option<MemoryEvents> {
+        let dir = self.slot_dir(&record.agent).ok()?;
+        let slot = load_owned(&dir, &record.agent).ok()?;
+        ownership::record_matches(&dir, &slot, record).ok()?;
+        if slot.boot_id != ownership::boot_id().ok()? {
+            return None;
+        }
+        let scope = slot.scope?;
+        // The hard limit is set on this dedicated workload cgroup. Its
+        // hierarchical events include the pane and other workload children.
+        let group = cgroup::Dir::open(&scope.group, scope.inode).ok()?;
+        let path = group.path();
+        let text = cgroup::read(&path.join("memory.events")).ok()?;
+        let max = cgroup::read(&path.join("memory.max")).ok()?;
+        Some(MemoryEvents {
+            max: procfs::keyed_u64(&text, "max")?,
+            oom: procfs::keyed_u64(&text, "oom")?,
+            oom_kill: procfs::keyed_u64(&text, "oom_kill")?,
+            memory_max: if max.trim() == "max" {
+                None
+            } else {
+                Some(max.trim().parse().ok()?)
+            },
+        })
+    }
+
+    fn exited_normally(&self, record: &OwnershipRecord) -> Option<bool> {
+        self.workload_exit_status(record)
+            .map(|status| libc::WIFEXITED(status))
     }
 
     fn pressure_controls(&self, agent: &AgentId) -> Result<PressureControls, PlatformError> {

@@ -21,10 +21,10 @@ impl Paths {
     pub fn from_env() -> Result<Self> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .context("HOME이 필요합니다")?;
+            .context("HOME is not set")?;
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .context("XDG_RUNTIME_DIR이 필요합니다")?;
+            .context("XDG_RUNTIME_DIR is not set")?;
         let state = std::env::var_os("XDG_STATE_HOME")
             .map_or_else(|| home.join(".local/state"), PathBuf::from);
         let config =
@@ -53,7 +53,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     // SAFETY: geteuid takes no arguments and reads the effective uid.
     let euid = unsafe { libc::geteuid() };
     if !metadata.is_dir() || metadata.uid() != euid || metadata.mode() & 0o077 != 0 {
-        bail!("개인 디렉터리 권한을 확인해 주세요 ({})", path.display());
+        bail!("check permissions on private directory ({})", path.display());
     }
     Ok(())
 }
@@ -62,7 +62,7 @@ fn optional_text(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("설정 읽기 실패 ({})", path.display())),
+        Err(error) => Err(error).with_context(|| format!("failed to read config ({})", path.display())),
     }
 }
 
@@ -162,7 +162,7 @@ pub(crate) fn install_shims(
 fn text_path(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_owned)
-        .ok_or_else(|| anyhow!("UTF-8 경로가 필요합니다"))
+        .ok_or_else(|| anyhow!("path must be UTF-8"))
 }
 
 pub(crate) fn codex_notify(worktree: &Path, cli: &Path, agent: &AgentId) -> Result<String> {
@@ -173,7 +173,7 @@ pub(crate) fn codex_notify(worktree: &Path, cli: &Path, agent: &AgentId) -> Resu
     let dir = worktree.join(".vivarium");
     fs::create_dir_all(&dir)?;
     if fs::symlink_metadata(&dir)?.is_symlink() {
-        bail!("훅 설정 경로가 심볼릭 링크입니다");
+        bail!("hook config path is a symlink");
     }
     let path = dir.join(format!("codex-notify-{}.toml", agent.0));
     let temp = path.with_extension("tmp");

@@ -14,7 +14,7 @@ use vivarium_core::{AgentId, Priority};
 use vivarium_daemon::{matches_shim, AgentView, Client, Daemon, Paths};
 
 #[derive(Parser)]
-#[command(name = "vivarium", version, about = "코딩 에이전트 리소스 스케줄러")]
+#[command(name = "vivarium", version, about = "Resource scheduler for coding agents")]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -22,50 +22,50 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// 사용자 스케줄러 데몬 실행
+    /// Run the per-user scheduler daemon
     Daemon,
-    /// admission을 거쳐 에이전트 실행
+    /// Start an agent once admission allows it
     Run {
         agent: String,
         #[arg(long, value_enum, default_value = "interactive")]
         prio: Prio,
     },
-    /// 에이전트 목록
+    /// List agents
     Ls,
-    /// 실시간 리소스와 상태 보기
+    /// Live view of resources and state
     Top,
-    /// 에이전트 터미널에 접속
+    /// Attach to an agent's terminal
     Attach { id: String },
-    /// 빌드 토큰과 메모리가 허용할 때 명령 실행
+    /// Run a command once a build token and memory are available
     Gate {
         #[arg(long, value_enum)]
         class: GateClass,
         #[arg(last = true, required = true, num_args = 1.., allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// 에이전트 훅 이벤트 전달
+    /// Report an event from an agent hook
     Event {
         #[arg(long, env = "VIVARIUM_AGENT_ID")]
         agent: String,
         kind: String,
         payload: Option<String>,
     },
-    /// 이벤트 스트림을 JSONL로 출력
+    /// Print the event stream as JSONL
     Events {
         #[arg(long, required = true)]
         follow: bool,
     },
-    /// 에이전트와 후손 종료
+    /// Stop an agent and all its descendants
     Stop { id: String },
-    /// 현재 작업 트리에서 재개
+    /// Resume on the current worktree
     Resume { id: String },
-    /// 현재 상태를 보관하고 체크포인트 복구
+    /// Archive the current state, then restore a checkpoint
     Restore {
         id: String,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         cp: u64,
     },
-    /// 호스트의 리소스 제어 및 도구 사용 가능 여부 점검
+    /// Check resource control support and required tools on this host
     Doctor,
     #[command(name = "__shim", hide = true)]
     Shim {
@@ -103,7 +103,7 @@ enum GateClass {
 fn main() {
     if let Some(result) = vivarium_sys::pane_entrypoint() {
         if result.is_err() {
-            eprintln!("vivarium: 에이전트 실행 환경을 준비할 수 없습니다");
+            eprintln!("vivarium: cannot prepare the agent environment");
             std::process::exit(1);
         }
         return;
@@ -164,8 +164,8 @@ fn execute(action: Action) -> Result<i32> {
         Action::Ls => {
             let entries: Vec<AgentView> = client.call("ls", json!({}))?;
             println!(
-                "{:<12}  {:<12}  {:<12}  {:<12}  사유",
-                "ID", "에이전트", "상태", "우선순위"
+                "{:<12}  {:<12}  {:<12}  {:<12}  REASON",
+                "ID", "AGENT", "STATE", "PRIORITY"
             );
             for entry in &entries {
                 print_agent(entry);
@@ -178,7 +178,7 @@ fn execute(action: Action) -> Result<i32> {
             let response: Value = client.call("attach", json!({"id":id,"tty":tty,"term":term}))?;
             let code = response["exit_code"]
                 .as_i64()
-                .context("터미널 종료 상태를 읽을 수 없습니다")?;
+                .context("cannot read the terminal exit status")?;
             return Ok(i32::try_from(code)?);
         }
         Action::Event {
@@ -187,9 +187,9 @@ fn execute(action: Action) -> Result<i32> {
             payload,
         } => {
             let kind = if kind == "codex-notify" {
-                let payload = payload.context("Codex notify 이벤트가 비어 있습니다")?;
+                let payload = payload.context("Codex notify event is empty")?;
                 let payload: Value = serde_json::from_str(&payload)
-                    .context("Codex notify 이벤트 형식이 잘못됐습니다")?;
+                    .context("malformed Codex notify event")?;
                 let Some(kind) = payload["type"].as_str() else {
                     return Ok(0);
                 };
@@ -216,7 +216,7 @@ fn execute(action: Action) -> Result<i32> {
         Action::Restore { id, cp } => {
             let result: Value = client.call("restore", json!({"id":id,"cp":cp}))?;
             println!(
-                "cp-{cp} 복구 완료. 이전 상태 보관 번호 cp-{}",
+                "restored cp-{cp}. Previous state archived as cp-{}",
                 result["saved"]
             );
         }
@@ -238,7 +238,7 @@ fn print_agent(agent: &AgentView) {
 
 fn terminal_name() -> Result<String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        bail!("attach는 대화형 터미널에서 실행해 주세요");
+        bail!("attach needs an interactive terminal");
     }
     let mut name = [0u8; 256];
     // SAFETY: name is a writable buffer of the supplied length.
@@ -246,7 +246,7 @@ fn terminal_name() -> Result<String> {
         unsafe { libc::ttyname_r(libc::STDIN_FILENO, name.as_mut_ptr().cast(), name.len()) };
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status))
-            .context("현재 터미널을 확인할 수 없습니다");
+            .context("cannot determine the current terminal");
     }
     let path = std::ffi::CStr::from_bytes_until_nul(&name)?.to_str()?;
     Ok(path.to_owned())

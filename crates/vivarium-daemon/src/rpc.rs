@@ -206,7 +206,7 @@ pub(crate) fn connection(mut stream: UnixStream, client: u64, scheduler: Schedul
                 Response::Attach(id, command, tty) => {
                     let response = match attach(*command, &tty, &stream) {
                         Ok(code) => result(id, json!({"exit_code":code})),
-                        Err(_) => error(id, RpcError::domain("터미널 연결에 실패했습니다")),
+                        Err(_) => error(id, RpcError::domain("failed to attach terminal")),
                     };
                     write_line(&mut stream, &response)?;
                 }
@@ -302,17 +302,17 @@ impl Socket {
             .open(lock_path)?;
         // SAFETY: lock is an open file descriptor and remains open for our lifetime.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            bail!("vivarium 데몬이 이미 실행 중입니다");
+            bail!("vivarium daemon is already running");
         }
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_socket() => match UnixStream::connect(path) {
-                Ok(_) => bail!("vivarium 데몬이 이미 실행 중입니다"),
+                Ok(_) => bail!("vivarium daemon is already running"),
                 Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
                     fs::remove_file(path)?
                 }
                 Err(err) => return Err(err.into()),
             },
-            Ok(_) => bail!("소켓 경로에 다른 파일이 있습니다"),
+            Ok(_) => bail!("another file exists at the socket path"),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
@@ -384,7 +384,7 @@ pub struct Client {
 
 impl Client {
     pub fn connect(socket: &Path) -> Result<Self> {
-        let stream = UnixStream::connect(socket).context("vivarium 데몬에 연결할 수 없습니다")?;
+        let stream = UnixStream::connect(socket).context("cannot connect to the vivarium daemon")?;
         Ok(Self {
             reader: BufReader::new(stream.try_clone()?),
             stream,
@@ -401,18 +401,18 @@ impl Client {
         )?;
         let mut line = Vec::new();
         if read_line(&mut self.reader, &mut line)? == 0 {
-            bail!("vivarium 데몬과의 연결이 종료됐습니다");
+            bail!("connection to the vivarium daemon closed");
         }
         let response: Value = serde_json::from_slice(&line)?;
         if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
             || response.get("id").and_then(Value::as_u64) != Some(id)
         {
-            bail!("잘못된 JSON-RPC 응답");
+            bail!("invalid JSON-RPC response");
         }
         if let Some(error) = response.get("error") {
             return Err(serde_json::from_value::<RpcError>(error.clone())?.into());
         }
-        let value = response.get("result").context("JSON-RPC 결과가 없습니다")?;
+        let value = response.get("result").context("JSON-RPC response has no result")?;
         Ok(serde_json::from_value(value.clone())?)
     }
 

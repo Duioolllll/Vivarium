@@ -42,7 +42,7 @@ impl<B: Backend> Engine<B> {
         {
             return Ok(());
         }
-        let record = agent.ownership.as_ref().context("실행 기록이 없습니다")?;
+        let record = agent.ownership.as_ref().context("no run record")?;
         let pane = self.backend.capture_pane(record).ok();
         let cpu = self
             .metrics

@@ -55,13 +55,15 @@ vivarium doctor
 Example on WSL2:
 
 ```
-cgroup v2               사용 가능
-memory/pids/cpu/io 위임 true/true/true/false
-memory.reclaim          사용 가능
-PSI                     사용 가능
-tmux                    사용 가능
-git                     사용 가능
-프로세스 제어           cgroup v2
+cgroup v2               available
+delegated (mem/pids/cpu/io) true/true/true/false
+memory.reclaim          available
+PSI                     available
+tmux                    available
+git                     available
+inside git repo         available
+process control         cgroup v2
+daemon socket           available
 ```
 
 WSL2 does not delegate the io controller, so disk I/O pressure is handled by shrinking the build gate instead of `io.weight`.

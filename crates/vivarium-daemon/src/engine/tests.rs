@@ -311,7 +311,7 @@ fn gate_timeout_preserves_order_and_never_grants_without_memory() {
     let timeout = |position| {
         json!({
             "status":"timed_out","position":position,
-            "stderr":format!("vivarium: 메모리 부족으로 대기 시간 초과. 같은 명령을 다시 실행하면 순번이 유지됩니다 (현재 {position}번째).")
+            "stderr":format!("vivarium: timed out waiting for memory. Run the same command again to keep your place in line (currently #{position}).")
         })
     };
     assert_eq!(acquire(&mut engine, 1, &["cargo", "test"]), timeout(1));

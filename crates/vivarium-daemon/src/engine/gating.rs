@@ -27,15 +27,15 @@ pub(super) struct Ticket {
 impl<B: Backend> Engine<B> {
     pub(super) fn acquire(&mut self, client: u64, request: Acquire) -> Result<Value> {
         if request.class != "build" || request.argv.first().map_or(true, String::is_empty) {
-            bail!("gate에는 build 클래스와 실행할 명령이 필요합니다");
+            bail!("gate needs the build class and a command");
         }
         if self.tickets.contains_key(&client) {
-            bail!("이 연결에는 이미 게이트 요청이 있습니다");
+            bail!("this connection already has a gate request");
         }
         let cwd = request
             .cwd
             .canonicalize()
-            .context("게이트 작업 디렉터리를 확인할 수 없습니다")?;
+            .context("cannot resolve the gate working directory")?;
         let agent = match request.agent {
             Some(id) => Some(self.get(&id)?),
             None => self
@@ -52,7 +52,7 @@ impl<B: Backend> Engine<B> {
             Some(a) => {
                 let record = self.verify(a)?;
                 if a.stop_intent.is_some() {
-                    bail!("종료 중인 에이전트입니다");
+                    bail!("agent is stopping");
                 }
                 (record.worktree.clone(), a.repo.clone())
             }
@@ -63,10 +63,10 @@ impl<B: Backend> Engine<B> {
         };
         let key = GateKey::new(&request.argv, worktree);
         if self.tickets.values().any(|ticket| ticket.key == key) {
-            bail!("같은 명령이 이 작업 트리에서 이미 대기 중이거나 실행 중입니다");
+            bail!("the same command is already queued or running in this worktree");
         }
         let config = load_config(&self.paths.config, Some(&repo))
-            .context("저장소 설정을 읽을 수 없습니다")?;
+            .context("cannot read the repository config")?;
         let signature = CommandSignature::new(repo, &request.argv);
         let estimate = self
             .estimate(&signature, config.admission.default_estimate_mb * MB)?
@@ -100,7 +100,7 @@ impl<B: Backend> Engine<B> {
         let ticket = self
             .tickets
             .remove(&client)
-            .context("게이트 대기 요청이 없습니다")?;
+            .context("no pending gate request")?;
         if ticket.granted {
             self.tickets.insert(client, ticket);
             return Ok(json!({"status":"granted"}));
@@ -109,7 +109,7 @@ impl<B: Backend> Engine<B> {
             let agent = self.get(id)?;
             if agent.stop_intent.is_some() || self.verify(&agent).is_err() {
                 self.gate.cancel(&ticket.key);
-                bail!("에이전트의 게이트 요청이 취소됐습니다");
+                bail!("the agent's gate request was cancelled");
             }
         }
         let decision = self.gate.poll(
@@ -159,7 +159,7 @@ impl<B: Backend> Engine<B> {
                 json!({"status":"timed_out","position":timeout.position,"stderr":timeout.stderr})
             }
             GateDecision::AlreadyRunning | GateDecision::NotWaiting => {
-                bail!("게이트 요청 상태가 바뀌었습니다")
+                bail!("gate request state changed")
             }
         };
         self.clear_gate_state(id.as_ref())?;
@@ -171,7 +171,7 @@ impl<B: Backend> Engine<B> {
             .tickets
             .get(&client)
             .filter(|t| t.granted)
-            .context("실행 중인 게이트 요청이 없습니다")?;
+            .context("no running gate request")?;
         let sample_result = finish
             .sample
             .as_ref()

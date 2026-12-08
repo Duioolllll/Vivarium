@@ -58,13 +58,13 @@ pub trait Backend: Send + 'static {
         Metric::Unavailable
     }
     fn clear_cpu_max(&self, _record: &OwnershipRecord) -> Result<()> {
-        bail!("CPU 쿼터 초기화를 지원하지 않습니다")
+        bail!("resetting the CPU quota is not supported")
     }
     fn set_io_weight(&self, _record: &OwnershipRecord, _value: Option<u32>) -> Result<()> {
-        bail!("I/O 가중치 설정을 지원하지 않습니다")
+        bail!("setting I/O weight is not supported")
     }
     fn capture_pane(&self, _record: &OwnershipRecord) -> Result<String> {
-        bail!("터미널 출력을 확인할 수 없습니다")
+        bail!("cannot read terminal output")
     }
     fn attach(&self, record: &OwnershipRecord, term: &str) -> Command;
 }
@@ -116,7 +116,7 @@ impl<B: Backend> Daemon<B> {
                     if now >= next {
                         next = now + SAMPLE_INTERVAL;
                         if engine.tick().is_err() {
-                            eprintln!("vivarium: 스케줄러 갱신에 실패했습니다");
+                            eprintln!("vivarium: scheduler update failed");
                         }
                     }
                     match messages.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -142,7 +142,7 @@ impl<B: Backend> Daemon<B> {
         if result.is_ok() {
             worker
                 .join()
-                .map_err(|_| anyhow!("스케줄러가 종료됐습니다"))?;
+                .map_err(|_| anyhow!("scheduler has stopped"))?;
         }
         result
     }
@@ -352,13 +352,13 @@ impl<B: Backend> Engine<B> {
         self.agents
             .get(id)
             .cloned()
-            .context("에이전트를 찾을 수 없습니다")
+            .context("agent not found")
     }
 
     fn put(&mut self, agent: Agent, event: Option<Event>) -> Result<()> {
         self.store
             .save(&agent, event.as_ref())
-            .context("에이전트 저장에 실패했습니다")?;
+            .context("failed to save agent")?;
         self.agents.insert(agent.id.clone(), agent);
         Ok(())
     }
@@ -404,15 +404,15 @@ impl<B: Backend> Engine<B> {
     fn run(&mut self, run: Run) -> Result<AgentView> {
         let repo = repository(&run.repo)?;
         let config = load_config(&self.paths.config, Some(&repo))
-            .context("저장소 설정을 읽을 수 없습니다")?;
+            .context("cannot read the repository config")?;
         if !config.agents.contains_key(&run.agent) {
-            bail!("지원하는 에이전트를 지정해 주세요");
+            bail!("specify a supported agent");
         }
         let mut random = [0u8; 6];
-        getrandom::getrandom(&mut random).map_err(|_| anyhow!("에이전트 ID를 만들 수 없습니다"))?;
+        getrandom::getrandom(&mut random).map_err(|_| anyhow!("cannot generate an agent ID"))?;
         let id = AgentId(random.iter().map(|byte| format!("{byte:02x}")).collect());
         if self.agents.contains_key(&id) {
-            bail!("에이전트 ID 충돌. 다시 시도해 주세요");
+            bail!("agent ID collision, please retry");
         }
         let provider = &config.agents[&run.agent];
         let signature = CommandSignature::new(&repo, std::slice::from_ref(&provider.cmd));
@@ -449,7 +449,7 @@ impl<B: Backend> Engine<B> {
         let mut agent = self.get(&decision.id)?;
         if !agent.state.treatment().requires_admission || agent.ownership.is_some() {
             self.admission.finish(&decision.id);
-            bail!("저장된 에이전트 상태가 대기열과 일치하지 않습니다");
+            bail!("stored agent state does not match the queue");
         }
         let config = load_config(&self.paths.config, Some(&agent.repo));
         let launch = config.and_then(|config| self.launch(&mut agent, &config));
@@ -494,23 +494,23 @@ impl<B: Backend> Engine<B> {
         let provider = config
             .agents
             .get(&agent.provider)
-            .context("에이전트 설정이 없습니다")?;
+            .context("no config for this agent")?;
         if agent.worktree.is_none() {
             let worktree = self
                 .backend
                 .create_worktree(&agent.repo, &agent.id, &config.worktree.copy_untracked)
-                .context("작업 트리를 만들 수 없습니다")?;
+                .context("cannot create the worktree")?;
             agent.worktree = Some(worktree);
             self.put(agent.clone(), None)?;
         }
         let worktree = agent.worktree.as_ref().expect("worktree was prepared");
         let cli = std::env::current_exe()?;
         let shim_dir = install_shims(&self.paths.runtime, &agent.id, &cli, config)
-            .context("PATH shim을 설치할 수 없습니다")?;
+            .context("cannot install PATH shims")?;
         let mut argv = vec![provider.cmd.clone()];
         if provider.hooks.as_deref() == Some("codex-notify") {
             let setting =
-                codex_notify(worktree, &cli, &agent.id).context("Codex 훅을 설정할 수 없습니다")?;
+                codex_notify(worktree, &cli, &agent.id).context("cannot configure the Codex hook")?;
             argv.extend(["-c".into(), setting]);
         }
         let background = agent.priority == Priority::Background;
@@ -541,20 +541,20 @@ impl<B: Backend> Engine<B> {
                     Ok(())
                 },
             )
-            .context("에이전트 실행에 실패했습니다")
+            .context("failed to start the agent")
     }
 
     fn verify<'a>(&self, agent: &'a Agent) -> Result<&'a OwnershipRecord> {
         let record = agent
             .ownership
             .as_ref()
-            .context("실행 중인 에이전트가 아닙니다")?;
+            .context("agent is not running")?;
         self.backend
             .verify(record)
-            .context("에이전트 소유권을 확인할 수 없습니다")?;
+            .context("cannot verify agent ownership")?;
         self.backend
             .register(record)
-            .context("에이전트 소유권을 등록할 수 없습니다")?;
+            .context("cannot register agent ownership")?;
         Ok(record)
     }
 
@@ -585,15 +585,15 @@ impl<B: Backend> Engine<B> {
             .backend
             .platform()
             .terminate(&agent.id, TERM_GRACE)
-            .context("에이전트를 종료할 수 없습니다")?;
+            .context("cannot stop the agent")?;
         if left != 0 {
-            bail!("종료 후 남은 프로세스가 있습니다");
+            bail!("processes remain after stop");
         }
         self.complete_stop(agent.clone())
     }
 
     fn complete_stop(&mut self, mut agent: Agent) -> Result<()> {
-        let intent = agent.stop_intent.take().context("종료 기록이 없습니다")?;
+        let intent = agent.stop_intent.take().context("no stop record")?;
         let id = agent.id.clone();
         let _ = self.record_agent_history(&agent);
         agent.ownership = None;
@@ -649,7 +649,7 @@ impl<B: Backend> Engine<B> {
     fn resume(&mut self, id: &AgentId) -> Result<AgentView> {
         let mut agent = self.get(id)?;
         if agent.ownership.is_some() {
-            bail!("실행 기록이 남아 있어 재개할 수 없습니다");
+            bail!("cannot resume: a run record still exists");
         }
         if !agent.state.treatment().requires_admission {
             agent.stop_intent = None;
@@ -662,17 +662,17 @@ impl<B: Backend> Engine<B> {
     fn restore(&mut self, id: &AgentId, cp: u64) -> Result<u64> {
         let agent = self.get(id)?;
         if agent.ownership.is_some() {
-            bail!("복구 전에 에이전트를 종료해 주세요");
+            bail!("stop the agent before restoring");
         }
-        let worktree = agent.worktree.as_ref().context("작업 트리가 없습니다")?;
+        let worktree = agent.worktree.as_ref().context("no worktree")?;
         if !self.store.has_snapshot(id, cp)? {
-            bail!("지정한 체크포인트를 찾을 수 없습니다");
+            bail!("checkpoint not found");
         }
         let config = load_config(&self.paths.config, Some(&agent.repo))?;
         let saved = self
             .backend
             .restore(worktree, id, cp, &config.worktree.copy_untracked)
-            .context("체크포인트 복구에 실패했습니다")?;
+            .context("failed to restore the checkpoint")?;
         self.store.snapshot(id, saved, &timestamp())?;
         let state = agent.state;
         self.change(agent, state, "checkpoint_restored", Some(saved))?;
@@ -686,7 +686,7 @@ impl<B: Backend> Engine<B> {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
         if !valid_terminal || term.is_empty() || term.len() > 128 {
-            bail!("유효한 터미널에서 attach를 실행해 주세요");
+            bail!("run attach from a valid terminal");
         }
         let agent = self.get(id)?;
         let record = self.verify(&agent)?;
@@ -702,7 +702,7 @@ impl<B: Backend> Engine<B> {
             "agent-turn-complete" | "stop" | "idle" => (AgentState::Idle, "agent_turn_complete"),
             "waiting-input" | "notification" => (AgentState::WaitingInput, "agent_waiting_input"),
             "running" => (AgentState::Running, "agent_running"),
-            _ => bail!("지원하지 않는 에이전트 이벤트입니다"),
+            _ => bail!("unsupported agent event"),
         };
         self.verify(&agent)?;
         if agent.stop_intent.is_none() && agent.state.can_transition_to(state) {
@@ -752,9 +752,9 @@ fn repository(cwd: &Path) -> Result<PathBuf> {
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(cwd)
         .output()
-        .context("Git 저장소를 찾을 수 없습니다")?;
+        .context("git repository not found")?;
     if !output.status.success() {
-        bail!("Git 저장소 안에서 실행해 주세요");
+        bail!("run this inside a git repository");
     }
     let path = std::str::from_utf8(&output.stdout)?.trim_end_matches('\n');
     Ok(Path::new(path).canonicalize()?)

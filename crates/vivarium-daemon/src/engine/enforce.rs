@@ -71,7 +71,7 @@ impl<B: Backend> Engine<B> {
             // Best-effort per target: a departed agent must not prevent the
             // remaining pressure actions or admission updates from running.
             if self.enforce(action).is_err() {
-                eprintln!("vivarium: 압박 대응을 적용할 수 없습니다");
+                eprintln!("vivarium: cannot apply pressure response");
             }
         }
 

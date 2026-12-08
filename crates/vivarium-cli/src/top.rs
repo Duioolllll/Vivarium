@@ -42,7 +42,7 @@ impl Drop for Screen {
 
 pub fn run(client: &mut Client) -> Result<()> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
-        bail!("top은 대화형 터미널에서 실행해 주세요");
+        bail!("top needs an interactive terminal");
     }
     let _screen = Screen::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
@@ -83,7 +83,7 @@ pub fn run(client: &mut Client) -> Result<()> {
                     ])
                     .style(Style::default().fg(color))
                 });
-                let header = Row::new(["ID", "에이전트", "상태", "메모리", "CPU", "압박", "사유"])
+                let header = Row::new(["ID", "AGENT", "STATE", "MEMORY", "CPU", "PRESSURE", "REASON"])
                     .style(Style::default().add_modifier(Modifier::BOLD));
                 let table_widget = Table::new(
                     rows,
@@ -100,7 +100,7 @@ pub fn run(client: &mut Client) -> Result<()> {
                 .header(header)
                 .block(Block::default().borders(Borders::ALL).title(" vivarium "));
                 frame.render_widget(table_widget, table);
-                frame.render_widget(Paragraph::new("q 종료  ↑↓ 스크롤"), help);
+                frame.render_widget(Paragraph::new("q quit  ↑↓ scroll"), help);
             })?;
             let wait = deadline.saturating_duration_since(Instant::now());
             if wait.is_zero() || !event::poll(wait)? {

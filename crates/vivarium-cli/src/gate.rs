@@ -29,7 +29,7 @@ pub fn execute(
     let program = cwd.join(unshimmed_program(paths, &command[0])?);
     argv[0] = program
         .to_str()
-        .context("UTF-8 명령 경로가 필요합니다")?
+        .context("command path must be UTF-8")?
         .into();
     let mut client = Client::connect(&paths.socket)?;
     let mut decision = client.call(
@@ -47,7 +47,7 @@ pub fn execute(
             Decision::Granted => break,
             Decision::Waiting { position: next } => {
                 if position != Some(next) {
-                    eprintln!("vivarium: 빌드 대기 중 (현재 {next}번째).");
+                    eprintln!("vivarium: waiting for a build slot (currently #{next}).");
                     position = Some(next);
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -73,7 +73,7 @@ pub fn execute(
             Ok(())
         });
     }
-    let child = child.spawn().context("게이트 명령을 시작할 수 없습니다")?;
+    let child = child.spawn().context("cannot start the gated command")?;
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     let mut status = 0;
     loop {
@@ -92,7 +92,7 @@ pub fn execute(
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error).context("게이트 명령의 종료를 확인할 수 없습니다");
+            return Err(error).context("cannot get the exit status of the gated command");
         }
     }
     // SAFETY: a successful wait4 initialized usage.
@@ -108,7 +108,7 @@ pub fn execute(
         }),
     );
     if result.is_err() {
-        eprintln!("vivarium: 명령 사용량을 데몬에 기록할 수 없습니다");
+        eprintln!("vivarium: cannot record command usage with the daemon");
     }
     let status = ExitStatus::from_raw(status);
     Ok(status
@@ -120,7 +120,7 @@ fn unshimmed_program(paths: &Paths, program: &str) -> Result<PathBuf> {
     if program.contains('/') {
         return Ok(PathBuf::from(program));
     }
-    let paths_env = std::env::var_os("PATH").context("PATH가 필요합니다")?;
+    let paths_env = std::env::var_os("PATH").context("PATH is not set")?;
     let shim_root = paths.runtime.join("shims");
     for dir in std::env::split_paths(&paths_env) {
         if dir.starts_with(&shim_root) {
@@ -133,5 +133,5 @@ fn unshimmed_program(paths: &Paths, program: &str) -> Result<PathBuf> {
             return Ok(candidate);
         }
     }
-    bail!("실행 파일을 찾을 수 없습니다 ({program})");
+    bail!("executable not found ({program})");
 }

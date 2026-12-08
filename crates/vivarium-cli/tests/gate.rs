@@ -30,7 +30,7 @@ fn times_out_with_exit_75_queue_position_and_no_command_execution() {
                 "{}",
                 json!({
                     "jsonrpc":"2.0","id":request["id"],"result":{"status":status,"position":3,
-                    "stderr":"vivarium: 메모리 부족으로 대기 시간 초과. 같은 명령을 다시 실행하면 순번이 유지됩니다 (현재 3번째)."}
+                    "stderr":"vivarium: timed out waiting for memory. Run the same command again to keep your place in line (currently #3)."}
                 })
             )
             .unwrap();
@@ -46,6 +46,6 @@ fn times_out_with_exit_75_queue_position_and_no_command_execution() {
     daemon.join().unwrap();
     assert_eq!(output.status.code(), Some(75));
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("순번이 유지됩니다 (현재 3번째)"));
+    assert!(stderr.contains("keep your place in line (currently #3)"));
     assert!(!marker.exists());
 }

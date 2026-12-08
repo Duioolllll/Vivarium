@@ -39,7 +39,7 @@ pub enum Priority {
     Background,
 }
 
-/// Agent lifecycle states (design doc, "에이전트 상태 감지와 관측성").
+/// Agent lifecycle states (design doc, "agent state detection and observability").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AgentState {
     Queued,

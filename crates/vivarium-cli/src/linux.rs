@@ -11,7 +11,7 @@ pub struct Linux(LinuxPlatform);
 impl Linux {
     pub fn new(runtime: &Path) -> Result<Self> {
         Ok(Self(
-            LinuxPlatform::new(runtime.join("p")).context("Linux 플랫폼을 초기화할 수 없습니다")?,
+            LinuxPlatform::new(runtime.join("p")).context("cannot initialize the Linux platform")?,
         ))
     }
 }
@@ -119,9 +119,9 @@ pub fn doctor() -> Result<()> {
     };
     let tool = |available| {
         if available {
-            "사용 가능"
+            "available"
         } else {
-            "사용 불가"
+            "unavailable"
         }
     };
     let tmux = Command::new("tmux")
@@ -136,25 +136,25 @@ pub fn doctor() -> Result<()> {
             .is_ok_and(|output| output.status.success() && output.stdout == b"true\n");
     println!("cgroup v2               {}", tool(caps.cgroup2));
     println!(
-        "memory/pids/cpu/io 위임 {}/{}/{}/{}",
+        "delegated (mem/pids/cpu/io) {}/{}/{}/{}",
         caps.delegated_memory, caps.delegated_pids, caps.delegated_cpu, caps.delegated_io
     );
     println!("memory.reclaim          {}", tool(caps.memory_reclaim));
     println!("PSI                     {}", tool(caps.psi));
     println!("tmux                    {}", tool(tmux));
     println!("git                     {}", tool(git));
-    println!("현재 Git 작업 트리      {}", tool(repo));
+    println!("inside git repo         {}", tool(repo));
     println!(
-        "프로세스 제어           {}",
+        "process control         {}",
         if caps.delegated_memory {
             "cgroup v2"
         } else {
-            "프로세스 그룹"
+            "process groups"
         }
     );
     if let Ok(paths) = Paths::from_env() {
         println!(
-            "데몬 소켓               {}",
+            "daemon socket           {}",
             tool(std::os::unix::net::UnixStream::connect(paths.socket).is_ok())
         );
     }

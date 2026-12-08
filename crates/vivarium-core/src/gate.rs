@@ -48,7 +48,7 @@ impl GateTimeout {
             position,
             exit_code: EX_TEMPFAIL,
             stderr: format!(
-                "vivarium: 메모리 부족으로 대기 시간 초과. 같은 명령을 다시 실행하면 순번이 유지됩니다 (현재 {position}번째)."
+                "vivarium: timed out waiting for memory. Run the same command again to keep your place in line (currently #{position})."
             ),
         }
     }
@@ -421,7 +421,7 @@ mod tests {
             GateDecision::TimedOut(GateTimeout {
                 position: 3,
                 exit_code: 75,
-                stderr: "vivarium: 메모리 부족으로 대기 시간 초과. 같은 명령을 다시 실행하면 순번이 유지됩니다 (현재 3번째).".into(),
+                stderr: "vivarium: timed out waiting for memory. Run the same command again to keep your place in line (currently #3).".into(),
             }));
         assert_eq!(gate.queue_position(&c), Some(3));
         assert!(!gate.release(&mut admission, &c));

@@ -66,6 +66,8 @@ pub struct AdmissionConfig {
     pub estimate_gamma: f64,
     pub estimate_min_mb: u64,
     pub max_agents: usize,
+    /// Maximum jobs that can bypass a head blocked by memory. Zero disables backfill.
+    pub backfill_limit: usize,
     pub hard_limit_factor: f64,
 }
 
@@ -81,6 +83,7 @@ impl Default for AdmissionConfig {
             estimate_gamma: 1.0,
             estimate_min_mb: 0,
             max_agents: 8,
+            backfill_limit: 3,
             hard_limit_factor: 2.0,
         }
     }
@@ -437,6 +440,7 @@ mod tests {
         let config = Config::from_toml(None, None).unwrap();
         assert_eq!(config, Config::default());
         assert_eq!(config.admission.default_estimate_mb, 1500);
+        assert_eq!(config.admission.backfill_limit, 3);
         assert_eq!(config.pressure.memory.throttle_max_s, 5);
         assert_eq!(config.gate.build.max_wait_s, 90);
         assert_eq!(config.worktree.copy_untracked, [".env", ".env.local"]);
@@ -457,6 +461,7 @@ mod tests {
                 headroom_min_mb = 2000
                 estimate_quantile = 0.95
                 max_agents = 2
+                backfill_limit = 5
                 [gate.build]
                 tokens = "auto"
                 [agents.codex]
@@ -471,6 +476,7 @@ mod tests {
                 estimate_gamma = 1.2
                 estimate_min_mb = 1800
                 max_agents = 3
+                backfill_limit = 0
                 [pressure.memory]
                 psi_full_avg10 = 9
                 throttle_max_s = 8
@@ -492,6 +498,9 @@ mod tests {
         assert_eq!(config.admission.estimate_gamma, 1.2);
         assert_eq!(config.admission.estimate_min_mb, 1800);
         assert_eq!(config.admission.max_agents, 3);
+        assert_eq!(config.admission.backfill_limit, 0);
+        let serialized = toml::to_string(&config).unwrap();
+        assert_eq!(Config::from_toml(Some(&serialized), None).unwrap(), config);
         assert_eq!(config.pressure.memory.psi_full_avg10, 9.0);
         assert_eq!(config.pressure.memory.psi_some_avg10, 10.0);
         assert_eq!(config.pressure.memory.throttle_max_s, 8);
@@ -529,6 +538,7 @@ mod tests {
             "[admission]\nestimate_quantile = 0",
             "[admission]\nhard_limit_factor = 0.1",
             "[admission]\nmax_agents = 0",
+            "[admission]\nbackfill_limit = -1",
             "[admission]\nheadrom = 0.2",
             "[gate.build]\nmax_wait_s = -1",
             "[gate.build]\ntokens = 0",

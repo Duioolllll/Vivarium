@@ -192,8 +192,12 @@ pub struct MemoryDecision {
 
 impl MemoryDecision {
     pub fn fits(&self) -> bool {
+        self.fits_bytes(self.r_new_bytes)
+    }
+
+    fn fits_bytes(&self, bytes: u64) -> bool {
         self.a_bound != MemoryBound::Unavailable
-            && self.available_for_new_bytes >= i128::from(self.r_new_bytes)
+            && self.available_for_new_bytes >= i128::from(bytes)
     }
 }
 
@@ -206,6 +210,8 @@ pub struct Decision {
     pub active_agents: usize,
     pub max_agents: usize,
     pub queue_position: usize,
+    /// Number of times the head of the queue has been bypassed, including this decision.
+    pub backfill_count: usize,
     pub blocked: bool,
     pub reason: Reason,
 }
@@ -243,6 +249,7 @@ struct Reservation {
 pub struct Admission {
     config: AdmissionConfig,
     queue: Queue<Pending>,
+    backfills: BTreeMap<AgentId, usize>,
     agents: BTreeMap<AgentId, Reservation>,
     builds: BTreeMap<GateKey, Reservation>,
     lingering_builds: BTreeMap<String, Reservation>,
@@ -255,6 +262,7 @@ impl Admission {
         Self {
             config,
             queue: Queue::default(),
+            backfills: BTreeMap::new(),
             agents: BTreeMap::new(),
             builds: BTreeMap::new(),
             lingering_builds: BTreeMap::new(),
@@ -311,12 +319,23 @@ impl Admission {
                 evicted: false,
             },
         );
-        Ok(self.decide(&id, &sample.into()))
+        Ok(self
+            .decide(&sample.into(), Some(&id), |_| true)
+            .expect("the submitted job has a queue ticket"))
     }
 
     pub fn retry_next(&mut self, sample: impl Into<AdmissionSample>) -> Option<Decision> {
-        let id = self.queue.peek()?.job.id.clone();
-        Some(self.decide(&id, &sample.into()))
+        self.retry_next_eligible(sample, |_| true)
+    }
+
+    /// Retry the queue while excluding jobs that cannot begin launch yet.
+    /// An ineligible head pauses the retry because its only blocker must be memory.
+    pub fn retry_next_eligible(
+        &mut self,
+        sample: impl Into<AdmissionSample>,
+        eligible: impl Fn(&AgentId) -> bool,
+    ) -> Option<Decision> {
+        self.decide(&sample.into(), None, eligible)
     }
 
     pub fn has_queued(&self) -> bool {
@@ -338,6 +357,7 @@ impl Admission {
     }
 
     pub fn cancel(&mut self, id: &AgentId) -> bool {
+        self.backfills.remove(id);
         self.queue.remove(|pending| pending.job.id == *id).is_some()
     }
 
@@ -464,20 +484,21 @@ impl Admission {
         }
     }
 
-    fn decide(&mut self, id: &AgentId, sample: &AdmissionSample) -> Decision {
-        let (index, pending) = self
-            .queue
-            .iter()
-            .enumerate()
-            .find(|(_, pending)| pending.job.id == *id)
-            .expect("the job has a queue ticket");
-        let queue_position = index + 1;
-        let memory = self.check_memory(sample, pending.job.expected_peak_bytes);
-        let memory_max_bytes = self.config.memory_max_bytes(memory.r_new_bytes);
+    fn decide(
+        &mut self,
+        sample: &AdmissionSample,
+        requested: Option<&AgentId>,
+        eligible: impl Fn(&AgentId) -> bool,
+    ) -> Option<Decision> {
+        let head = self.queue.peek()?;
+        let head_id = &head.job.id;
+        if !eligible(head_id) {
+            return None;
+        }
+        let mut backfill_count = self.backfills.get(head_id).copied().unwrap_or_default();
+        let mut memory = self.check_memory(sample, head.job.expected_peak_bytes);
         let active_agents = self.agents.len();
-        let reason = if queue_position != 1 {
-            Reason::QueueOrder
-        } else if active_agents >= self.config.max_agents {
+        let head_reason = if active_agents >= self.config.max_agents {
             Reason::MaxAgents
         } else if self.blocked {
             Reason::Pressure
@@ -486,25 +507,57 @@ impl Admission {
         } else {
             Reason::Admitted
         };
+        let backfill = if head_reason == Reason::Memory
+            && backfill_count < self.config.backfill_limit
+            && memory.fits_bytes(0)
+        {
+            self.queue.iter().enumerate().skip(1).find(|(_, pending)| {
+                memory.fits_bytes(self.estimate(pending.job.expected_peak_bytes))
+                    && eligible(&pending.job.id)
+            })
+        } else {
+            None
+        };
+        let (index, pending) = if let Some(id) = requested {
+            self.queue
+                .iter()
+                .enumerate()
+                .find(|(_, pending)| pending.job.id == *id)
+                .expect("the job has a queue ticket")
+        } else {
+            backfill.unwrap_or((0, head))
+        };
+        let reason = if index == 0 {
+            head_reason
+        } else if backfill.is_some_and(|(position, _)| position == index) {
+            backfill_count += 1;
+            self.backfills.insert(head_id.clone(), backfill_count);
+            Reason::Admitted
+        } else {
+            Reason::QueueOrder
+        };
+        memory.r_new_bytes = self.estimate(pending.job.expected_peak_bytes);
         let decision = Decision {
-            id: id.clone(),
+            id: pending.job.id.clone(),
             priority: pending.job.priority,
+            memory_max_bytes: self.config.memory_max_bytes(memory.r_new_bytes),
             memory,
-            memory_max_bytes,
             active_agents,
             max_agents: self.config.max_agents,
-            queue_position,
+            queue_position: index + 1,
+            backfill_count,
             blocked: self.blocked,
             reason,
         };
         if decision.admitted() {
             let job = self
                 .queue
-                .pop()
-                .expect("the admitted job is at the front")
+                .remove(|pending| pending.job.id == decision.id)
+                .expect("the admitted job has a queue ticket")
                 .job;
+            self.backfills.remove(&decision.id);
             self.agents.insert(
-                id.clone(),
+                decision.id.clone(),
                 Reservation {
                     expected_peak: decision.memory.r_new_bytes,
                     usage: None,
@@ -512,7 +565,7 @@ impl Admission {
                 },
             );
         }
-        decision
+        Some(decision)
     }
 
     fn ensure_new(&self, id: &AgentId) -> Result<(), AdmissionError> {
@@ -802,6 +855,123 @@ mod tests {
             assert!(next.admitted());
         }
         assert!(admission.retry_next(roomy).is_none());
+    }
+
+    #[test]
+    fn backfill_stops_at_the_heads_limit_and_resets_after_admission() {
+        let mut admission = Admission::new(AdmissionConfig::default());
+        let limited = host(100, 40);
+        let head = job("head", Interactive, Some(50));
+        assert_eq!(
+            admission.submit(head.clone(), limited).unwrap().reason,
+            Reason::Memory
+        );
+        for count in 1..=3 {
+            let small = job(count, Background, Some(25));
+            let decision = admission.submit(small.clone(), limited).unwrap();
+            assert!(decision.admitted());
+            assert_eq!(decision.memory.available_for_new_bytes, 25);
+            assert_eq!(decision.queue_position, 2);
+            assert_eq!(decision.backfill_count, count);
+            assert!(admission.finish(&small.id));
+        }
+
+        let next_head = job("next head", Background, Some(50));
+        let next = job("next", Background, Some(25));
+        for job in [next_head.clone(), next.clone()] {
+            let decision = admission.submit(job, limited).unwrap();
+            assert_eq!(decision.reason, Reason::QueueOrder);
+            assert_eq!(decision.backfill_count, 3);
+        }
+        assert_eq!(admission.retry_next(limited).unwrap().id, head.id);
+        assert!(admission.retry_next(host(100, 65)).unwrap().admitted());
+        assert!(admission.finish(&head.id));
+        let decision = admission.retry_next(limited).unwrap();
+        assert_eq!(decision.id, next.id);
+        assert!(decision.admitted());
+        assert_eq!(decision.backfill_count, 1);
+        assert_eq!(admission.queue_position(&next_head.id), Some(1));
+    }
+
+    #[test]
+    fn backfill_respects_fifo_when_disabled_or_the_head_hits_a_global_limit() {
+        for (config, blocked, head_reason) in [
+            (
+                AdmissionConfig {
+                    backfill_limit: 0,
+                    ..AdmissionConfig::default()
+                },
+                false,
+                Reason::Memory,
+            ),
+            (
+                AdmissionConfig {
+                    max_agents: 1,
+                    ..AdmissionConfig::default()
+                },
+                false,
+                Reason::MaxAgents,
+            ),
+            (AdmissionConfig::default(), true, Reason::Pressure),
+        ] {
+            let mut admission = Admission::new(config);
+            admission.set_blocked(blocked);
+            admission
+                .recover(job("active", Background, Some(1)), Metric::Value(1))
+                .unwrap();
+            let limited = host(100, 40);
+            let head = job("head", Interactive, Some(50));
+            assert_eq!(
+                admission.submit(head.clone(), limited).unwrap().reason,
+                head_reason
+            );
+            let decision = admission
+                .submit(job("small", Background, Some(25)), limited)
+                .unwrap();
+            assert!(decision.memory.fits());
+            assert_eq!(decision.reason, Reason::QueueOrder);
+            assert_eq!(decision.backfill_count, 0);
+            let decision = admission.retry_next(limited).unwrap();
+            assert_eq!(decision.id, head.id);
+            assert_eq!(decision.reason, head_reason);
+        }
+    }
+
+    #[test]
+    fn retry_backfills_in_queue_order_and_skips_jobs_already_in_flight() {
+        let mut admission = Admission::new(AdmissionConfig::default());
+        for (id, priority, bytes) in [
+            ("head", Interactive, 50),
+            ("restoring", Interactive, 1),
+            ("interactive first", Interactive, 2),
+            ("interactive second", Interactive, 3),
+            ("background", Background, 4),
+        ] {
+            assert!(!admission
+                .submit(job(id, priority, Some(bytes)), host(100, 15))
+                .unwrap()
+                .admitted());
+        }
+
+        let limited = host(100, 40);
+        let newcomer = admission
+            .submit(job("new", Interactive, Some(5)), limited)
+            .unwrap();
+        assert_eq!(newcomer.reason, Reason::QueueOrder);
+        assert!(admission
+            .retry_next_eligible(limited, |id| id.0 != "head")
+            .is_none());
+        for (index, id) in ["interactive first", "interactive second", "new"]
+            .into_iter()
+            .enumerate()
+        {
+            let decision = admission
+                .retry_next_eligible(limited, |id| id.0 != "restoring")
+                .unwrap();
+            assert_eq!(decision.id.0, id);
+            assert!(decision.admitted());
+            assert_eq!(decision.backfill_count, index + 1);
+        }
     }
 
     #[test]

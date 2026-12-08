@@ -31,23 +31,32 @@ pub fn create(
     let base = text(git(&root).args(["rev-parse", "--verify", "HEAD^{commit}"]))?;
     let branch = format!("vivarium/{agent}");
     let branch_ref = format!("refs/heads/{branch}");
-    let common =
-        output_path(git(&root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?;
+    let common = git_common_dir(&root)?;
     let _guard = lock(&common.join("vivarium-worktrees.lock"))?;
     let status = run_bounded(
         git(&root).args(["show-ref", "--verify", "--quiet", &branch_ref]),
         GIT_METADATA_TIMEOUT,
     )?
     .status;
-    match status.code() {
-        Some(1) => {}
-        Some(0) => return Err(other(format!("branch {branch} already exists"))),
+    let existing_branch = match status.code() {
+        Some(1) => false,
+        Some(0) => true,
         _ => return Err(other(format!("could not check branch {branch}: {status}"))),
-    }
-    let paths = listed_untracked(&root, copy_untracked)?;
+    };
     let parent = ensure_dirs(&root, Path::new(".vivarium/worktrees"))?;
     let path = parent.join(&agent.0);
+    let registered = existing_branch && worktree_registered(&root, &path, &branch_ref)?;
     match fs::symlink_metadata(&path) {
+        Ok(meta) if registered && meta.is_dir() => {
+            let managed = Managed::open(&path, agent)?;
+            if managed.path == path && git_common_dir(&path)? == common {
+                return Ok(path);
+            }
+            return Err(other(format!(
+                "worktree identity mismatch at {}",
+                path.display()
+            )));
+        }
         Ok(_) => {
             return Err(other(format!(
                 "worktree already exists at {}",
@@ -57,34 +66,70 @@ pub fn create(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(io_error(&path, err)),
     }
-    checked_worktree(
-        git(&root)
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "worktree",
-                "add",
-                "-b",
-                &branch,
-                "--",
-            ])
-            .arg(&path)
-            .arg(&base),
-    )?;
+    let paths = listed_untracked(&root, copy_untracked)?;
+    let mut add = git(&root);
+    add.args(["-c", "core.hooksPath=/dev/null", "worktree", "add"]);
+    if existing_branch {
+        if text(git(&root).args(["rev-parse", "--verify", &branch_ref]))? != base {
+            return Err(other(format!(
+                "branch {branch} differs from the repository base {base}"
+            )));
+        }
+        add.arg("--").arg(&path).arg(&branch);
+    } else {
+        add.args(["-b", &branch, "--"]).arg(&path).arg(&base);
+    }
+    checked_worktree(&mut add)?;
     if let Err(error) = paths
         .iter()
         .try_for_each(|rel| copy_file(&root, &path, rel))
     {
-        checked_worktree(
-            git(&root)
-                .args(["worktree", "remove", "--force", "--"])
-                .arg(&path),
-        )
-        .and_then(|_| checked_worktree(git(&root).args(["update-ref", "-d", &branch_ref, &base])))
-        .map_err(|cleanup| other(format!("{error}; worktree cleanup failed: {cleanup}")))?;
+        if !existing_branch {
+            checked_worktree(
+                git(&root)
+                    .args(["worktree", "remove", "--force", "--"])
+                    .arg(&path),
+            )
+            .and_then(|_| {
+                checked_worktree(git(&root).args(["update-ref", "-d", &branch_ref, &base]))
+            })
+            .map_err(|cleanup| other(format!("{error}; worktree cleanup failed: {cleanup}")))?;
+        }
         return Err(error);
     }
     Ok(path)
+}
+
+fn git_common_dir(root: &Path) -> Result<PathBuf, PlatformError> {
+    output_path(git(root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))
+}
+
+fn worktree_registered(root: &Path, path: &Path, branch: &str) -> Result<bool, PlatformError> {
+    let output = checked(
+        git(root).args(["worktree", "list", "--porcelain", "-z"]),
+        GIT_METADATA_TIMEOUT,
+    )?;
+    let fields: Vec<_> = output.stdout.split(|&byte| byte == 0).collect();
+    let expected_path = path.as_os_str().as_bytes();
+    let expected_branch = format!("branch {branch}");
+    let mut found = false;
+    for entry in fields.split(|field| field.is_empty()) {
+        let at_path = entry
+            .first()
+            .and_then(|line| line.strip_prefix(b"worktree "))
+            == Some(expected_path);
+        let on_branch = entry.contains(&expected_branch.as_bytes());
+        if at_path || on_branch {
+            if !at_path || !on_branch || found {
+                return Err(other(format!(
+                    "branch {branch} and worktree {} have conflicting Git registrations",
+                    path.display()
+                )));
+            }
+            found = true;
+        }
+    }
+    Ok(found)
 }
 
 /// Save the working files, the staged tree and listed untracked files. Returns

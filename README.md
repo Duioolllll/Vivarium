@@ -1,58 +1,59 @@
-# Vivarium
+<h1 align="center">Vivarium</h1>
 
-**AI coding agents share your machine without exhausting it.**
+<p align="center"><b>Run more AI coding agents on one machine, without the freezes.</b></p>
 
-Model inference runs in the cloud, but builds, dependency installs, tests and dev servers run on your laptop. Start more than three coding agents on a 16GB machine and you get OOM kills and frozen desktops. Vivarium is a resource-aware runtime that sits underneath your agents and decides who runs, who waits, who gets throttled and who gets evicted, so the machine stays responsive.
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#faq">FAQ</a>
+</p>
 
-It works without the agents' cooperation: no MCP server, no prompt instructions. It owns the whole agent process tree, from launch to termination, and keeps your work when it has to stop something.
+---
 
-> **Status: v0.1 pre-release.** Linux and WSL2 only. Tested on WSL2 (kernel 6.18, tmux 3.6, systemd user manager). The head-to-head benchmark against other schedulers has not been run yet; see [Roadmap](#roadmap).
+Coding agents think in the cloud, but they build, install and test on your laptop. Run a few at once and memory runs out: the OOM killer takes a random process, or the whole desktop stalls.
 
-## What it does
-
-- **Admission control.** A new agent starts only if the memory it is expected to need fits:
-
-  ```
-  A - H - \sum_{i=1}^{n} \max(0,\ R_i - U_i) \ge R_{new}
-  ```
-
-  `A` is `MemAvailable`, `H` a protected headroom (15% of RAM by default), `R_i` the expected peak of running agent *i* (p90 of its history, 1.5GB if unknown), `U_i` its current usage. Decisions are serialized and an admitted job is reserved immediately, so a burst of requests cannot all slip through. Everything else waits in a queue, interactive sessions first.
-- **Per-agent cgroups.** Each agent gets its own cgroup v2 scope, tmux session and git worktree. A hard `memory.max` (2× the estimate) keeps a runaway agent's OOM inside its own cgroup instead of taking down the host.
-- **Build gate.** Heavy commands (`npm install`, `* build`, `* test`, `cargo *`) go through a PATH shim and need a concurrency token plus an admission check. There is no fail-open: on timeout the command exits with 75 (`EX_TEMPFAIL`) and a retry keeps its place in line.
-- **Pressure response by type.** Memory pressure: block new work → cap `memory.high` near current usage (reclaim only when swap has room) → evict. CPU pressure: lower `cpu.weight` → `cpu.max` → freeze child processes (never the agent's main process while it is streaming). Memory pressure never uses freeze, because a frozen process keeps its memory.
-- **Eviction without losing work.** Before an agent is stopped, Vivarium snapshots its worktree to `refs/vivarium/<id>/cp-<n>` without touching your branch history or working tree. The evicted job goes back to the queue and restarts when the same admission check passes.
-- **Ownership you can trust.** Vivarium only controls a process when three records agree: its own SQLite record, the tmux session metadata, and `/proc` (start time, cgroup, ancestry). Anything else is measured, never signalled. Stopping an agent leaves zero descendants, including double-forked `setsid` grandchildren. After a daemon crash, agents are re-identified the same way before anything is touched.
-
-## Why another scheduler?
-
-Several tools already queue or limit agent workloads. Vivarium's bet is depth of control at the agent level:
-
-| | Unit of control | Needs agent cooperation | Queue + eviction |
-|---|---|---|---|
-| Command queues (aq, qex) | a submitted command | yes | queue |
-| Agent Guard | process caught by a connector | no | not documented |
-| FIREFIGHTER | delegated heavy job | yes | pause or requeue |
-| Rota | resource request | yes | queue |
-| **Vivarium** | **the whole agent process tree** | **no** | **yes, with worktree snapshots** |
-
-These are claims from each project's README (checked 2026-12-07), not measurements. The benchmark below is how we intend to back ours up.
-
-## Requirements
-
-- Linux or WSL2 with cgroup v2 and a systemd user manager (on WSL2, `[boot] systemd=true` in `/etc/wsl.conf`)
-- tmux and git
-- Rust 1.80+ to build
-
-Without cgroup delegation Vivarium falls back to process groups and `/proc` accounting, and `vivarium doctor` says so. Metrics it cannot read are shown as unavailable, never as 0.
-
-## Install
+Vivarium is a small daemon that runs your agents for you. It starts an agent only when there is room for it, holds heavy builds in line, slows down or stops background agents when memory gets tight, and saves their work before it stops anything. Your agents do not need to know it exists.
 
 ```sh
-cargo install --path crates/vivarium-cli
-vivarium doctor
+vivarium run codex                     # starts now, or waits for room
+vivarium run codex --prio background   # yields to the sessions you're watching
+vivarium top                           # who is running, how much they use, why something stopped
 ```
 
-Example on WSL2:
+## Why Vivarium
+
+- **No agent changes.** No MCP server, no prompt instructions, no wrapper scripts to remember. Vivarium launches the agent and controls its whole process tree.
+- **Your desktop stays usable.** New agents and heavy builds wait for memory instead of piling on. Interactive sessions always go first.
+- **Nothing is lost when something has to stop.** Before an agent is stopped for memory, its worktree is snapshotted. It goes back to the queue and resumes when there is room again.
+- **It only touches what it started.** A process is controlled only when three independent records agree it belongs to Vivarium. Everything else is left alone.
+- **Clean stops.** Stopping an agent leaves no stray processes behind, including ones that tried to detach.
+
+## Quick start
+
+**Requirements:** Linux or WSL2 with cgroup v2 and a systemd user session, tmux, git, and Rust 1.80+ to build.
+
+On WSL2, make sure systemd is on: `/etc/wsl.conf` should contain
+
+```ini
+[boot]
+systemd=true
+```
+
+**1. Install**
+
+```sh
+git clone https://github.com/Duioolllll/Vivarium.git
+cd Vivarium
+cargo install --path crates/vivarium-cli
+```
+
+**2. Check your machine**
+
+```sh
+vivarium doctor
+```
 
 ```
 cgroup v2               available
@@ -66,9 +67,9 @@ process control         cgroup v2
 daemon socket           available
 ```
 
-WSL2 does not delegate the io controller, so disk I/O pressure is handled by shrinking the build gate instead of `io.weight`.
+If cgroup delegation is missing, Vivarium falls back to process groups and tells you so here. Values it cannot measure are shown as unavailable, never as 0.
 
-Run the daemon at login:
+**3. Start the daemon at login**
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -77,64 +78,140 @@ systemctl --user daemon-reload
 systemctl --user enable --now vivarium.service
 ```
 
-## Usage
+**4. Run an agent**
 
 ```sh
-cd your-repo
-vivarium run codex                      # interactive by default
-vivarium run codex --prio background
-vivarium ls
-vivarium top                            # state, memory, CPU, pressure, why it stopped
-vivarium attach <id>
-vivarium stop <id>
-vivarium resume <id>                    # restart on the current worktree
-vivarium restore <id> --cp <n>          # archive current state, then roll back
-vivarium events --follow                # JSONL for other orchestrators
+cd ~/code/my-app
+vivarium run codex
+vivarium attach <id>       # Ctrl-b d to detach
 ```
 
-Events look like this:
+Each agent works in its own git worktree at `.vivarium/worktrees/<id>` on branch `vivarium/<id>`, so parallel agents never write over each other or over your checkout.
 
-```json
-{"ts":"2026-12-07T10:52:03+09:00","agent":"a3f2","type":"state","from":"Running","to":"Evicted","reason":"memory_psi_full","mem_mb":2140,"snapshot":"cp-1"}
+## How it works
+
+### Admission: start only what fits
+
+A new agent starts only when its expected memory fits:
+
+```
+A - H - \sum_{i=1}^{n} \max(0,\ R_i - U_i) \ge R_{new}
 ```
 
-Other tools can drive Vivarium over the same Unix socket (`$XDG_RUNTIME_DIR/vivarium.sock`, newline-delimited JSON-RPC 2.0). Full command reference: [crates/vivarium-cli/README.md](crates/vivarium-cli/README.md).
+| | Meaning | Source |
+|---|---|---|
+| `A` | memory available now | `MemAvailable` |
+| `H` | headroom kept free for you | 15% of RAM by default |
+| `R_i` | expected peak of running agent *i* | p90 of past runs, 1.5GB if unknown |
+| `U_i` | what agent *i* uses now | its cgroup's `memory.current` |
+| `R_new` | expected peak of the new agent | p90 of past runs |
+
+Counting only what running agents *will still* use avoids double-counting memory they already hold. Decisions happen one at a time and an admitted agent is reserved immediately, so a burst of requests cannot all slip through at once. Everything else waits in a queue, interactive before background.
+
+On a 16GB machine with 4GB used by the OS and 2.5GB expected per agent, 9.6GB is available to agents: three of six requests start right away and three wait.
+
+Each agent also gets a hard memory cap (2× its estimate), so a runaway agent hits its own limit instead of taking the machine down with it.
+
+### Build gate: heavy commands take turns
+
+`npm install`, `pnpm install`, `* build`, `* test` and `cargo *` are routed through a small shim. They run once a build slot (by default a quarter of your cores) and memory are free.
+
+The gate never gives up and runs anyway: that is how a crowd of waiting builds turns into a crash. If a build waits longer than 90 seconds it exits with code 75 and a clear message:
+
+```
+vivarium: timed out waiting for memory. Run the same command again to keep your place in line (currently #3).
+```
+
+Running the same command in the same worktree again keeps its place in line.
+
+### Under pressure: the right tool for each resource
+
+| Pressure | What Vivarium does, in order |
+|---|---|
+| Memory | stop admitting new work → cap background agents near their current usage (and reclaim to swap if there is room) → evict |
+| CPU | lower background priority → set a CPU quota → pause background build processes |
+| Disk I/O | lower I/O weight where supported, otherwise fewer build slots |
+| Swap growth | stop admitting new work, then treat it as memory pressure |
+
+Memory pressure is never handled by pausing: a paused process keeps all its memory. Pausing is used only for CPU, and only on build and test processes, never on an agent that is streaming a model response.
+
+When eviction is needed, idle background agents go first, then the largest ones. Interactive sessions go last.
+
+### Snapshots: what comes back
+
+Before eviction, the agent's worktree is saved as a commit object under `refs/vivarium/<id>/cp-<n>`. Your branches, history and working tree are not touched.
+
+| Restored | Not restored |
+|---|---|
+| Tracked files, and untracked files you list in `copy_untracked` | The model's conversation state, running tests, background processes, database changes, external API calls |
+
+`vivarium resume` continues on the current files. Files are only rolled back when you ask for it with `vivarium restore <id> --cp <n>`, and even then the current state is saved first.
+
+### Ownership: three records must agree
+
+Vivarium acts on a process only when its own database record, the tmux session metadata, and `/proc` (start time, cgroup, parent chain) all match. If any of them disagree, for example because a PID was reused, the process is measured but never signalled. After a daemon restart, every agent is re-checked this way before anything is touched.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `vivarium run <agent> [--prio interactive\|background]` | Start an agent in the current repo, or queue it |
+| `vivarium ls` | List agents with state, priority and reason |
+| `vivarium top` | Live view: state, memory, CPU, pressure, why it stopped |
+| `vivarium attach <id>` | Open the agent's terminal |
+| `vivarium stop <id>` | Stop an agent and everything it started |
+| `vivarium resume <id>` | Start it again on its current files |
+| `vivarium restore <id> --cp <n>` | Save the current state, then roll back to snapshot `n` |
+| `vivarium gate --class build -- <cmd>` | Run a command through the build gate (used by the shims) |
+| `vivarium event <type>` | Report agent state from a hook |
+| `vivarium events --follow` | Stream events as JSONL |
+| `vivarium doctor` | Check what this machine supports |
+| `vivarium daemon` | Run the daemon in the foreground |
+
+### Agent states
+
+| State | Meaning |
+|---|---|
+| `Queued` | Waiting for memory |
+| `Running` | Working |
+| `Gated` | Waiting for a build slot |
+| `WaitingInput` | Needs you |
+| `Idle` | Finished its turn |
+| `Throttled` | Slowed down under pressure |
+| `Evicted` | Stopped for memory, snapshot saved, back in the queue |
+| `Error` | Exited with an error |
+| `Done` | Finished; worktree kept |
 
 ### Supported agents
 
-- **Codex**: state from its `notify` hook, written to worktree-local config only. Your provider config is never changed.
-- **OpenCode**: add to `.vivarium/vivarium.toml`:
-
-  ```toml
-  [agents.opencode]
-  cmd = "opencode"
-  ```
-
-Claude Code and Gemini CLI are planned after their hook surfaces are mapped.
+| Agent | Status |
+|---|---|
+| Codex | Supported. State comes from its `notify` hook, set in the worktree only; your Codex config is never modified |
+| OpenCode | Supported. Add `[agents.opencode]` with `cmd = "opencode"` to your config |
+| Claude Code, Gemini CLI | Planned |
 
 ## Configuration
 
-`~/.config/vivarium/vivarium.toml`, overridden per repo by `.vivarium/vivarium.toml`:
+Global settings live in `~/.config/vivarium/vivarium.toml`. A repo can override them in `.vivarium/vivarium.toml`.
 
 ```toml
 [admission]
-headroom = 0.15              # H: share of RAM always kept free
-default_estimate_mb = 1500   # R when there is no history
+headroom = 0.15              # share of RAM always kept free for you
+default_estimate_mb = 1500   # estimate for an agent with no history
 max_agents = 8
-hard_limit_factor = 2.0      # memory.max = R x 2
+hard_limit_factor = 2.0      # memory cap = estimate x 2
 
 [pressure.memory]
-psi_some_avg10 = 10          # block new runs
+psi_some_avg10 = 10          # stop admitting new work
 psi_full_avg10 = 5           # start evicting
 
 [pressure.cpu]
-psi_some_avg10 = 40          # freeze child processes
+psi_some_avg10 = 40          # pause background builds
 thaw_after_s = 30
 
 [gate.build]
-tokens = "auto"              # max(1, cores/4)
+tokens = "auto"              # max(1, cores / 4)
 max_wait_s = 90
-fail_open = false            # true is rejected
 match = ["npm install", "pnpm install", "* build", "* test", "cargo *"]
 
 [external.docker]
@@ -149,48 +226,53 @@ hooks = "codex-notify"
 copy_untracked = [".env", ".env.local"]
 ```
 
-## What a snapshot can and cannot bring back
+`fail_open = true` in `[gate.build]` is rejected on purpose.
 
-| Restored | Not restored |
-|---|---|
-| Tracked files, and untracked files listed in `copy_untracked` | The model session, running tests, background processes, database changes, external API side effects |
+## Integrations
 
-`resume` never rewinds your files. Rolling back only happens when you run `restore` with an explicit `--cp`.
-
-## How it was validated
-
-Every enforcement mechanism was measured on WSL2 before it was built into the Rust runtime (S3 experiments in [`spike/s3`](spike/s3), results in [`docs/spike-results/003-ownership-resource.md`](docs/spike-results/003-ownership-resource.md)):
-
-| Mechanism | Measured |
-|---|---|
-| Freeze a 96MiB process | memory stays 99MiB → 99MiB, which is why memory pressure never freezes |
-| `memory.reclaim` 32M | 32MiB moved to swap; with swap disabled, `EAGAIN` and 0 freed |
-| `memory.high` | growth capped at ~160MiB, but allocation slows only 2–6% |
-| Eviction via `cgroup.kill` | 158–160MiB released in ~100ms |
-| OOM in a 64MiB cgroup | contained (`oom_kill` ≥ 1), host and probe keep running |
-| Stop an agent tree with an escaped `setsid` grandchild | 0 descendants left |
-| Mismatched ownership (stale start time, wrong token, wrong cgroup) | 0 signals sent |
-| Daemon `kill -9` and restart | agents re-identified, then stopped with 0 left |
-
-The Rust workspace: `cargo test --workspace` (59 tests), `cargo clippy --workspace --all-targets -- -D warnings`, and five integration tests that run against real cgroups:
+Anything can drive Vivarium over its local socket at `$XDG_RUNTIME_DIR/vivarium.sock` (newline-delimited JSON-RPC 2.0), or follow its event stream:
 
 ```sh
-cargo test -p vivarium-sys --test platform -- --ignored
+vivarium events --follow
 ```
 
-## Roadmap
+```json
+{"ts":"2026-12-07T10:52:03+09:00","agent":"a3f2","type":"state","from":"Running","to":"Evicted","reason":"memory_psi_full","mem_mb":2140,"snapshot":"cp-1"}
+```
 
-- **v0.1** (this release): Linux/WSL2, Codex and OpenCode, admission, build gate, pressure response, eviction with snapshots, `top`, event API.
-- **Benchmark**: six agents doing install → feature → test on a mid-size Next.js monorepo, on 16GB Linux and 16GB WSL2, against unlimited agents, a fixed limit of 2, qex, aq and FIREFIGHTER. Pass bar: zero host OOMs, zero lost work, zero leftover descendants, daemon under 50MB and 1% CPU.
-- **v0.2**: macOS (pressure-level admission; weaker enforcement, documented as such), checkpoint after every agent turn, `adopt` for already-running processes, orchestrator integrations.
-- **v0.3**: file-based handoff between agents, team server.
+## FAQ
 
-Known gaps in v0.1: idle dev server detection is not implemented yet, so memory response goes straight from throttling to eviction; the 16GB benchmark has not been run (development VM has ~7.6GiB).
+**Does it work on macOS or Windows?**
+Not yet. Linux and WSL2 today. macOS is planned with weaker enforcement, since it has no cgroups.
 
-## Design
+**Does it control Docker containers?**
+No. Containers belong to the Docker daemon, not to your agent. Vivarium reserves memory for Docker commands so admission accounts for them, but it does not limit the containers themselves.
 
-The full design (Korean): [docs/design/vivarium-resource-scheduler.md](docs/design/vivarium-resource-scheduler.md).
+**Will an agent fail when a build is told to wait?**
+The gate exits with 75 (`EX_TEMPFAIL`) and a message telling the agent to retry. Retrying keeps its place in line.
 
-## License
+**What happens if the daemon crashes?**
+Agents keep running. When the daemon comes back it re-verifies each one before taking control again.
 
-Apache-2.0 (proposed; final choice pending, see the design doc's open questions).
+**Can I see why an agent was stopped?**
+Yes. `vivarium top` and `vivarium ls` show the reason, and every state change is in `vivarium events`.
+
+## Contributing
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test -p vivarium-sys --test platform -- --ignored   # real cgroups; needs a systemd user session
+```
+
+The workspace has four crates: `vivarium-core` (scheduling logic, no I/O), `vivarium-sys` (Linux platform layer), `vivarium-daemon` (socket API, SQLite, scheduler loop) and `vivarium-cli` (the `vivarium` binary). The design document is in [`docs/design`](docs/design/vivarium-resource-scheduler.md) (Korean).
+
+---
+
+## Notice
+
+- **Pre-release.** Vivarium is at v0.1 pre-release. Commands, configuration and the socket API may change before 1.0. Do not rely on it as the only safeguard for work you cannot afford to lose; commit your work as usual.
+- **Platform coverage.** Tested on WSL2 (kernel 6.18, tmux 3.6, systemd user session). Other Linux distributions are expected to work but have not been tested yet. On WSL2 the I/O controller is not delegated, so disk pressure is handled with fewer build slots only, and memory pressure on the Windows host side is not visible.
+- **Benchmarks pending.** Each control mechanism was measured on its own ([results](docs/spike-results/003-ownership-resource.md)), but the end-to-end benchmark (six agents on a 16GB machine, compared with other schedulers) has not been published yet. Treat performance claims as design goals until then.
+- **Known gaps.** Desktop notifications for `WaitingInput` are not implemented yet. Idle dev server detection is not implemented, so memory response goes from throttling straight to eviction. Docker memory is reserved only while the `docker` command itself is running.
+- **License.** The project is intended to be released under Apache-2.0. The final license has not been confirmed yet; until a `LICENSE` file is added, no license is granted.

@@ -294,6 +294,10 @@ impl LinuxPlatform {
                     scope.agent_inode.unwrap_or(scope.inode),
                 )
             }),
+            limit_group: slot
+                .scope
+                .as_ref()
+                .map(|scope| (scope.group.clone(), scope.inode)),
             worktree,
             argv: argv.to_owned(),
             path,
@@ -889,10 +893,24 @@ impl Platform for LinuxPlatform {
         let scope = slot.scope?;
         // The hard limit is set on this dedicated workload cgroup. Its
         // hierarchical events include the pane and other workload children.
-        let group = cgroup::Dir::open(&scope.group, scope.inode).ok()?;
-        let path = group.path();
-        let text = cgroup::read(&path.join("memory.events")).ok()?;
-        let max = cgroup::read(&path.join("memory.max")).ok()?;
+        let live = cgroup::Dir::open(&scope.group, scope.inode)
+            .ok()
+            .and_then(|group| {
+                let path = group.path();
+                Some((
+                    cgroup::read(&path.join("memory.events")).ok()?,
+                    cgroup::read(&path.join("memory.max")).ok()?,
+                ))
+            });
+        // Once the scope is collected, fall back to the pane's exit snapshot.
+        let (text, max) = match live {
+            Some(read) => read,
+            None => {
+                let exit =
+                    crate::read_json::<tmux::ExitMemory>(&dir.join(tmux::EXIT_MEMORY)).ok()?;
+                (exit.events, exit.max)
+            }
+        };
         Some(MemoryEvents {
             max: procfs::keyed_u64(&text, "max")?,
             oom: procfs::keyed_u64(&text, "oom")?,

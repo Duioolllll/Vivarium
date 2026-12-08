@@ -1,0 +1,179 @@
+use std::fs::{self, DirBuilder};
+use std::io::Write;
+use std::os::unix::fs::{symlink, DirBuilderExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use vivarium_core::AgentId;
+use vivarium_sys::worktree;
+
+struct Repo(PathBuf);
+
+impl Repo {
+    fn new() -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vsy-git-{}-{now}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let repo = Self(dir);
+        let path = &repo.0;
+        git(path, &["init", "-b", "primary"], None);
+        let tracked = git(path, &["hash-object", "-w", "--stdin"], Some(b"base\n"));
+        let ignore = git(
+            path,
+            &["hash-object", "-w", "--stdin"],
+            Some(b".env\n.vivarium/\n"),
+        );
+        let tree = format!("100644 blob {ignore}\t.gitignore\n100644 blob {tracked}\ttracked\n");
+        let tree = git(path, &["mktree"], Some(tree.as_bytes()));
+        let commit = git(path, &["commit-tree", &tree, "-m", "fixture"], None);
+        git(path, &["update-ref", "HEAD", &commit], None);
+        git(path, &["read-tree", "-u", "--reset", "HEAD"], None);
+        repo
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn git(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> String {
+    let mut command = Command::new("git");
+    command
+        .current_dir(cwd)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.test");
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command.spawn().unwrap();
+    if let Some(input) = input {
+        child.stdin.take().unwrap().write_all(input).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn checkpoint_preserves_staged_and_untracked_files_and_restore_snapshots_first() {
+    let repo = Repo::new();
+    let root = &repo.0;
+    let original_head = git(root, &["rev-parse", "HEAD"], None);
+    let index = fs::read(root.join(".git/index")).unwrap();
+    fs::write(root.join("tracked"), "user working edit\n").unwrap();
+    fs::write(root.join(".env"), "user env\n").unwrap();
+    fs::write(root.join("unselected"), "user scratch\n").unwrap();
+    fs::create_dir(root.join("config")).unwrap();
+    fs::write(root.join("config/with space"), "included\n").unwrap();
+    symlink("with space", root.join("config/link")).unwrap();
+
+    let agent = AgentId("checkpoints".into());
+    let listed = vec![".env".into(), "config".into()];
+    let path = worktree::create(root, &agent, &listed).unwrap();
+    assert_eq!(path, root.join(".vivarium/worktrees/checkpoints"));
+    assert_eq!(fs::read_to_string(path.join("tracked")).unwrap(), "base\n");
+    assert_eq!(fs::read_to_string(path.join(".env")).unwrap(), "user env\n");
+    assert_eq!(
+        fs::read_link(path.join("config/link")).unwrap(),
+        Path::new("with space")
+    );
+    assert!(!path.join("unselected").exists());
+
+    fs::write(path.join("tracked"), "staged state\n").unwrap();
+    git(&path, &["update-index", "--", "tracked"], None);
+    fs::write(path.join("tracked"), "unstaged state\n").unwrap();
+    let agent_index = git(
+        &path,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        None,
+    );
+    let staged_index = fs::read(&agent_index).unwrap();
+    fs::write(path.join(".env"), "agent env one\n").unwrap();
+    assert_eq!(worktree::snapshot(&path, &agent, &listed).unwrap(), 1);
+    assert_eq!(fs::read(&agent_index).unwrap(), staged_index);
+
+    fs::remove_file(path.join("tracked")).unwrap();
+    fs::write(path.join(".env"), "agent env two\n").unwrap();
+    fs::remove_file(path.join("config/link")).unwrap();
+    fs::write(path.join("config/new"), "agent addition\n").unwrap();
+    fs::write(path.join("unselected"), "agent scratch\n").unwrap();
+    assert_eq!(worktree::restore(&path, &agent, 1, &listed).unwrap(), 2);
+    assert_eq!(
+        fs::read_to_string(path.join("tracked")).unwrap(),
+        "unstaged state\n"
+    );
+    assert_eq!(git(&path, &["show", ":tracked"], None), "staged state");
+    assert_eq!(
+        fs::read_to_string(path.join(".env")).unwrap(),
+        "agent env one\n"
+    );
+    assert_eq!(
+        fs::read_link(path.join("config/link")).unwrap(),
+        Path::new("with space")
+    );
+    assert!(!path.join("config/new").exists());
+    assert_eq!(
+        fs::read_to_string(path.join("unselected")).unwrap(),
+        "agent scratch\n"
+    );
+    assert_eq!(
+        git(
+            &path,
+            &["show", "refs/vivarium/checkpoints/cp-2:.env"],
+            None
+        ),
+        "agent env two"
+    );
+    assert_eq!(worktree::restore(&path, &agent, 2, &listed).unwrap(), 3);
+    assert!(!path.join("tracked").exists());
+    assert_eq!(
+        fs::read_to_string(path.join("config/new")).unwrap(),
+        "agent addition\n"
+    );
+
+    assert_eq!(git(root, &["rev-parse", "HEAD"], None), original_head);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"], None), original_head);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        fs::read_to_string(root.join("tracked")).unwrap(),
+        "user working edit\n"
+    );
+    assert_eq!(fs::read_to_string(root.join(".env")).unwrap(), "user env\n");
+}
+
+#[test]
+fn restore_refuses_to_overwrite_an_unselected_file_and_keeps_autosnapshot() {
+    let repo = Repo::new();
+    let root = &repo.0;
+    let agent = AgentId("collision".into());
+    fs::write(root.join(".env"), "checkpoint version").unwrap();
+    let list = vec![".env".into()];
+    let path = worktree::create(root, &agent, &list).unwrap();
+    assert_eq!(worktree::snapshot(&path, &agent, &list).unwrap(), 1);
+    fs::write(path.join(".env"), "current version").unwrap();
+    assert!(worktree::restore(&path, &agent, 1, &[]).is_err());
+    assert_eq!(
+        fs::read_to_string(path.join(".env")).unwrap(),
+        "current version"
+    );
+    git(
+        &path,
+        &["rev-parse", "--verify", "refs/vivarium/collision/cp-2"],
+        None,
+    );
+}

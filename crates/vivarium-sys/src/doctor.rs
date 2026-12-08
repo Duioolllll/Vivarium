@@ -1,0 +1,72 @@
+//! Read-only host capability detection.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::process::Command;
+use vivarium_core::{Capabilities, Metric, PsiResource};
+
+use crate::{cgroup, procfs};
+
+pub fn detect() -> Capabilities {
+    let cgroup2 = cgroup::unified();
+    let mut capabilities = Capabilities {
+        cgroup2,
+        psi: matches!(procfs::host_psi(PsiResource::Memory), Metric::Value(_)),
+        swap: procfs::host_memory().is_ok_and(|memory| memory.swap_total > 0),
+        ..Capabilities::default()
+    };
+    if !cgroup2 || !fs::read_to_string("/proc/1/comm").is_ok_and(|name| name.trim() == "systemd") {
+        return capabilities;
+    }
+    let manager = Command::new("systemctl")
+        .args(["--user", "is-system-running"])
+        .output();
+    if !manager.is_ok_and(|result| {
+        matches!(
+            String::from_utf8_lossy(&result.stdout).trim(),
+            "running" | "degraded"
+        )
+    }) {
+        return capabilities;
+    }
+    let result = Command::new("systemctl")
+        .args(["--user", "show", "-p", "ControlGroup", "--value"])
+        .output();
+    let Some(group) = result
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| cgroup::absolute(String::from_utf8_lossy(&out.stdout).trim()))
+    else {
+        return capabilities;
+    };
+    if group == Path::new(cgroup::MOUNT)
+        || !fs::metadata(&group).is_ok_and(|metadata| metadata.uid() == crate::uid())
+    {
+        return capabilities;
+    }
+
+    let controllers = cgroup::controllers(&group);
+    capabilities.delegated_memory = controllers.contains("memory");
+    // Per-agent controls use the measured/limited memory hierarchy.
+    if capabilities.delegated_memory {
+        capabilities.delegated_pids = controllers.contains("pids");
+        capabilities.delegated_cpu = controllers.contains("cpu");
+        capabilities.delegated_io = controllers.contains("io");
+        capabilities.memory_reclaim = group.join("memory.reclaim").is_file();
+        capabilities.cgroup_freeze = group.join("cgroup.freeze").is_file();
+        capabilities.cgroup_kill = group.join("cgroup.kill").is_file();
+    }
+    capabilities
+}
+
+pub(crate) fn fallback(mut caps: Capabilities) -> Capabilities {
+    caps.delegated_memory = false;
+    caps.delegated_pids = false;
+    caps.delegated_cpu = false;
+    caps.delegated_io = false;
+    caps.memory_reclaim = false;
+    caps.cgroup_freeze = false;
+    caps.cgroup_kill = false;
+    caps
+}

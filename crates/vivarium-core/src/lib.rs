@@ -7,6 +7,15 @@
 //! - this file (shared types, `Platform`): changes need agreement across workers
 //! - `config`, `admission`, `queue`, `pressure`, `eviction`, `gate`, `history`: scheduler worker
 
+pub mod admission;
+pub mod config;
+pub mod eviction;
+pub mod gate;
+pub mod history;
+pub mod pressure;
+pub mod queue;
+pub mod state;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;

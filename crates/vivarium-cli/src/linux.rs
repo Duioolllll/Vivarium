@@ -1,0 +1,162 @@
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result};
+use vivarium_core::{AgentId, Metric, OwnershipRecord, Platform, PlatformError};
+use vivarium_daemon::{Backend, Launch, Paths};
+use vivarium_sys::{worktree, LinuxPlatform};
+
+pub struct Linux(LinuxPlatform);
+
+impl Linux {
+    pub fn new(runtime: &Path) -> Result<Self> {
+        Ok(Self(
+            LinuxPlatform::new(runtime.join("p")).context("Linux 플랫폼을 초기화할 수 없습니다")?,
+        ))
+    }
+}
+
+impl Backend for Linux {
+    fn platform(&self) -> &dyn Platform {
+        &self.0
+    }
+
+    fn create_worktree(
+        &self,
+        repo: &Path,
+        id: &AgentId,
+        copy: &[String],
+    ) -> Result<std::path::PathBuf> {
+        Ok(worktree::create(repo, id, copy)?)
+    }
+
+    fn launch(
+        &self,
+        spec: &Launch<'_>,
+        persist: impl FnOnce(&OwnershipRecord) -> Result<()>,
+    ) -> Result<OwnershipRecord> {
+        Ok(self.0.launch_agent_with_registration(
+            spec.id,
+            spec.worktree,
+            spec.argv,
+            Some(spec.shim_dir),
+            spec.limits,
+            |record| {
+                persist(record)
+                    .map_err(|_| PlatformError::Other("ownership registration failed".into()))
+            },
+        )?)
+    }
+
+    fn verify(&self, record: &OwnershipRecord) -> Result<()> {
+        Ok(self.0.check_ownership(record)?)
+    }
+
+    fn register(&self, record: &OwnershipRecord) -> Result<()> {
+        Ok(self.0.register_ownership(record.clone())?)
+    }
+
+    fn exited(&self, record: &OwnershipRecord) -> Result<bool> {
+        Ok(self.0.agent_exited(record)?)
+    }
+
+    fn exit_code(&self, record: &OwnershipRecord) -> Metric<i32> {
+        self.0
+            .agent_exit_code(record)
+            .unwrap_or(Metric::Unavailable)
+    }
+
+    fn snapshot(&self, record: &OwnershipRecord, copy: &[String]) -> Result<u64> {
+        Ok(worktree::snapshot(&record.worktree, &record.agent, copy)?)
+    }
+
+    fn restore(&self, worktree: &Path, id: &AgentId, cp: u64, copy: &[String]) -> Result<u64> {
+        Ok(worktree::restore(worktree, id, cp, copy)?)
+    }
+
+    fn swap_room(&self, record: &OwnershipRecord) -> Metric<u64> {
+        self.0.swap_room(&record.agent)
+    }
+
+    fn clear_cpu_max(&self, record: &OwnershipRecord) -> Result<()> {
+        Ok(self.0.clear_cpu_max(&record.agent)?)
+    }
+
+    fn set_io_weight(&self, record: &OwnershipRecord, value: Option<u32>) -> Result<()> {
+        Ok(self.0.set_io_weight(&record.agent, value)?)
+    }
+
+    fn capture_pane(&self, record: &OwnershipRecord) -> Result<String> {
+        Ok(self.0.capture_pane(record, 24)?)
+    }
+
+    fn attach(&self, record: &OwnershipRecord, term: &str) -> Command {
+        let mut command = Command::new("tmux");
+        command
+            .args([
+                "-S",
+                &record.tmux_socket,
+                "attach-session",
+                "-t",
+                &record.tmux_session,
+            ])
+            .env_remove("TMUX")
+            .env("TERM", term);
+        command
+    }
+}
+
+pub fn doctor() -> Result<()> {
+    let caps = vivarium_sys::doctor::detect();
+    let installed = |name| {
+        Command::new(name)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let tool = |available| {
+        if available {
+            "사용 가능"
+        } else {
+            "사용 불가"
+        }
+    };
+    let tmux = Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let git = installed("git");
+    let repo = git
+        && Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout == b"true\n");
+    println!("cgroup v2               {}", tool(caps.cgroup2));
+    println!(
+        "memory/pids/cpu/io 위임 {}/{}/{}/{}",
+        caps.delegated_memory, caps.delegated_pids, caps.delegated_cpu, caps.delegated_io
+    );
+    println!("memory.reclaim          {}", tool(caps.memory_reclaim));
+    println!("PSI                     {}", tool(caps.psi));
+    println!("tmux                    {}", tool(tmux));
+    println!("git                     {}", tool(git));
+    println!("현재 Git 작업 트리      {}", tool(repo));
+    println!(
+        "프로세스 제어           {}",
+        if caps.delegated_memory {
+            "cgroup v2"
+        } else {
+            "프로세스 그룹"
+        }
+    );
+    if let Ok(paths) = Paths::from_env() {
+        println!(
+            "데몬 소켓               {}",
+            tool(std::os::unix::net::UnixStream::connect(paths.socket).is_ok())
+        );
+    }
+    Ok(())
+}

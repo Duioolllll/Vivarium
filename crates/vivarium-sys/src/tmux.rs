@@ -11,7 +11,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use vivarium_core::{AgentId, PlatformError};
 
@@ -19,6 +19,7 @@ use crate::{cgroup, checked, io_error, other, procfs};
 
 pub const AGENT_ENV: &str = "VIVARIUM_AGENT_ID";
 pub const OWNER_ENV: &str = "VIVARIUM_OWNER_TOKEN";
+pub(crate) const PREPARING_ENV: &str = "VIVARIUM_PREPARING_TOKEN";
 const SOCKET_NAME: &str = "runtime";
 const NO_SESSION_BUS: &str = "unix:path=/dev/null/vivarium-session-bus";
 pub(crate) const ENTRYPOINT: &str = "--vivarium-pane";
@@ -26,6 +27,7 @@ pub(crate) const GO: &str = "launch.json";
 pub(crate) const STARTED: &str = "started.json";
 pub(crate) const EXITED: &str = "exited";
 pub(crate) const BOOTSTRAP_ERROR: &str = "bootstrap-error";
+pub(crate) const SPAWN_FAILED: &str = "spawn-failed";
 
 pub(crate) fn socket(dir: &Path) -> PathBuf {
     dir.join(format!("tmux-{}", crate::uid())).join(SOCKET_NAME)
@@ -96,26 +98,29 @@ pub(crate) fn create(
     } else {
         command(dir)
     };
-    cmd.args([
-        "new-session",
-        "-d",
-        "-P",
-        "-F",
-        "#{session_id}",
-        "-s",
-        &session(agent),
-        "-c",
-    ])
-    .arg(&pane_args[0])
-    .args([
-        "-e",
-        &format!("{AGENT_ENV}={agent}"),
-        "-e",
-        &format!("{OWNER_ENV}={token}"),
-    ])
-    .arg(&pane_args[1])
-    .arg(ENTRYPOINT)
-    .arg(&pane_args[0]);
+    // Keep the identity visible even while the launcher is creating its socket.
+    cmd.env(AGENT_ENV, &agent.0)
+        .env(PREPARING_ENV, token)
+        .args([
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{session_id}",
+            "-s",
+            &session(agent),
+            "-c",
+        ])
+        .arg(&pane_args[0])
+        .args([
+            "-e",
+            &format!("{AGENT_ENV}={agent}"),
+            "-e",
+            &format!("{OWNER_ENV}={token}"),
+        ])
+        .arg(&pane_args[1])
+        .arg(ENTRYPOINT)
+        .arg(&pane_args[0]);
     let result = checked(&mut cmd)?;
     let session_id = String::from_utf8_lossy(&result.stdout).trim().to_owned();
     if !session_id
@@ -293,6 +298,29 @@ pub fn pane_entrypoint() -> Option<Result<(), PlatformError>> {
 extern "C" fn keep_reaping(_: libc::c_int) {}
 
 fn supervise(dir: &Path) -> Result<(), PlatformError> {
+    let child = start_workload(dir).inspect_err(|_| {
+        // Only this path can attest that no workload was spawned.
+        let _ = crate::atomic_write(&dir.join(SPAWN_FAILED), b"");
+    })?;
+    let child_pid = child.id();
+    let publish = procfs::process(child_pid).and_then(|process| {
+        crate::write_json(
+            &dir.join(STARTED),
+            &Started {
+                pid: child_pid,
+                ticks: process.map(|p| p.start_ticks),
+            },
+        )
+    });
+    // Reap the direct workload as well as descendants reparented to the pane.
+    // Even a failed publication must keep this anchor alive while children run.
+    let status = reap(dir, child_pid)?;
+    publish?;
+    crate::atomic_write(&dir.join(EXITED), status.to_string().as_bytes())?;
+    Ok(())
+}
+
+fn start_workload(dir: &Path) -> Result<Child, PlatformError> {
     let started = Instant::now();
     let launch = loop {
         match crate::read_json::<Launch>(&dir.join(GO)) {
@@ -345,25 +373,7 @@ fn supervise(dir: &Path) -> Result<(), PlatformError> {
             command.pre_exec(move || join_main(&file));
         }
     }
-    let child = command
-        .spawn()
-        .map_err(|e| io_error(Path::new(program), e))?;
-    let child_pid = child.id();
-    let publish = procfs::process(child_pid).and_then(|process| {
-        crate::write_json(
-            &dir.join(STARTED),
-            &Started {
-                pid: child_pid,
-                ticks: process.map(|p| p.start_ticks),
-            },
-        )
-    });
-    // Reap the direct workload as well as descendants reparented to the pane.
-    // Even a failed publication must keep this anchor alive while children run.
-    let status = reap(dir, child_pid)?;
-    publish?;
-    crate::atomic_write(&dir.join(EXITED), status.to_string().as_bytes())?;
-    Ok(())
+    command.spawn().map_err(|e| io_error(Path::new(program), e))
 }
 
 fn install_reaper(dir: &Path) -> Result<(), PlatformError> {

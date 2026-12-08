@@ -42,17 +42,20 @@ impl<B: Backend> Engine<B> {
                 .agents
                 .values()
                 .find(|a| {
-                    a.worktree
-                        .as_ref()
-                        .is_some_and(|path| cwd.starts_with(path))
+                    a.state.treatment().has_live_scope
+                        && a.ownership.is_some()
+                        && a.stop_intent.is_none()
+                        && a.worktree
+                            .as_ref()
+                            .is_some_and(|path| cwd.starts_with(path))
                 })
                 .cloned(),
         };
         let (worktree, repo) = match agent.as_ref() {
             Some(a) => {
                 let record = self.verify(a)?;
-                if a.stop_intent.is_some() {
-                    bail!("agent is stopping");
+                if !a.state.treatment().has_live_scope || a.stop_intent.is_some() {
+                    bail!("agent is not available for build gating");
                 }
                 (record.worktree.clone(), a.repo.clone())
             }
@@ -68,6 +71,8 @@ impl<B: Backend> Engine<B> {
         let config = load_config(&self.paths.config, Some(&repo))
             .context("cannot read the repository config")?;
         let signature = CommandSignature::new(repo, &request.argv);
+        // Docker uses a build reservation for the lifetime of the gate
+        // connection. Containers that outlive the CLI have no reservation.
         let estimate = self
             .estimate(&signature, config.admission.default_estimate_mb * MB)?
             .max(1)
@@ -78,11 +83,12 @@ impl<B: Backend> Engine<B> {
                     .reservation_bytes(&request.argv)
                     .unwrap_or(0),
             );
+        let host = self.admission_memory();
         let decision = self.gate.request_with_timeout(
             &mut self.admission,
             key.clone(),
             Some(estimate),
-            self.host_memory.unwrap_or(UNKNOWN_MEMORY),
+            host,
             self.start.elapsed(),
             Duration::from_secs(config.gate.build.max_wait_s),
         );
@@ -107,17 +113,18 @@ impl<B: Backend> Engine<B> {
         }
         if let Some(id) = &ticket.agent {
             let agent = self.get(id)?;
-            if agent.stop_intent.is_some() || self.verify(&agent).is_err() {
+            if !agent.state.treatment().has_live_scope
+                || agent.stop_intent.is_some()
+                || self.verify(&agent).is_err()
+            {
                 self.gate.cancel(&ticket.key);
                 bail!("the agent's gate request was cancelled");
             }
         }
-        let decision = self.gate.poll(
-            &mut self.admission,
-            &ticket.key,
-            self.host_memory.unwrap_or(UNKNOWN_MEMORY),
-            self.start.elapsed(),
-        );
+        let host = self.admission_memory();
+        let decision = self
+            .gate
+            .poll(&mut self.admission, &ticket.key, host, self.start.elapsed());
         self.gate_reply(client, ticket, decision)
     }
 

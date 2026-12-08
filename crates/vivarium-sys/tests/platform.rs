@@ -500,21 +500,31 @@ fn rejects_exec_failure_and_releases_resources() {
     wait_inactive(&unit);
 
     let argv = vec!["/dev/null/no-workload".into()];
-    assert!(platform
-        .launch_agent(
+    let mut prepared = None;
+    let error = platform
+        .launch_agent_with_registration(
             &fixture.agent,
             &fixture.root,
             &argv,
             None,
-            &Limits::default()
+            &Limits::default(),
+            |record| {
+                prepared = Some(record.clone());
+                Ok(())
+            },
         )
-        .is_err());
+        .unwrap_err();
     wait_inactive(&unit);
-    assert!(!fixture
+    let prepared = prepared.unwrap_or_else(|| panic!("failed before registration: {error}"));
+    assert!(platform.agent_exited(&prepared).unwrap());
+    let slot = fixture
         .root
         .join("p")
-        .join(format!("agent-{}", fixture.agent))
-        .exists());
+        .join(format!("agent-{}", fixture.agent));
+    assert!(slot.join("ownership.json").is_file());
+    // Simulate the cleanup older versions performed after an exec failure.
+    fs::remove_dir_all(slot).unwrap();
+    assert!(platform.agent_exited(&prepared).unwrap());
 }
 
 fn wait_inactive(unit: &str) {
@@ -535,6 +545,7 @@ fn refuses_workload_when_pane_moves_during_launch() {
     let fixture = Fixture::new();
     let platform = fixture.platform();
     assert!(platform.capabilities().delegated_memory);
+    let mut prepared = None;
     let result = platform.launch_agent_with_registration(
         &fixture.agent,
         &fixture.root,
@@ -542,6 +553,7 @@ fn refuses_workload_when_pane_moves_during_launch() {
         None,
         &Limits::default(),
         |record| {
+            prepared = Some(record.clone());
             let pane = Path::new(cgroup::MOUNT).join(record.cgroup.trim_start_matches('/'));
             let scope = pane.parent().unwrap().parent().unwrap();
             fs::write(
@@ -554,6 +566,86 @@ fn refuses_workload_when_pane_moves_during_launch() {
     );
     assert!(matches!(result, Err(PlatformError::NotOwned { .. })));
     assert!(!fixture.root.join("main").exists());
+    wait_inactive(&format!("agent-{}.scope", fixture.agent));
+    assert!(platform.agent_exited(&prepared.unwrap()).unwrap());
+}
+
+#[test]
+#[ignore = "requires tmux"]
+fn retries_incomplete_slot_and_keeps_proof_of_failed_spawn_in_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let fixture = Fixture::new();
+    let platform = fixture.platform().with_process_group_fallback();
+    let slot = fixture
+        .root
+        .join("p")
+        .join(format!("agent-{}", fixture.agent));
+    let (slot, socket) = {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700).create(&slot).unwrap();
+        // A socket in a partial slot can still belong to a running tmux server.
+        let socket = slot
+            .join(format!("tmux-{}", unsafe { libc::getuid() }))
+            .join("runtime");
+        fs::create_dir(socket.parent().unwrap()).unwrap();
+        fs::set_permissions(socket.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        (slot, socket)
+    };
+    let listener = UnixListener::bind(&socket).unwrap();
+    let argv = vec!["/dev/null/no-workload".into()];
+    assert!(matches!(
+        platform.launch_agent(
+            &fixture.agent,
+            &fixture.root,
+            &argv,
+            None,
+            &Limits::default()
+        ),
+        Err(PlatformError::NotOwned { .. })
+    ));
+    assert!(socket.exists());
+    drop(listener);
+
+    let mut prepared = None;
+    assert!(platform
+        .launch_agent_with_registration(
+            &fixture.agent,
+            &fixture.root,
+            &argv,
+            None,
+            &Limits::default(),
+            |record| {
+                prepared = Some(record.clone());
+                Ok(())
+            },
+        )
+        .is_err());
+    let prepared = prepared.unwrap();
+    eventually(|| {
+        platform
+            .agent_exited(&prepared)
+            .ok()
+            .filter(|exited| *exited)
+    });
+    assert!(slot.join("ownership.json").exists());
+    let retried = platform
+        .launch_agent(
+            &fixture.agent,
+            &fixture.root,
+            &["/bin/true".into()],
+            None,
+            &Limits::default(),
+        )
+        .unwrap();
+    eventually(|| {
+        platform
+            .agent_exited(&retried)
+            .ok()
+            .filter(|exited| *exited)
+    });
+    platform.release_exited(&retried).unwrap();
 }
 
 #[test]

@@ -104,15 +104,68 @@ impl LinuxPlatform {
     }
 
     pub fn agent_exited(&self, record: &OwnershipRecord) -> Result<bool, PlatformError> {
+        let _guard = self.lock()?;
+        self.agent_exited_locked(record)
+    }
+
+    fn agent_exited_locked(&self, record: &OwnershipRecord) -> Result<bool, PlatformError> {
         let dir = self.slot_dir(&record.agent)?;
+        if matches!(fs::symlink_metadata(&dir), Err(err) if err.kind() == io::ErrorKind::NotFound) {
+            return self.exited_without_slot(&dir, record);
+        }
         let slot = load_owned(&dir, &record.agent)?;
         ownership::agent_exited(&dir, &slot, record)
+    }
+
+    fn exited_without_slot(
+        &self,
+        dir: &Path,
+        record: &OwnershipRecord,
+    ) -> Result<bool, PlatformError> {
+        // Older versions deleted receipts after bootstrap failure. A delegated
+        // scope still provides independent evidence of any remaining processes.
+        let group = cgroup::absolute(&record.cgroup).filter(|pane| {
+            pane.ends_with(
+                Path::new("vivarium.slice")
+                    .join(tmux::unit(&record.agent))
+                    .join(cgroup::WORKLOAD)
+                    .join(cgroup::PANE),
+            )
+        });
+        let Some(scope) = group.as_deref().and_then(|pane| pane.ancestors().nth(2)) else {
+            return Err(refused(
+                &record.agent,
+                "missing launch receipt and delegated scope",
+            ));
+        };
+        if Path::new(&record.tmux_socket) != tmux::socket(dir)
+            || !record
+                .owner_token
+                .starts_with(&format!("{}-", self.namespace))
+        {
+            return Err(refused(
+                &record.agent,
+                "missing launch receipt and matching runtime identity",
+            ));
+        }
+        if ownership::root_live(record)?
+            || !ownership::token_processes(&record.owner_token, true)?.is_empty()
+        {
+            return Ok(false);
+        }
+        match cgroup::populated(scope) {
+            Ok(populated) => Ok(!populated),
+            Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Exit status if the pane observed the workload finish and reaped its children.
     pub fn agent_exit_code(&self, record: &OwnershipRecord) -> Result<Metric<i32>, PlatformError> {
         let _guard = self.lock()?;
-        if !self.agent_exited(record)? {
+        if !self.agent_exited_locked(record)? {
             return Ok(Metric::Unavailable);
         }
         let dir = self.slot_dir(&record.agent)?;
@@ -175,19 +228,20 @@ impl LinuxPlatform {
         }
         let path = PathBuf::from(env::join_paths(paths).map_err(other)?);
         let dir = self.slot_dir(agent)?;
-        let slot = if dir.exists() {
-            let slot = load_owned(&dir, agent)?;
-            if dir.join(tmux::GO).exists() || !ownership::root_live(&slot.record)? {
-                self.prepare(agent, &dir, limits)?
-            } else {
+        let mut slot = match self.load_slot(&dir, agent)? {
+            Some(slot)
+                if !dir
+                    .join(tmux::GO)
+                    .try_exists()
+                    .map_err(|e| io_error(&dir, e))?
+                    && ownership::root_live(&slot.record)? =>
+            {
                 slot
             }
-        } else {
-            self.prepare(agent, &dir, limits)?
+            previous => self.prepare_slot(agent, &dir, previous, limits)?,
         };
-        let mut slot = slot;
-        ownership::verify(&dir, &slot, &slot.record)?;
         let setup = (|| {
+            ownership::verify(&dir, &slot, &slot.record)?;
             // Limits apply before the gate opens, including to pre-created slots.
             if let Some(scope) = &slot.scope {
                 let group = cgroup::Dir::open(&scope.group, scope.inode)?;
@@ -219,7 +273,10 @@ impl LinuxPlatform {
             return Err(err);
         }
         // Registration can block. Check again before releasing the gate.
-        ownership::verify(&dir, &slot, &slot.record)?;
+        if let Err(err) = ownership::verify(&dir, &slot, &slot.record) {
+            self.clear_unstarted(&dir, &slot);
+            return Err(err);
+        }
         if let Err(err) = write_json(&dir.join(tmux::GO), &launch) {
             self.clear_unstarted(&dir, &slot);
             return Err(err);
@@ -246,18 +303,25 @@ impl LinuxPlatform {
     }
 
     fn clear_unstarted(&self, dir: &Path, slot: &Slot) {
-        // Once GO is visible, leave cleanup to normal ownership handling unless
-        // the pane has reported a failure and both it and the workload are gone.
-        if (dir.join(tmux::GO).exists() && !dir.join(tmux::BOOTSTRAP_ERROR).exists())
-            || !ownership::live_members(slot)
-                .is_ok_and(|members| members.is_empty() || members == [slot.record.root_pid])
-        {
+        // A GO write can fail after the atomic rename. Only clean up a closed
+        // gate or a pane that explicitly reported failure before spawn.
+        if !ownership::never_started(dir).unwrap_or(false) {
             return;
         }
-        tmux::kill_new_server(dir);
-        if wait_runtime(dir, slot).is_ok() {
-            let _ = fs::remove_dir_all(dir);
+        if tmux::pane(dir, &slot.record.tmux_session).is_ok_and(|pane| {
+            pane.server_pid == slot.server_pid
+                && pane.pane_pid == slot.record.root_pid
+                && pane.pane_id == slot.pane_id
+                && pane.token == slot.record.owner_token
+                && pane.agent == slot.record.agent.0
+        }) && procfs::process(slot.server_pid)
+            .is_ok_and(|p| p.is_some_and(|p| p.live() && p.start_ticks == slot.server_ticks))
+        {
+            tmux::kill_new_server(dir);
         }
+        let _ = wait_runtime(dir, slot);
+        // Retain the matching receipt so SQLite can release its reservation
+        // once the pane and its processes are gone, including after a restart.
     }
 
     pub fn audit(&self, records: &[OwnershipRecord]) -> Result<OrphanReport, PlatformError> {
@@ -409,8 +473,62 @@ impl LinuxPlatform {
     }
 
     fn prepare(&self, agent: &AgentId, dir: &Path, limits: &Limits) -> Result<Slot, PlatformError> {
-        if dir.exists() {
-            let previous = load_owned(dir, agent)?;
+        let previous = self.load_slot(dir, agent)?;
+        self.prepare_slot(agent, dir, previous, limits)
+    }
+
+    fn load_slot(&self, dir: &Path, agent: &AgentId) -> Result<Option<Slot>, PlatformError> {
+        match fs::symlink_metadata(dir) {
+            Ok(_) => {
+                private_dir(dir, false)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error(dir, e)),
+        }
+        match ownership::load(dir) {
+            Ok(slot) => return Ok(Some(slot)),
+            Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(refused(agent, err)),
+        }
+        // The platform creates these private directories under its runtime
+        // lock. A partial slot may be retried once no pane or server uses it.
+        for name in [ownership::METADATA, tmux::GO, tmux::STARTED, tmux::EXITED] {
+            match fs::symlink_metadata(dir.join(name)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(refused(agent, "incomplete slot has launch evidence")),
+            }
+        }
+        let socket = tmux::socket(dir);
+        if let Some(parent) = socket.parent() {
+            match fs::symlink_metadata(parent) {
+                Ok(_) => {
+                    private_dir(parent, false)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_error(parent, e)),
+            }
+        }
+        let prefix = format!("{}-", self.namespace);
+        if !tmux::clear_dead_socket(dir)?
+            || ownership::slot_preparing(agent, &prefix)?
+            || ownership::token_processes(&prefix, false)?
+                .iter()
+                .any(|(_, id, _)| id == &agent.0)
+        {
+            return Err(refused(agent, "incomplete slot still has live processes"));
+        }
+        fs::remove_dir_all(dir).map_err(|e| io_error(dir, e))?;
+        Ok(None)
+    }
+
+    fn prepare_slot(
+        &self,
+        agent: &AgentId,
+        dir: &Path,
+        previous: Option<Slot>,
+        limits: &Limits,
+    ) -> Result<Slot, PlatformError> {
+        if let Some(previous) = previous {
             if !ownership::agent_exited(dir, &previous, &previous.record)? {
                 return Err(other(format!("agent {agent} already has a runtime slot")));
             }
@@ -689,6 +807,15 @@ impl Platform for LinuxPlatform {
     fn terminate(&self, agent: &AgentId, grace: Duration) -> Result<usize, PlatformError> {
         let _guard = self.lock()?;
         let (dir, slot, mut members) = self.verified(agent)?;
+        // Frozen children cannot handle SIGINT/SIGTERM. Thaw them so the graceful
+        // steps have a chance; cgroup.kill still covers a failed thaw.
+        if let Some(scope) = slot.scope.as_ref() {
+            if let Ok(children) =
+                cgroup::Dir::open(&scope.group.join(cgroup::CHILDREN), scope.children_inode)
+            {
+                let _ = cgroup::freeze(&children.path(), false);
+            }
+        }
         let mut seen = BTreeMap::new();
         observe(&mut seen, &members);
         let main = match ownership::main_member(&dir, &members) {

@@ -265,10 +265,7 @@ pub(crate) fn agent_exited(
     if !token_processes(&record.owner_token, true)?.is_empty() {
         return Ok(false);
     }
-    if dir.join(tmux::EXITED).exists()
-        || slot.scope.is_some()
-        || dir.join(tmux::BOOTSTRAP_ERROR).exists() && !dir.join(tmux::STARTED).exists()
-    {
+    if dir.join(tmux::EXITED).exists() || slot.scope.is_some() || never_started(dir)? {
         return Ok(true);
     }
     Err(other(
@@ -276,9 +273,42 @@ pub(crate) fn agent_exited(
     ))
 }
 
+pub(crate) fn never_started(dir: &Path) -> Result<bool, PlatformError> {
+    let started = dir.join(tmux::STARTED);
+    match fs::symlink_metadata(&started) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(&started, e)),
+    }
+    for marker in [tmux::GO, tmux::SPAWN_FAILED] {
+        match fs::symlink_metadata(dir.join(marker)) {
+            Ok(metadata) if marker == tmux::SPAWN_FAILED && metadata.is_file() => return Ok(true),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound && marker == tmux::GO => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(dir, e)),
+        }
+    }
+    Ok(false)
+}
+
 /// Inspect same-UID processes for Vivarium ownership markers. Environment
 /// evidence is only used to report orphans and never authorizes a signal.
 pub(crate) fn token_processes(
+    token: &str,
+    exact: bool,
+) -> Result<Vec<(u32, String, String)>, PlatformError> {
+    matching_processes(tmux::OWNER_ENV, token, exact)
+}
+
+pub(crate) fn slot_preparing(agent: &AgentId, prefix: &str) -> Result<bool, PlatformError> {
+    Ok(matching_processes(tmux::PREPARING_ENV, prefix, false)?
+        .iter()
+        .any(|(_, id, _)| id == &agent.0))
+}
+
+fn matching_processes(
+    variable: &str,
     token: &str,
     exact: bool,
 ) -> Result<Vec<(u32, String, String)>, PlatformError> {
@@ -307,7 +337,7 @@ pub(crate) fn token_processes(
                 std::str::from_utf8(value.strip_prefix(b"=")?).ok()
             })
         };
-        if let Some(value) = lookup(tmux::OWNER_ENV) {
+        if let Some(value) = lookup(variable) {
             if (exact && value == token) || (!exact && value.starts_with(token)) {
                 let agent = lookup(tmux::AGENT_ENV).unwrap_or("");
                 result.push((pid, agent.to_owned(), value.to_owned()));

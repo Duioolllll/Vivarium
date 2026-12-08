@@ -19,7 +19,8 @@ pub struct SchedulerTreatment {
 impl AgentState {
     /// Equal states are legal so repeated observations are idempotent. A transition
     /// from Queued or Evicted to Running must follow a successful admission.
-    /// Error can return to Queued after the daemon completes recovery and cleanup.
+    /// Error can resume an owned run after verification or return to Queued
+    /// after cleanup. A stopped agent can be explicitly queued for another run.
     pub fn can_transition_to(self, next: Self) -> bool {
         self == next
             || match self {
@@ -27,8 +28,8 @@ impl AgentState {
                 Running | Gated | WaitingInput | Idle | Throttled => {
                     next.treatment().has_live_scope || matches!(next, Evicted | Error | Done)
                 }
-                Error => matches!(next, Queued | Done),
-                Done => false,
+                Error => matches!(next, Queued | Running | Throttled | Evicted | Done),
+                Done => next == Queued,
             }
     }
 
@@ -87,8 +88,11 @@ mod tests {
         assert!(!Running.treatment().may_freeze_main);
         assert!(Error.treatment().requires_recovery);
         assert!(Error.can_transition_to(Queued));
-        assert!(!Error.can_transition_to(Running));
-        assert!(!Done.can_transition_to(Queued));
+        assert!(Error.can_transition_to(Running));
+        assert!(Error.can_transition_to(Throttled));
+        assert!(Error.can_transition_to(Evicted));
+        assert!(Done.can_transition_to(Queued));
+        assert!(!Done.can_transition_to(Running));
         assert!(Done.treatment().preserve_worktree);
     }
 }

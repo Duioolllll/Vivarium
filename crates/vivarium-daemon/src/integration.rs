@@ -62,7 +62,9 @@ fn optional_text(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("failed to read config ({})", path.display())),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to read config ({})", path.display()))
+        }
     }
 }
 
@@ -91,7 +93,7 @@ pub(crate) fn install_shims(
     cli: &Path,
     config: &Config,
 ) -> Result<PathBuf> {
-    let dir = root.join("shims").join(&agent.0);
+    let dir = shim_dir(root, agent)?;
     private_dir(&dir)?;
     let config_path = dir.join(".matches.toml");
     fs::write(&config_path, toml::to_string(config)?)?;
@@ -157,6 +159,30 @@ pub(crate) fn install_shims(
         file.write_all(script.as_bytes())?;
     }
     Ok(dir)
+}
+
+fn shim_dir(root: &Path, agent: &AgentId) -> Result<PathBuf> {
+    let name = Path::new(&agent.0);
+    if name.file_name() != Some(name.as_os_str()) {
+        bail!("invalid agent ID");
+    }
+    Ok(root.join("shims").join(name))
+}
+
+pub(crate) fn remove_shims(root: &Path, agent: &AgentId) -> Result<()> {
+    let dir = shim_dir(root, agent)?;
+    let parent = root.join("shims");
+    match fs::symlink_metadata(&parent) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => bail!("expected a directory at {}", parent.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn text_path(path: &Path) -> Result<String> {

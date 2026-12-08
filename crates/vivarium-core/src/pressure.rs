@@ -167,6 +167,7 @@ impl PressureController {
                 swap,
             };
             self.last_sample = Some(sample);
+            self.frozen.retain(|id| is_live(id, agents));
             self.handle_memory(sample, caps, agents, &mut actions);
             self.handle_cpu(sample.now, caps, agents, &mut actions);
             self.handle_io(caps, &mut actions);
@@ -239,6 +240,8 @@ impl PressureController {
             return;
         }
 
+        // CPU-frozen children need to be able to handle graceful shutdown.
+        self.thaw_children(actions);
         let entering = matches!(
             self.memory_stage,
             MemoryStage::Green | MemoryStage::Blocking
@@ -359,7 +362,6 @@ impl PressureController {
         agents: &[AgentPressure],
         actions: &mut Vec<Action>,
     ) {
-        self.frozen.retain(|id| is_live(id, agents));
         let Metric::Value(level) = self.levels.cpu else {
             self.cpu_cool_since = None;
             return;
@@ -393,12 +395,18 @@ impl PressureController {
         } else if !self.frozen.is_empty() {
             let since = self.cpu_cool_since.get_or_insert(now);
             if now - *since >= Duration::from_secs(self.cpu_config.thaw_after_s) {
-                for agent in std::mem::take(&mut self.frozen) {
-                    actions.push(Action::ThawChildren(agent));
-                }
-                self.cpu_cool_since = None;
+                self.thaw_children(actions);
             }
         }
+    }
+
+    fn thaw_children(&mut self, actions: &mut Vec<Action>) {
+        actions.extend(
+            std::mem::take(&mut self.frozen)
+                .into_iter()
+                .map(Action::ThawChildren),
+        );
+        self.cpu_cool_since = None;
     }
 
     fn handle_io(&mut self, caps: &Capabilities, actions: &mut Vec<Action>) {
@@ -697,6 +705,50 @@ mod tests {
             .tick(tick, &caps(), &agents)
             .actions
             .contains(&Action::FreezeChildren(background.id)));
+    }
+
+    #[test]
+    fn memory_pressure_thaws_children_before_stopping_or_evicting() {
+        let mut controller = PressureController::new(&Config::default(), 4);
+        let mut background = agent("background", Priority::Background, AgentState::Idle);
+        background.has_idle_dev_server = true;
+        let agents = [background.clone()];
+        let mut tick = sample(0);
+        tick.cpu_psi = psi(40.0, 0.0);
+        let plan = controller.tick(tick, &caps(), &agents);
+        assert!(plan
+            .actions
+            .contains(&Action::FreezeChildren(background.id.clone())));
+
+        tick.now = Duration::from_secs(1);
+        tick.memory_psi = psi(11.0, 5.0);
+        let plan = controller.tick(tick, &caps(), &agents);
+        assert_eq!(plan.levels.cpu, Metric::Value(Level::Critical));
+        assert_eq!(
+            plan.actions,
+            [
+                Action::SetAdmissionBlocked(true),
+                Action::ThawChildren(background.id.clone()),
+                Action::SetMemoryHigh {
+                    agent: background.id.clone(),
+                    bytes: Some(256 * MIB)
+                },
+                Action::Reclaim {
+                    agent: background.id.clone(),
+                    bytes: 64 * MIB
+                },
+            ]
+        );
+        tick.now = Duration::from_secs(2);
+        assert_eq!(
+            controller.tick(tick, &caps(), &agents).actions,
+            [Action::StopIdleDevServer(background.id.clone())]
+        );
+        tick.now = Duration::from_secs(3);
+        assert_eq!(
+            controller.tick(tick, &caps(), &agents).actions,
+            [Action::Evict(background.id)]
+        );
     }
 
     #[test]

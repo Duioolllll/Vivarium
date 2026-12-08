@@ -22,9 +22,11 @@ use vivarium_core::{
     OwnershipRecord, Platform, Priority,
 };
 
-use crate::integration::{codex_notify, executable, install_shims, load_config, Paths};
+use crate::integration::{
+    codex_notify, executable, install_shims, load_config, remove_shims, Paths,
+};
 use crate::rpc::{Message, Reply, RpcError, Socket};
-use crate::store::{Agent, StopIntent, Store};
+use crate::store::{Agent, StopIntent, Store, Throttle};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const TERM_GRACE: Duration = Duration::from_secs(2);
@@ -53,7 +55,15 @@ pub trait Backend: Send + 'static {
         Metric::Unavailable
     }
     fn snapshot(&self, record: &OwnershipRecord, copy: &[String]) -> Result<u64>;
-    fn restore(&self, worktree: &Path, id: &AgentId, cp: u64, copy: &[String]) -> Result<u64>;
+    /// Persist the auto-snapshot before applying the requested checkpoint.
+    fn restore(
+        &self,
+        worktree: &Path,
+        id: &AgentId,
+        cp: u64,
+        copy: &[String],
+        persist: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<u64>;
     fn swap_room(&self, _record: &OwnershipRecord) -> Metric<u64> {
         Metric::Unavailable
     }
@@ -167,7 +177,6 @@ struct Engine<B> {
     cpu_weight: Option<u32>,
     cpu_max: Option<(u64, u64)>,
     io_weight: Option<u32>,
-    host_memory: Option<HostMemory>,
     metrics: HashMap<AgentId, LiveMetrics>,
     observations: HashMap<AgentId, detect::Observation>,
     start: Instant,
@@ -252,7 +261,6 @@ impl<B: Backend> Engine<B> {
             cpu_weight: None,
             cpu_max: None,
             io_weight: None,
-            host_memory: None,
             start: Instant::now(),
         };
         engine.recover()?;
@@ -261,18 +269,23 @@ impl<B: Backend> Engine<B> {
 
     fn recover(&mut self) -> Result<()> {
         // Seed reservations before considering any queued jobs.
-        let agents = self.store.agents()?;
-        for agent in agents.iter().filter(|agent| agent.ownership.is_some()) {
-            self.admission.recover(job(agent), Metric::Unavailable)?;
-        }
-        for agent in agents {
+        let mut agents = self.store.agents()?;
+        for agent in &mut agents {
+            // Older rows recorded one throttle cause in the display reason.
+            if agent.state == AgentState::Throttled && agent.throttle.reason().is_none() {
+                agent.throttle = Throttle::from_reason(agent.reason.as_deref());
+            }
+            if agent.ownership.is_some() {
+                self.admission.recover(job(agent), Metric::Unavailable)?;
+            }
             self.agents.insert(agent.id.clone(), agent.clone());
-            let Some(record) = &agent.ownership else {
-                if agent.state.treatment().requires_admission {
-                    self.enqueue(&agent)?;
-                }
-                continue;
-            };
+        }
+        for agent in agents
+            .iter()
+            .filter(|agent| agent.ownership.is_some())
+            .cloned()
+        {
+            let record = agent.ownership.as_ref().expect("owned agent");
             if self
                 .backend
                 .verify(record)
@@ -286,9 +299,24 @@ impl<B: Backend> Engine<B> {
                     self.change(agent, AgentState::Running, "daemon_recovered", None)?;
                 } else if agent.state.treatment().requires_admission {
                     self.change(agent, AgentState::Running, "launch_recovered", None)?;
+                } else if agent.state == AgentState::Error {
+                    let (state, reason) = agent.verified_state("ownership_reverified");
+                    self.change(agent, state, reason, None)?;
                 }
             } else {
                 self.observe_unverified(agent)?;
+            }
+        }
+        for agent in agents {
+            if agent.ownership.is_none() && agent.state.treatment().requires_admission {
+                // A queued launch error is persisted by apply_admission. Keep
+                // recovering the other agents if the workload fails to start.
+                if let Err(err) = self.enqueue(&agent) {
+                    let current = self.get(&agent.id)?;
+                    if current.state != AgentState::Error {
+                        return Err(err);
+                    }
+                }
             }
         }
         Ok(())
@@ -371,6 +399,9 @@ impl<B: Backend> Engine<B> {
         cp: Option<u64>,
     ) -> Result<()> {
         let from = agent.state;
+        if !from.can_transition_to(state) {
+            bail!("invalid agent state transition from {from:?} to {state:?}");
+        }
         let event = Event {
             ts: timestamp(),
             agent: Some(agent.id.clone()),
@@ -386,7 +417,20 @@ impl<B: Backend> Engine<B> {
         };
         agent.state = state;
         agent.reason = Some(reason.into());
-        self.put(agent, Some(event))
+        let ended = agent.ownership.is_none()
+            && matches!(
+                state,
+                AgentState::Done | AgentState::Error | AgentState::Evicted
+            );
+        if ended {
+            agent.throttle = Throttle::default();
+        }
+        let id = agent.id.clone();
+        self.put(agent, Some(event))?;
+        if ended && remove_shims(&self.paths.runtime, &id).is_err() {
+            eprintln!("vivarium: cannot remove PATH shims for {id}");
+        }
+        Ok(())
     }
 
     fn estimate(&self, signature: &CommandSignature, default: u64) -> Result<u64> {
@@ -428,6 +472,7 @@ impl<B: Backend> Engine<B> {
             estimate,
             memory_max: config.admission.memory_max_bytes(estimate),
             reason: None,
+            throttle: Throttle::default(),
             stop_intent: None,
         };
         self.change(agent.clone(), AgentState::Queued, "admission", None)?;
@@ -436,8 +481,7 @@ impl<B: Backend> Engine<B> {
     }
 
     fn enqueue(&mut self, agent: &Agent) -> Result<()> {
-        // An unavailable measurement never admits new work.
-        let host = self.host_memory.unwrap_or(UNKNOWN_MEMORY);
+        let host = self.admission_memory();
         let decision = self.admission.submit(job(agent), host)?;
         if decision.admitted() {
             self.apply_admission(decision)?;
@@ -561,6 +605,7 @@ impl<B: Backend> Engine<B> {
     fn stop(&mut self, id: &AgentId) -> Result<AgentView> {
         let mut agent = self.get(id)?;
         if agent.state == AgentState::Done && agent.ownership.is_none() {
+            remove_shims(&self.paths.runtime, id)?;
             return Ok(self.view(&agent));
         }
         if agent.ownership.is_some() {
@@ -625,10 +670,11 @@ impl<B: Backend> Engine<B> {
             let (state, reason) = if matches!(exit_code, Metric::Value(code) if code != 0) {
                 (AgentState::Error, "session_exit_nonzero")
             } else if matches!(exit_code, Metric::Unavailable)
-                && matches!(
-                    agent.reason.as_deref(),
-                    Some("launch_prepared" | "launch_recovered" | "launch_failed")
-                )
+                && (agent.state == AgentState::Error
+                    || matches!(
+                        agent.reason.as_deref(),
+                        Some("launch_prepared" | "launch_recovered" | "launch_failed")
+                    ))
             {
                 (AgentState::Error, "launch_interrupted")
             } else {
@@ -671,9 +717,10 @@ impl<B: Backend> Engine<B> {
         let config = load_config(&self.paths.config, Some(&agent.repo))?;
         let saved = self
             .backend
-            .restore(worktree, id, cp, &config.worktree.copy_untracked)
+            .restore(worktree, id, cp, &config.worktree.copy_untracked, |saved| {
+                self.store.snapshot(id, saved, &timestamp())
+            })
             .context("failed to restore the checkpoint")?;
-        self.store.snapshot(id, saved, &timestamp())?;
         let state = agent.state;
         self.change(agent, state, "checkpoint_restored", Some(saved))?;
         Ok(saved)
@@ -705,7 +752,11 @@ impl<B: Backend> Engine<B> {
             _ => bail!("unsupported agent event"),
         };
         self.verify(&agent)?;
-        if agent.stop_intent.is_none() && agent.state.can_transition_to(state) {
+        if agent.stop_intent.is_none()
+            && agent.state.treatment().has_live_scope
+            && agent.state != AgentState::Throttled
+            && agent.state.can_transition_to(state)
+        {
             self.change(agent, state, reason, None)?;
             self.trust_hook(id);
         }

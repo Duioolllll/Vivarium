@@ -166,7 +166,15 @@ fn restore_refuses_to_overwrite_an_unselected_file_and_keeps_autosnapshot() {
     let path = worktree::create(root, &agent, &list).unwrap();
     assert_eq!(worktree::snapshot(&path, &agent, &list).unwrap(), 1);
     fs::write(path.join(".env"), "current version").unwrap();
-    assert!(worktree::restore(&path, &agent, 1, &[]).is_err());
+    let mut saved = None;
+    assert!(
+        worktree::restore_with_registration(&path, &agent, 1, &[], |checkpoint| {
+            saved = Some(checkpoint);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(saved, Some(2));
     assert_eq!(
         fs::read_to_string(path.join(".env")).unwrap(),
         "current version"

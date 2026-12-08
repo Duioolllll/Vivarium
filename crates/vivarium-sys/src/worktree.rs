@@ -99,6 +99,18 @@ pub fn restore(
     target: u64,
     copy_untracked: &[String],
 ) -> Result<u64, PlatformError> {
+    restore_with_registration(worktree, agent, target, copy_untracked, |_| Ok(()))
+}
+
+/// Register the auto-snapshot while holding the worktree locks and before
+/// making any changes to the working files or index.
+pub fn restore_with_registration(
+    worktree: &Path,
+    agent: &AgentId,
+    target: u64,
+    copy_untracked: &[String],
+    register: impl FnOnce(u64) -> Result<(), PlatformError>,
+) -> Result<u64, PlatformError> {
     let worktree = Managed::open(worktree, agent)?;
     let _guard = lock(&worktree.gitdir.join("vivarium-checkpoints.lock"))?;
     let reference = format!("{}{target}", ref_prefix(agent));
@@ -113,6 +125,7 @@ pub fn restore(
         text(git(&worktree.path).args(["rev-parse", "--verify", &format!("{commit}^2^{{tree}}")]))?;
     let mut held_index = IndexLock::take(&worktree)?;
     let prior = save(&worktree, agent, copy_untracked)?;
+    register(prior.number)?;
     let scratch = Scratch::new(&worktree.gitdir)?;
     let stage = scratch.0.join("staged");
     checked(index_git(&worktree.path, &stage).args(["read-tree", &target_index]))?;

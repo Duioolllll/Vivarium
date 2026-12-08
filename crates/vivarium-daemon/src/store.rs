@@ -17,9 +17,17 @@ pub(crate) struct Agent {
     pub estimate: u64,
     pub memory_max: u64,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub throttle: Throttle,
     // Set before stopping the workload so recovery can resume an interrupted stop.
     #[serde(default)]
     pub stop_intent: Option<StopIntent>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Throttle {
+    pub memory_high: bool,
+    pub cpu_freeze: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

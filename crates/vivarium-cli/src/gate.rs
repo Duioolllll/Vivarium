@@ -1,7 +1,8 @@
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
@@ -117,21 +118,74 @@ pub fn execute(
 }
 
 fn unshimmed_program(paths: &Paths, program: &str) -> Result<PathBuf> {
+    let shim_root = paths.runtime.join("shims").canonicalize().ok();
+    let shim_root = shim_root.as_deref();
     if program.contains('/') {
-        return Ok(PathBuf::from(program));
+        let candidate = PathBuf::from(program);
+        if is_within_shim_root(&candidate, shim_root)
+            || (candidate.is_file() && is_shim_script(&candidate))
+        {
+            bail!("cannot gate a Vivarium shim directly ({program})");
+        }
+        return Ok(candidate);
     }
     let paths_env = std::env::var_os("PATH").context("PATH is not set")?;
-    let shim_root = paths.runtime.join("shims");
     for dir in std::env::split_paths(&paths_env) {
-        if dir.starts_with(&shim_root) {
+        let search_dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &dir
+        };
+        if is_within_shim_root(search_dir, shim_root) {
             continue;
         }
         let candidate = dir.join(program);
-        if std::fs::metadata(&candidate)
+        if fs::metadata(&candidate)
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            && !is_within_shim_root(&candidate, shim_root)
+            && !is_shim_script(&candidate)
         {
             return Ok(candidate);
         }
     }
     bail!("executable not found ({program})");
+}
+
+fn is_within_shim_root(path: &Path, shim_root: Option<&Path>) -> bool {
+    shim_root.is_some_and(|root| path.canonicalize().is_ok_and(|path| path.starts_with(root)))
+}
+
+fn is_shim_script(path: &Path) -> bool {
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    // Match the invocation written by the daemon, even when the shim is copied
+    // out of the runtime directory. Ordinary binaries only need a prefix read.
+    const PREFIX: &[u8] = b"#!/bin/sh\nexec '";
+    let mut header = [0; PREFIX.len()];
+    if file.read_exact(&mut header).is_err() || header != PREFIX {
+        return false;
+    }
+    let mut invocation = String::new();
+    // A shell-quoted Linux path fits in 32 KiB even after escaping apostrophes.
+    if file
+        .take(32 * 1024)
+        .read_to_string(&mut invocation)
+        .is_err()
+    {
+        return false;
+    }
+    let mut rest = invocation.as_str();
+    while let Some((_, after_quote)) = rest.split_once('\'') {
+        if let Some(after_escape) = after_quote.strip_prefix("\"'\"'") {
+            rest = after_escape;
+        } else {
+            return after_quote.starts_with(" __shim --config '");
+        }
+    }
+    false
 }

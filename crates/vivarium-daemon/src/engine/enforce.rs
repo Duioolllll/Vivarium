@@ -4,10 +4,37 @@ use vivarium_core::{Psi, PsiResource};
 use super::*;
 use crate::store::Sample;
 
+impl Throttle {
+    pub(super) fn from_reason(reason: Option<&str>) -> Self {
+        Self {
+            memory_high: reason == Some("memory_high"),
+            cpu_freeze: reason == Some("cpu_freeze"),
+        }
+    }
+
+    pub(super) fn reason(self) -> Option<&'static str> {
+        match (self.memory_high, self.cpu_freeze) {
+            (true, false) => Some("memory_high"),
+            (false, true) => Some("cpu_freeze"),
+            (true, true) => Some("memory_high,cpu_freeze"),
+            (false, false) => None,
+        }
+    }
+}
+
+impl Agent {
+    pub(super) fn verified_state(&self, reason: &'static str) -> (AgentState, &'static str) {
+        self.throttle
+            .reason()
+            .map_or((AgentState::Running, reason), |cause| {
+                (AgentState::Throttled, cause)
+            })
+    }
+}
+
 impl<B: Backend> Engine<B> {
     pub(super) fn tick(&mut self) -> Result<()> {
         let host = self.backend.platform().host_memory().ok();
-        self.host_memory = host;
         let mut candidates = Vec::new();
         let active: Vec<_> = self
             .agents
@@ -33,8 +60,9 @@ impl<B: Backend> Engine<B> {
                     None
                 };
                 if let Some(reason) = reason {
-                    self.change(agent.clone(), AgentState::Running, reason, None)?;
-                    agent.state = AgentState::Running;
+                    let (state, reason) = agent.verified_state(reason);
+                    self.change(agent.clone(), state, reason, None)?;
+                    agent.state = state;
                 }
                 self.detect(&mut agent)?;
                 let record = agent.ownership.as_ref().expect("active agent has a record");
@@ -75,13 +103,42 @@ impl<B: Backend> Engine<B> {
             }
         }
 
-        while let Some(decision) = self.admission.retry_next(memory) {
+        while self
+            .agents
+            .values()
+            .any(|agent| agent.state.treatment().requires_admission && agent.ownership.is_none())
+        {
+            let host = self.admission_memory();
+            let Some(decision) = self.admission.retry_next(host) else {
+                break;
+            };
             if !decision.admitted() {
                 break;
             }
             self.apply_admission(decision)?;
         }
         Ok(())
+    }
+
+    pub(super) fn admission_memory(&mut self) -> HostMemory {
+        let platform = self.backend.platform();
+        for agent in self.agents.values() {
+            let Some(record) = &agent.ownership else {
+                continue;
+            };
+            let usage = self
+                .backend
+                .verify(record)
+                .ok()
+                .and_then(|()| platform.usage(&agent.id).ok())
+                .map_or(Metric::Unavailable, |sample| {
+                    Metric::Value(sample.memory_current)
+                });
+            self.admission.update_usage(&agent.id, usage);
+        }
+        // Gate child usage is not separately attributable, so it remains
+        // unavailable and the full build reservation stays in the ledger.
+        platform.host_memory().unwrap_or(UNKNOWN_MEMORY)
     }
 
     fn psi(&self, resource: PsiResource) -> Metric<Psi> {
@@ -150,12 +207,12 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    fn enforce(&mut self, action: Action) -> Result<()> {
+    pub(super) fn enforce(&mut self, action: Action) -> Result<()> {
         match action {
             Action::SetAdmissionBlocked(blocked) => self.admission.set_blocked(blocked),
             Action::SetGateTokenLimit(limit) => self.gate.set_token_limit(limit),
             Action::SetMemoryHigh { agent, bytes } => {
-                let entry = self.get(&agent)?;
+                let mut entry = self.get(&agent)?;
                 self.verify(&entry)?;
                 let limit = bytes.unwrap_or(entry.memory_max);
                 self.backend.platform().set_limits(
@@ -165,7 +222,8 @@ impl<B: Backend> Engine<B> {
                         ..Limits::default()
                     },
                 )?;
-                self.mark_throttle(entry, bytes.is_some(), "memory_high")?;
+                entry.throttle.memory_high = bytes.is_some();
+                self.mark_throttle(entry)?;
             }
             Action::Reclaim { agent, bytes } => {
                 let entry = self.get(&agent)?;
@@ -197,10 +255,11 @@ impl<B: Backend> Engine<B> {
             }
             Action::FreezeChildren(ref id) | Action::ThawChildren(ref id) => {
                 let freeze = matches!(action, Action::FreezeChildren(_));
-                let entry = self.get(id)?;
+                let mut entry = self.get(id)?;
                 self.verify(&entry)?;
                 self.backend.platform().freeze_children(id, freeze)?;
-                self.mark_throttle(entry, freeze, "cpu_freeze")?;
+                entry.throttle.cpu_freeze = freeze;
+                self.mark_throttle(entry)?;
             }
             Action::SetIoWeight(value) => {
                 self.io_weight = value;
@@ -229,10 +288,10 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn mark_throttle(&mut self, entry: Agent, enabled: bool, reason: &str) -> Result<()> {
-        if enabled {
+    fn mark_throttle(&mut self, entry: Agent) -> Result<()> {
+        if let Some(reason) = entry.throttle.reason() {
             self.change(entry, AgentState::Throttled, reason, None)?;
-        } else if entry.state == AgentState::Throttled && entry.reason.as_deref() == Some(reason) {
+        } else if entry.state == AgentState::Throttled {
             let gated = self
                 .tickets
                 .values()
@@ -243,6 +302,8 @@ impl<B: Backend> Engine<B> {
                 AgentState::Running
             };
             self.change(entry, target, "pressure_relieved", None)?;
+        } else {
+            self.put(entry, None)?;
         }
         Ok(())
     }

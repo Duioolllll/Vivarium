@@ -28,6 +28,16 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const SCHEDULER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+// Lifecycle replies wait for the work itself: worktree creation (git, up to
+// 120s), launch and ownership verification, or a checkpoint restore. Their
+// deadlines must exceed that path, or a client could see a timeout while the
+// agent still starts and then launch a duplicate on retry.
+const LIFECYCLE_SCHEDULER_TIMEOUT: Duration = Duration::from_secs(240);
+const LIFECYCLE_CLIENT_TIMEOUT: Duration = Duration::from_secs(270);
+
+fn lifecycle(method: &str) -> bool {
+    matches!(method, "run" | "resume" | "stop" | "restore")
+}
 const BUSY: i32 = -32001;
 const RESPONSE_TIMEOUT: i32 = -32002;
 
@@ -59,7 +69,10 @@ impl RpcError {
     }
 
     fn timeout() -> Self {
-        Self::new(RESPONSE_TIMEOUT, "vivarium daemon did not answer in time")
+        Self::new(
+            RESPONSE_TIMEOUT,
+            "vivarium daemon did not answer in time; the operation may still complete, check `vivarium ls`",
+        )
     }
 }
 
@@ -256,6 +269,7 @@ struct ConnectionLimits {
     first_request_timeout: Duration,
     idle_timeout: Duration,
     response_timeout: Duration,
+    lifecycle_timeout: Duration,
 }
 
 impl Default for ConnectionLimits {
@@ -266,6 +280,7 @@ impl Default for ConnectionLimits {
             first_request_timeout: FIRST_REQUEST_TIMEOUT,
             idle_timeout: IDLE_TIMEOUT,
             response_timeout: SCHEDULER_RESPONSE_TIMEOUT,
+            lifecycle_timeout: LIFECYCLE_SCHEDULER_TIMEOUT,
         }
     }
 }
@@ -308,7 +323,11 @@ impl Session<'_> {
             self.id,
             method,
             params,
-            self.limits.response_timeout,
+            if lifecycle(method) {
+                self.limits.lifecycle_timeout
+            } else {
+                self.limits.response_timeout
+            },
         );
         if method == "gate.acquire"
             && self.gate == GateState::Idle
@@ -699,6 +718,9 @@ impl Client {
             // The attach response contains the terminal's exit status.
             let timeout = if method == "attach" {
                 None
+            } else if lifecycle(method) {
+                self.response_timeout
+                    .map(|timeout| timeout.max(LIFECYCLE_CLIENT_TIMEOUT))
             } else {
                 self.response_timeout
             };
@@ -742,7 +764,7 @@ impl Client {
             let _ = self.stream.shutdown(Shutdown::Both);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "timed out waiting for a response from the vivarium daemon",
+                "timed out waiting for a response from the vivarium daemon; the operation may still complete, check `vivarium ls`",
             )
             .into());
         }
@@ -908,7 +930,9 @@ mod tests {
         let err = client.call::<Value>("ls", json!({})).unwrap_err();
         let rpc_error = err.downcast_ref::<RpcError>().unwrap();
         assert_eq!(rpc_error.code, -32002);
-        assert_eq!(rpc_error.message, "vivarium daemon did not answer in time");
+        assert!(rpc_error
+            .message
+            .starts_with("vivarium daemon did not answer in time"));
         assert_eq!(client.stream.read(&mut [0]).unwrap(), 0);
         worker.unwrap().join().unwrap();
         assert!(limits.ordinary.acquire().is_some());
@@ -917,6 +941,32 @@ mod tests {
             panic!("expected the scheduler request");
         };
         assert!(reply.send(Ok(Reply::Value(json!([])))).is_err());
+    }
+
+    #[test]
+    fn lifecycle_calls_wait_for_the_lifecycle_deadline() {
+        let (scheduler, requests) = mpsc::sync_channel(1);
+        let limits = Arc::new(ConnectionLimits {
+            response_timeout: Duration::from_millis(40),
+            lifecycle_timeout: Duration::from_secs(5),
+            ..limits()
+        });
+        let (mut client, worker) = connect(1, &scheduler, &limits);
+        client.response_timeout = Some(Duration::from_millis(40));
+        let answer = thread::spawn(move || {
+            let Message::Request { method, reply, .. } = requests.recv().unwrap() else {
+                panic!("expected the scheduler request");
+            };
+            assert_eq!(method, "run");
+            // Longer than the ordinary deadlines on both sides.
+            thread::sleep(Duration::from_millis(200));
+            reply.send(Ok(Reply::Value(json!({"id":"a1"})))).unwrap();
+        });
+        let value = client.call::<Value>("run", json!({})).unwrap();
+        assert_eq!(value, json!({"id":"a1"}));
+        answer.join().unwrap();
+        drop(client);
+        worker.unwrap().join().unwrap();
     }
 
     #[test]

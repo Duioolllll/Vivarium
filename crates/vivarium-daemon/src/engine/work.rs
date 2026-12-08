@@ -969,6 +969,9 @@ impl<B: Backend> Engine<B> {
         let background = agent.priority == Priority::Background;
         let limits = Limits {
             memory_max: Some(agent.memory_max),
+            // D28: a capped agent must hit its own memcg limit instead of
+            // spilling past it into host swap.
+            memory_swap_max: (self.caps.delegated_memory && self.caps.swap).then_some(0),
             cpu_weight: agent.cpu_weight_under(background.then_some(self.cpu_weight).flatten()),
             cpu_max: agent.cpu_max_under(background.then_some(self.cpu_max).flatten()),
             ..Limits::default()

@@ -470,6 +470,10 @@ pub(crate) fn apply_limits(group: &Path, limits: &Limits) -> Result<(), Platform
     for (knob, value, memory) in knobs {
         if let Some(value) = value {
             let path = group.join(knob);
+            if knob == "memory.swap.max" && !path.exists() {
+                // Kernels without swap accounting have no knob and no swap to cap.
+                continue;
+            }
             let before = read(&path)?.trim().to_owned();
             changes.push((path, value, memory, before));
         }

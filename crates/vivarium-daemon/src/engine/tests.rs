@@ -20,6 +20,7 @@ struct FakeState {
     database: Option<PathBuf>,
     started: usize,
     launch_limits: Vec<Limits>,
+    swap: bool,
     cpu_weight: Option<u32>,
     cpu_max: Option<(u64, u64)>,
     memory_events: Option<MemoryEvents>,
@@ -72,8 +73,10 @@ pub(super) struct FakePlatform(Arc<Mutex<FakeState>>);
 
 impl Platform for FakePlatform {
     fn capabilities(&self) -> Capabilities {
+        let state = self.0.lock().unwrap();
         Capabilities {
-            delegated_memory: !self.0.lock().unwrap().process_group,
+            delegated_memory: !state.process_group,
+            swap: state.swap,
             cgroup_freeze: true,
             ..Capabilities::default()
         }
@@ -2738,5 +2741,41 @@ fn missing_cgroup_drops_controls_and_permission_failure_degrades_doctor() {
             .collect();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].1.errno, Some(errno));
+    }
+}
+
+#[test]
+fn capped_launch_disables_swap_only_when_delegated_with_swap() {
+    for (process_group, swap, expected) in [
+        (false, true, Some(0)),
+        (false, false, None),
+        (true, true, None),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n").unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let backend = FakePlatform::default();
+        {
+            let mut state = backend.0.lock().unwrap();
+            state.process_group = process_group;
+            state.swap = swap;
+        }
+        let mut engine = Engine::new(backend.clone(), paths).unwrap();
+        call(&mut engine, 1, "run", json!({"agent":"codex","repo":repo}));
+        engine.await_work();
+        let state = backend.0.lock().unwrap();
+        assert_eq!(state.launch_limits.len(), 1, "{process_group} {swap}");
+        assert_eq!(state.launch_limits[0].memory_swap_max, expected);
+        assert!(state.launch_limits[0].memory_max.is_some());
     }
 }

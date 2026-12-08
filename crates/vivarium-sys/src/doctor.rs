@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use vivarium_core::{admission::AvailableMemory, Capabilities, Metric, PlatformError, PsiResource};
+use vivarium_core::{admission::AdmissionSample, Capabilities, Metric, PlatformError, PsiResource};
 
 use crate::{cgroup, procfs, run_bounded, SYSTEMD_TIMEOUT};
 
@@ -12,25 +12,19 @@ pub fn detect() -> Capabilities {
     detect_with_group().0
 }
 
-pub fn report() -> (Capabilities, Result<AvailableMemory, PlatformError>) {
+pub fn report() -> (Capabilities, Result<AdmissionSample, PlatformError>) {
     report_with_timeout(SYSTEMD_TIMEOUT)
 }
 
 /// Read the same host report with a shorter per-command probe deadline.
 pub fn report_with_timeout(
     timeout: std::time::Duration,
-) -> (Capabilities, Result<AvailableMemory, PlatformError>) {
+) -> (Capabilities, Result<AdmissionSample, PlatformError>) {
     let (caps, group) = detect_with_group_timeout(timeout);
-    let available = (|| {
-        let host = procfs::host_memory()?;
-        let limit = group
-            .as_deref()
-            .map(cgroup::admission_memory_limit)
-            .transpose()?
-            .flatten();
-        Ok(AvailableMemory::new(host, limit))
-    })();
-    (caps, available)
+    let sample = procfs::host_memory().map(|host| {
+        AdmissionSample::from_cgroup(host, cgroup::admission_memory_limits(group.as_deref()))
+    });
+    (caps, sample)
 }
 
 pub(crate) fn detect_with_group() -> (Capabilities, Option<PathBuf>) {

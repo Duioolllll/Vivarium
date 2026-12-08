@@ -1364,7 +1364,8 @@ impl<B: Backend> Engine<B> {
         if agent.ownership.is_some() {
             if !self.admission.update_usage(id, Metric::Unavailable) {
                 self.admission.cancel(id);
-                self.admission.recover(job(&agent), Metric::Unavailable)?;
+                self.admission
+                    .recover(job(&agent, self.caps.delegated_memory), Metric::Unavailable)?;
             }
             if agent.stop_intent.is_some() {
                 self.retry_stop(agent, self.start.elapsed())
@@ -2105,7 +2106,7 @@ mod tests {
         engine.put(agent.clone(), None).unwrap();
         engine
             .admission
-            .recover(job(&agent), Metric::Unavailable)
+            .recover(job(&agent, true), Metric::Unavailable)
             .unwrap();
         let (reply, launched) = mpsc::channel();
         engine
@@ -2159,7 +2160,7 @@ mod tests {
         agent.ownership = None;
         engine
             .admission
-            .recover(job(&agent), Metric::Unavailable)
+            .recover(job(&agent, true), Metric::Unavailable)
             .unwrap();
         engine.put(agent.clone(), None).unwrap();
         for tick in [0, 1] {
@@ -2184,7 +2185,7 @@ mod tests {
         agent.ownership = None;
         engine
             .admission
-            .recover(job(&agent), Metric::Unavailable)
+            .recover(job(&agent, true), Metric::Unavailable)
             .unwrap();
         engine.put(agent.clone(), None).unwrap();
         let (reply, stopped) = mpsc::channel();

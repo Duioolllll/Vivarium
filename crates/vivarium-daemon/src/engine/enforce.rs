@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use vivarium_core::pressure::{
     Action, AgentPressure, Level, MemoryStage, PressureLevels, PressureSample,
@@ -404,6 +405,18 @@ impl<B: Backend> Engine<B> {
                     break;
                 };
                 if !decision.admitted() {
+                    let agent = self.get(&decision.id)?;
+                    if (decision.reason == Reason::ReservationExceedsCapacity
+                        || has_capacity_reason(&agent))
+                        && self.update_queue_reason(agent, decision.reason, &decision.memory)?
+                    {
+                        self.record_admission(
+                            "admission",
+                            Some(&decision.id),
+                            decision.reason.as_str(),
+                            &decision.memory,
+                        );
+                    }
                     break;
                 }
                 self.record_admission(
@@ -414,6 +427,7 @@ impl<B: Backend> Engine<B> {
                 );
                 self.apply_admission(decision)?;
             }
+            self.refresh_capacity_diagnostics(&sample)?;
         }
         Ok(())
     }
@@ -594,60 +608,67 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn admission_memory(&mut self) -> AdmissionSample {
-        let Some((host, psi)) = self.prepare_admission_sample() else {
-            return AdmissionSample::UNAVAILABLE;
-        };
-        self.admission_sample(host, psi)
-    }
-
-    fn prepare_admission_sample(&mut self) -> Option<(HostMemory, Metric<Psi>)> {
         self.sample_builds();
         self.refresh_agent_admission_usage();
-        let host = self.backend.platform().host_memory().ok()?;
+        let Ok(host) = self.backend.platform().host_memory() else {
+            return AdmissionSample::UNAVAILABLE;
+        };
         let memory_psi = if self.admission.uses_memory_psi() {
             self.psi(PsiResource::Memory)
         } else {
             Metric::Unavailable
         };
-        Some((host, memory_psi))
+        self.admission_sample(host, memory_psi)
     }
 
-    pub(super) fn admission_memory_and_capacity(&mut self) -> (AdmissionSample, Option<u64>) {
-        let Some((host, memory_psi)) = self.prepare_admission_sample() else {
-            return (AdmissionSample::UNAVAILABLE, None);
-        };
-        let platform = self.backend.platform();
-        let Ok(limit) = platform.admission_cgroup_limit() else {
-            return (AdmissionSample::UNAVAILABLE, None);
-        };
-        let capacity = limit.as_ref().map_or(Some(host.total), |limit| {
-            platform
-                .admission_cgroup_capacity(limit)
-                .ok()
-                .map(|cap| host.total.min(cap))
-        });
-        (Self::with_cgroup_limit(host, memory_psi, limit), capacity)
-    }
-
-    fn admission_sample(&self, host: HostMemory, memory_psi: Metric<Psi>) -> AdmissionSample {
-        self.backend
-            .platform()
-            .admission_cgroup_limit()
-            .map_or(AdmissionSample::UNAVAILABLE, |limit| {
-                Self::with_cgroup_limit(host, memory_psi, limit)
-            })
-    }
-
-    fn with_cgroup_limit(
-        host: HostMemory,
-        memory_psi: Metric<Psi>,
-        limit: Option<vivarium_core::admission::CgroupMemoryLimit>,
-    ) -> AdmissionSample {
-        AdmissionSample {
-            total_bytes: host.total,
-            available: AvailableMemory::new(host, limit),
-            memory_psi,
+    fn admission_sample(&mut self, host: HostMemory, memory_psi: Metric<Psi>) -> AdmissionSample {
+        let mut sample =
+            AdmissionSample::from_cgroup(host, self.backend.platform().admission_cgroup_limits());
+        if let Some(reason) = sample
+            .cgroup_fallback_reason
+            .as_deref()
+            .filter(|_| !self.logged_cgroup_fallback)
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "vivarium: using host memory bounds for admission: {reason}"
+            );
+            self.logged_cgroup_fallback = true;
         }
+        sample.memory_psi = memory_psi;
+        sample
+    }
+
+    // Retry only considers the head and any eligible backfill. Check the
+    // absolute capacity of every ticket, including when launch workers are busy.
+    fn refresh_capacity_diagnostics(&mut self, sample: &AdmissionSample) -> Result<()> {
+        if !self.admission.has_queued() {
+            return Ok(());
+        }
+        let mut memory = self.admission.check_memory(sample, None);
+        let changes: Vec<_> = self
+            .admission
+            .queued_reservations()
+            .filter_map(|(id, bytes)| {
+                let agent = self.agents.get(id)?;
+                let reason = if memory.exceeds_capacity(bytes) {
+                    Reason::ReservationExceedsCapacity
+                } else if has_capacity_reason(agent) {
+                    Reason::QueueOrder
+                } else {
+                    return None;
+                };
+                Some((agent.clone(), bytes, reason))
+            })
+            .collect();
+        for (agent, bytes, reason) in changes {
+            memory.r_new_bytes = bytes;
+            let id = agent.id.clone();
+            if self.update_queue_reason(agent, reason, &memory)? {
+                self.record_admission("admission", Some(&id), reason.as_str(), &memory);
+            }
+        }
+        Ok(())
     }
 
     fn refresh_agent_admission_usage(&mut self) {
@@ -843,6 +864,9 @@ impl<B: Backend> Engine<B> {
                 count: Some(1),
                 errno,
                 admission_memory: None,
+                admission_total: None,
+                admission_fallback_reason: None,
+                diagnostic: None,
             };
             self.store.event(&event).map(|seq| {
                 self.enforcement_events.insert(key, (seq, 1));

@@ -11,7 +11,7 @@ pub const MB: u64 = 1_000_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("invalid {layer} vivarium config: {source}")]
+    #[error("invalid vivarium config")]
     Parse {
         layer: &'static str,
         #[source]

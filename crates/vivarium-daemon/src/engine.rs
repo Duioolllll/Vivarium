@@ -14,7 +14,7 @@ use chrono::{Local, SecondsFormat};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use vivarium_core::admission::{
-    Admission, AdmissionSample, AvailableMemory, Decision, Job, MemoryDecision,
+    Admission, AdmissionSample, AvailableMemory, Decision, Job, MemoryDecision, Reason,
 };
 use vivarium_core::config::{
     AdmissionConfig, AgentConfig, Config, ResourceSource, ResourceSources, MB,
@@ -236,6 +236,7 @@ struct Engine<B> {
     memory_blocked: Arc<std::sync::atomic::AtomicBool>,
     start: Instant,
     caps: Capabilities,
+    logged_cgroup_fallback: bool,
     tools_available: [bool; 2],
     last_slow_step: Option<Duration>,
 }
@@ -244,12 +245,63 @@ fn timestamp() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
-fn job(agent: &Agent) -> Job {
+fn job(agent: &Agent, delegated_memory: bool) -> Job {
     Job {
         id: agent.id.clone(),
         priority: agent.priority,
-        expected_peak_bytes: Some(agent.estimate),
+        expected_peak_bytes: Some(agent_reserve(agent, delegated_memory)),
     }
+}
+
+fn agent_reserve(agent: &Agent, delegated_memory: bool) -> u64 {
+    admission_reserve(
+        agent.uncapped_estimate.unwrap_or(agent.estimate),
+        agent.memory_max,
+        agent.resource_sources,
+        cap_is_enforceable(agent, delegated_memory),
+    )
+}
+
+fn cap_is_enforceable(agent: &Agent, delegated_memory: bool) -> bool {
+    delegated_memory
+        && agent
+            .ownership
+            .as_ref()
+            .map_or(true, |record| !record.cgroup.is_empty())
+}
+
+fn automatic_reserve(sources: ResourceSources) -> bool {
+    matches!(
+        sources.memory_reserve,
+        ResourceSource::Auto | ResourceSource::History | ResourceSource::Default
+    )
+}
+
+fn manual_memory_max(sources: ResourceSources) -> bool {
+    matches!(
+        sources.memory_max,
+        ResourceSource::Cli | ResourceSource::Repo | ResourceSource::Global
+    )
+}
+
+fn admission_reserve(
+    estimate: u64,
+    memory_max: u64,
+    sources: ResourceSources,
+    delegated_memory: bool,
+) -> u64 {
+    if delegated_memory && automatic_reserve(sources) && manual_memory_max(sources) {
+        estimate.min(memory_max)
+    } else {
+        estimate
+    }
+}
+
+fn has_capacity_reason(agent: &Agent) -> bool {
+    agent
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.starts_with(Reason::ReservationExceedsCapacity.as_str()))
 }
 
 fn signature_string(signature: &CommandSignature) -> Result<String> {
@@ -371,6 +423,7 @@ impl<B: Backend> Engine<B> {
             shims_dirty: true,
             shims_cleanup_active: false,
             caps: backend.platform().capabilities(),
+            logged_cgroup_fallback: false,
             tools_available: [executable("tmux".as_ref()), executable("git".as_ref())],
             last_slow_step: None,
             backend,
@@ -399,20 +452,38 @@ impl<B: Backend> Engine<B> {
             start: Instant::now(),
         };
         engine.recover_builds()?;
-        engine.recover()?;
+        engine.recover(&config)?;
         Ok(engine)
     }
 
-    fn recover(&mut self) -> Result<()> {
+    fn recover(&mut self, config: &Config) -> Result<()> {
         // Seed reservations before considering any queued jobs.
         let mut agents = self.store.agents()?;
         for agent in &mut agents {
+            // A legacy capped row can hold only the effective reservation.
+            let mut changed = false;
+            if !cap_is_enforceable(agent, self.caps.delegated_memory)
+                && agent.uncapped_estimate.is_none()
+                && automatic_reserve(agent.resource_sources)
+                && (manual_memory_max(agent.resource_sources)
+                    || (agent.resource_sources.memory_max == ResourceSource::Auto
+                        && agent.estimate == agent.memory_max))
+            {
+                agent.uncapped_estimate = Some(self.legacy_uncapped_estimate(agent, config)?);
+                changed = true;
+            }
+            let estimate = agent_reserve(agent, self.caps.delegated_memory);
+            if changed || estimate != agent.estimate {
+                agent.estimate = estimate;
+                self.store.save(agent, None)?;
+            }
             // Older rows recorded one throttle cause in the display reason.
             if agent.state == AgentState::Throttled && agent.throttle.reason().is_none() {
                 agent.throttle = Throttle::from_reason(agent.reason.as_deref());
             }
             if agent.ownership.is_some() {
-                self.admission.recover(job(agent), Metric::Unavailable)?;
+                self.admission
+                    .recover(job(agent, self.caps.delegated_memory), Metric::Unavailable)?;
                 if agent.reason.as_deref() == Some("eviction_checkpoint_failed") {
                     self.checkpoint_holds.insert(agent.id.clone());
                 }
@@ -441,8 +512,10 @@ impl<B: Backend> Engine<B> {
                 agent.state = AgentState::Queued;
             }
             if agent.state.treatment().requires_admission {
-                self.admission
-                    .submit(job(&agent), AdmissionSample::UNAVAILABLE)?;
+                self.admission.submit(
+                    job(&agent, self.caps.delegated_memory),
+                    AdmissionSample::UNAVAILABLE,
+                )?;
             }
         }
         Ok(())
@@ -537,6 +610,9 @@ impl<B: Backend> Engine<B> {
             count: None,
             errno: None,
             admission_memory: None,
+            admission_total: None,
+            admission_fallback_reason: None,
+            diagnostic: None,
         };
         agent.state = state;
         agent.reason = Some(reason.into());
@@ -584,15 +660,14 @@ impl<B: Backend> Engine<B> {
 
     fn agent_estimate(
         &self,
-        run: &Run,
+        agent: &str,
         repo: &Path,
         config: &Config,
+        provider: &AgentConfig,
         capacity: u64,
-        manual_max: Option<u64>,
         binary: Option<&BinaryIdentity>,
     ) -> Result<(u64, ResourceSource)> {
-        let provider = &config.agents[&run.agent];
-        let (signature, legacy) = agent_signatures(repo, &run.agent, provider)?;
+        let (signature, legacy) = agent_signatures(repo, agent, provider)?;
         let peaks = self.store.agent_peaks(&signature, &legacy)?;
         let quantile = quantile(&peaks, config.admission.estimate_quantile);
         let bound = if let Some(binary) = binary.filter(|_| capacity > 0) {
@@ -602,7 +677,7 @@ impl<B: Backend> Engine<B> {
                 config.history,
                 chrono::Utc::now().timestamp(),
                 capacity,
-                manual_max,
+                None,
             )
         } else {
             None
@@ -611,7 +686,7 @@ impl<B: Backend> Engine<B> {
             (_, Some(bound)) => {
                 let inflated = config.admission.inflate_bytes(bound.bytes);
                 if bound.capped || inflated > bound.cap {
-                    eprintln!("vivarium: memory history for {} reached its reservation cap. Review or set a manual memory max with --memory-max or memory_max_mb.", run.agent);
+                    eprintln!("vivarium: memory history for {agent} reached its reservation cap. Review or set a manual memory max with --memory-max or memory_max_mb.");
                 }
                 let from_quantile = quantile.map_or(0, |peak| config.admission.inflate_bytes(peak));
                 config
@@ -626,6 +701,35 @@ impl<B: Backend> Engine<B> {
             ResourceSource::Default
         };
         Ok((estimate, source))
+    }
+
+    fn legacy_uncapped_estimate(&self, agent: &Agent, config: &Config) -> Result<u64> {
+        let fallback = agent
+            .estimate
+            .max(config.admission.estimate_bytes(None))
+            .max(AdmissionConfig::default().estimate_bytes(None));
+        let Some(provider) = agent
+            .command
+            .as_ref()
+            .or_else(|| config.agents.get(&agent.provider))
+        else {
+            return Ok(fallback);
+        };
+        let capacity = self
+            .backend
+            .platform()
+            .host_memory()
+            .map_or(0, |host| host.total);
+        let binary = binary_identity(&agent.repo, &provider.cmd);
+        let (estimate, _) = self.agent_estimate(
+            &agent.provider,
+            &agent.repo,
+            config,
+            provider,
+            capacity,
+            binary.as_ref(),
+        )?;
+        Ok(fallback.max(estimate))
     }
 
     fn agent_for_run(&self, run: &Run) -> Option<&Agent> {
@@ -651,7 +755,7 @@ impl<B: Backend> Engine<B> {
             .get(&run.agent)
             .context("specify a supported agent")?;
         let mut sources = config.resource_sources(&run.agent);
-        let (sample, capacity) = self.admission_memory_and_capacity();
+        let sample = self.admission_memory();
         let max = prefer_cli(
             run.memory_max_bytes,
             provider.memory_max_mb.map(|mb| mb * MIB),
@@ -666,34 +770,27 @@ impl<B: Backend> Engine<B> {
             provider.memory_reserve_mb.map(|mb| mb * MIB),
             &mut sources.memory_reserve,
         );
-        let estimate = if let Some(reserve) = reserve {
+        let uncapped_estimate = if let Some(reserve) = reserve {
             anyhow::ensure!(reserve >= MIB, "memory reserve must be at least 1 MiB");
             config.admission.floor_bytes(reserve)
         } else {
             let (bytes, source) = self.agent_estimate(
-                &run,
+                &run.agent,
                 &repo,
                 &config,
-                capacity.unwrap_or(0),
-                enforced_max,
+                provider,
+                sample.total.bytes,
                 binary,
             )?;
             sources.memory_reserve = source;
             bytes
         };
-        // A workload capped by memory.max can never use more than that cap, so
-        // an automatic estimate above a manual max only over-reserves. Lower
-        // it to the cap. A reserve the user set explicitly is still validated.
-        let estimate = match (reserve, enforced_max) {
-            (None, Some(max)) if max > 0 => estimate.min(max),
-            _ => estimate,
-        };
-        if let Some(capacity) = capacity {
-            anyhow::ensure!(
-                estimate <= capacity,
-                "memory reserve ({estimate} bytes) exceeds the admission total ({capacity} bytes)"
-            );
-        }
+        let estimate = admission_reserve(
+            uncapped_estimate,
+            max.unwrap_or(u64::MAX),
+            sources,
+            self.caps.delegated_memory,
+        );
         let memory_max = if let Some(max) = max {
             anyhow::ensure!(
                 max > 0 && (max >= estimate || (reserve.is_none() && enforced_max.is_none())),
@@ -749,6 +846,7 @@ impl<B: Backend> Engine<B> {
             state: AgentState::Queued,
             priority,
             estimate,
+            uncapped_estimate: Some(uncapped_estimate),
             memory_max,
             cpu_weight,
             cpu_max,
@@ -761,14 +859,18 @@ impl<B: Backend> Engine<B> {
             stop_intent: None,
         };
         self.change(agent.clone(), AgentState::Queued, "admission", None)?;
-        let decision = self.admission.submit(job(&agent), sample)?;
+        let decision = self
+            .admission
+            .submit(job(&agent, self.caps.delegated_memory), sample)?;
         self.finish_submission(agent, decision)?;
         Ok(self.view(&self.get(&id)?))
     }
 
     fn enqueue(&mut self, agent: &Agent) -> Result<()> {
         let host = self.admission_memory();
-        let decision = self.admission.submit(job(agent), host)?;
+        let decision = self
+            .admission
+            .submit(job(agent, self.caps.delegated_memory), host)?;
         self.finish_submission(agent.clone(), decision)
     }
 
@@ -781,10 +883,29 @@ impl<B: Backend> Engine<B> {
         );
         if decision.admitted() {
             self.apply_admission(decision)?;
-        } else if agent.reason.as_deref() != Some(decision.reason.as_str()) {
-            self.change(agent, AgentState::Queued, decision.reason.as_str(), None)?;
+        } else {
+            self.update_queue_reason(agent, decision.reason, &decision.memory)?;
         }
         Ok(())
+    }
+
+    fn update_queue_reason(
+        &mut self,
+        agent: Agent,
+        reason: Reason,
+        memory: &MemoryDecision,
+    ) -> Result<bool> {
+        let display = if reason == Reason::ReservationExceedsCapacity {
+            format!("{} ({})", reason.as_str(), memory.capacity_diagnostic())
+        } else {
+            reason.as_str().into()
+        };
+        if agent.reason.as_deref() != Some(&display) {
+            let state = agent.state;
+            self.change(agent, state, &display, None)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn record_admission(
@@ -809,6 +930,10 @@ impl<B: Backend> Engine<B> {
                 bytes: memory.a_bytes,
                 bound: memory.a_bound.clone(),
             }),
+            admission_total: Some(memory.total.clone()),
+            admission_fallback_reason: memory.cgroup_fallback_reason.clone(),
+            diagnostic: (reason == Reason::ReservationExceedsCapacity.as_str())
+                .then(|| memory.capacity_diagnostic()),
         };
         if self.store.event(&event).is_err() {
             eprintln!("vivarium: cannot record admission decision");
@@ -816,13 +941,14 @@ impl<B: Backend> Engine<B> {
     }
 
     fn apply_admission(&mut self, decision: Decision) -> Result<()> {
-        let agent = self.get(&decision.id)?;
+        let mut agent = self.get(&decision.id)?;
         if !agent.state.treatment().requires_admission
             || agent.ownership.is_some()
             || self.flights.contains_key(&decision.id)
         {
             bail!("stored agent state does not match the queue");
         }
+        agent.estimate = decision.memory.r_new_bytes;
         if let Err(err) = self.start_launch(agent) {
             self.admission.finish(&decision.id);
             let agent = self.get(&decision.id)?;
@@ -850,6 +976,10 @@ impl<B: Backend> Engine<B> {
         let id = agent.id.clone();
         let history = self.finished_sample(&agent, end, false, intent.state == AgentState::Evicted);
         agent.ownership = None;
+        let requeue = (intent.state == AgentState::Evicted).then(|| {
+            agent.estimate = agent_reserve(&agent, self.caps.delegated_memory);
+            job(&agent, self.caps.delegated_memory)
+        });
         self.change_with_history(
             agent,
             intent.state,
@@ -862,8 +992,8 @@ impl<B: Backend> Engine<B> {
         self.forget_controls(&id);
         self.stop_retry.remove(&id);
         self.checkpoint_holds.remove(&id);
-        if intent.state == AgentState::Evicted {
-            self.admission.evict(&id);
+        if let Some(job) = requeue {
+            self.admission.evict(job);
         } else {
             self.admission.cancel(&id);
             self.admission.finish(&id);

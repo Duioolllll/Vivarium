@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
-use vivarium_core::admission::{CgroupMemoryLimit, MemoryControl};
+use vivarium_core::admission::CgroupMemoryLimit;
 use vivarium_core::{
     AgentId, Capabilities, CgroupUsage, HostMemory, Limits, MemoryEvents, Metric, OwnershipRecord,
     Platform, PlatformError, PressureControls, Psi, PsiResource,
@@ -844,33 +844,8 @@ impl Platform for LinuxPlatform {
         procfs::host_memory()
     }
 
-    fn admission_cgroup_limit(&self) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
-        match &self.manager_group {
-            Some(group) => cgroup::admission_memory_limit(group),
-            None => Ok(None),
-        }
-    }
-
-    fn admission_cgroup_capacity(&self, limit: &CgroupMemoryLimit) -> Result<u64, PlatformError> {
-        let mut capacity = limit.limit_bytes;
-        let Some(manager) = &self.manager_group else {
-            return Ok(capacity);
-        };
-        let slice = manager.join(cgroup::VIVARIUM_SLICE);
-        let root = Path::new(cgroup::MOUNT);
-        for ancestor in slice.ancestors().take_while(|path| path.starts_with(root)) {
-            for control in [MemoryControl::Max, MemoryControl::High] {
-                let path = ancestor.join(control.file_name());
-                match cgroup::read(&path) {
-                    Ok(text) if text.trim() == "max" => {}
-                    Ok(text) => capacity = capacity.min(text.trim().parse().map_err(other)?),
-                    Err(PlatformError::Io { source, .. })
-                        if source.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        Ok(capacity)
+    fn admission_cgroup_limits(&self) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
+        cgroup::admission_memory_limits(self.manager_group.as_deref())
     }
 
     fn host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError> {

@@ -156,7 +156,7 @@ pub(crate) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 
 pub(crate) struct DoctorReport {
     pub caps: vivarium_core::Capabilities,
-    pub admission_memory: Result<vivarium_core::admission::AvailableMemory, PlatformError>,
+    pub admission_memory: Result<vivarium_core::admission::AdmissionSample, PlatformError>,
     pub git: bool,
     pub tmux: bool,
     pub repo: bool,
@@ -269,11 +269,21 @@ impl std::fmt::Display for DoctorReport {
         writeln!(f, "memory.reclaim          {}", tool(caps.memory_reclaim))?;
         writeln!(f, "PSI                     {}", tool(caps.psi))?;
         match &self.admission_memory {
-            Ok(memory) => writeln!(
-                f,
-                "admission memory        {} bytes (bound by {})",
-                memory.bytes, memory.bound
-            )?,
+            Ok(memory) => {
+                writeln!(
+                    f,
+                    "admission memory        {} bytes (bound by {})",
+                    memory.available.bytes, memory.available.bound
+                )?;
+                writeln!(
+                    f,
+                    "admission total         {} bytes (bound by {})",
+                    memory.total.bytes, memory.total.bound
+                )?;
+                if let Some(reason) = &memory.cgroup_fallback_reason {
+                    writeln!(f, "admission fallback      {reason}")?;
+                }
+            }
             Err(error) => writeln!(f, "admission memory        unavailable ({error})")?,
         }
         writeln!(f, "tmux                    {}", tool(self.tmux))?;
@@ -301,20 +311,23 @@ impl std::fmt::Display for DoctorReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vivarium_core::admission::{AvailableMemory, MemoryBound};
+    use vivarium_core::HostMemory;
 
     #[test]
-    fn doctor_output_is_unchanged() {
+    fn doctor_reports_the_source_of_both_memory_bounds() {
         let report = DoctorReport {
             caps: vivarium_core::Capabilities {
                 cgroup2: true,
                 psi: true,
                 ..Default::default()
             },
-            admission_memory: Ok(AvailableMemory {
-                bytes: 8192,
-                bound: MemoryBound::MemAvailable,
-            }),
+            admission_memory: Ok(HostMemory {
+                total: 16_384,
+                available: 8192,
+                swap_total: 0,
+                swap_free: 0,
+            }
+            .into()),
             git: true,
             tmux: false,
             repo: true,
@@ -330,6 +343,7 @@ mod tests {
                 "memory.reclaim          unavailable\n",
                 "PSI                     available\n",
                 "admission memory        8192 bytes (bound by MemAvailable)\n",
+                "admission total         16384 bytes (bound by MemTotal)\n",
                 "tmux                    unavailable\n",
                 "git                     available\n",
                 "inside git repo         available\n",

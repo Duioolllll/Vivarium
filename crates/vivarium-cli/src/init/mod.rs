@@ -182,7 +182,7 @@ impl Draft {
                 .admission_memory
                 .as_ref()
                 .ok()
-                .map(|m| m.bytes),
+                .map(|m| m.available.bytes),
             system.cores,
         );
         let recommendation = machine.recommend(config.admission);

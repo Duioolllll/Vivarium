@@ -179,6 +179,12 @@ pub struct Event {
     pub errno: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission_memory: Option<admission::AvailableMemory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_total: Option<admission::TotalMemory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_fallback_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -210,18 +216,8 @@ pub enum PlatformError {
 pub trait Platform: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn host_memory(&self) -> Result<HostMemory, PlatformError>;
-    fn admission_cgroup_limit(
-        &self,
-    ) -> Result<Option<admission::CgroupMemoryLimit>, PlatformError> {
-        Ok(None)
-    }
-    /// The absolute cgroup ceiling can come from a different ancestor than
-    /// the current bound on available memory.
-    fn admission_cgroup_capacity(
-        &self,
-        limit: &admission::CgroupMemoryLimit,
-    ) -> Result<u64, PlatformError> {
-        Ok(limit.limit_bytes)
+    fn admission_cgroup_limits(&self) -> Result<Vec<admission::CgroupMemoryLimit>, PlatformError> {
+        Ok(Vec::new())
     }
     fn cpu_cores(&self) -> usize {
         std::thread::available_parallelism().map_or(1, |cores| cores.get())

@@ -43,7 +43,7 @@ struct FakeState {
     pressure_full: bool,
     available: Option<u64>,
     cgroup_limit: Option<CgroupMemoryLimit>,
-    cgroup_capacity: Option<u64>,
+    cgroup_error: bool,
     memory_current: Option<u64>,
     memory_high: Option<u64>,
     memory_errno: Option<i32>,
@@ -123,16 +123,15 @@ impl Platform for FakePlatform {
             Ok(Metric::Unavailable)
         }
     }
-    fn admission_cgroup_limit(&self) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
-        Ok(self.0.lock().unwrap().cgroup_limit.clone())
-    }
-    fn admission_cgroup_capacity(&self, limit: &CgroupMemoryLimit) -> Result<u64, PlatformError> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .cgroup_capacity
-            .unwrap_or(limit.limit_bytes))
+    fn admission_cgroup_limits(&self) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
+        let state = self.0.lock().unwrap();
+        if state.cgroup_error {
+            return Err(PlatformError::Io {
+                path: "/sys/fs/cgroup/user.slice/memory.current".into(),
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            });
+        }
+        Ok(state.cgroup_limit.iter().cloned().collect())
     }
     fn create_agent_scope(&self, _: &AgentId, _: &Limits) -> Result<(), PlatformError> {
         Ok(())
@@ -449,6 +448,7 @@ pub(super) fn row(dir: &Path) -> Agent {
         state: AgentState::Running,
         priority: Priority::Background,
         estimate: 1500 * MB,
+        uncapped_estimate: None,
         memory_max: 3000 * MB,
         cpu_weight: None,
         cpu_max: None,
@@ -955,6 +955,9 @@ fn rpc_round_trips_notification_batch_and_jsonl_stream() {
         count: None,
         errno: None,
         admission_memory: None,
+        admission_total: None,
+        admission_fallback_reason: None,
+        diagnostic: None,
     };
     engine.put(agent, Some(event.clone())).unwrap();
     let (mut client, server) = UnixStream::pair().unwrap();
@@ -1069,7 +1072,7 @@ pub(super) fn eviction_fixture(
     let agent = row(dir.path());
     engine
         .admission
-        .recover(job(&agent), Metric::Unavailable)
+        .recover(job(&agent, true), Metric::Unavailable)
         .unwrap();
     engine.put(agent.clone(), None).unwrap();
     (engine, backend, agent.id)
@@ -1591,7 +1594,7 @@ fn agent_and_gate_decisions_and_retry_events_report_the_cgroup_bound() {
         path: "/sys/fs/cgroup/user.slice".into(),
         control: MemoryControl::Max,
         limit_bytes: 4_000 * MB,
-        current_bytes: 2_000 * MB,
+        current_bytes: 2_500 * MB,
     };
     backend.0.lock().unwrap().cgroup_limit = Some(limit.clone());
     let mut engine = Engine::new(backend.clone(), paths).unwrap();
@@ -1631,9 +1634,16 @@ fn agent_and_gate_decisions_and_retry_events_report_the_cgroup_bound() {
         .events(0)
         .unwrap()
         .into_iter()
-        .filter_map(|(_, event)| Some((event.kind, event.reason?, event.admission_memory?)))
+        .filter_map(|(_, event)| {
+            Some((
+                event.kind,
+                event.reason?,
+                event.admission_memory?,
+                event.admission_total?,
+            ))
+        })
         .collect::<Vec<_>>();
-    for ((kind, reason, memory), (expected_kind, expected_reason, expected_limit)) in
+    for ((kind, reason, memory, total), (expected_kind, expected_reason, expected_limit)) in
         decisions.iter().zip([
             ("admission", "memory", &limit),
             ("gate_admission", "memory", &limit),
@@ -1645,8 +1655,159 @@ fn agent_and_gate_decisions_and_retry_events_report_the_cgroup_bound() {
         assert_eq!(reason, expected_reason);
         assert_eq!(memory.bytes, expected_limit.remaining_bytes());
         assert_eq!(memory.bound, MemoryBound::Cgroup(expected_limit.clone()));
+        assert_eq!(total.bytes, expected_limit.limit_bytes);
+        assert_eq!(total.bound, MemoryBound::Cgroup(expected_limit.clone()));
     }
     assert_eq!(decisions.len(), 4);
+}
+
+#[test]
+fn unreadable_cgroup_uses_host_bounds_for_headroom_and_admission() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().cgroup_error = true;
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let sample = engine.admission_memory();
+    let decision = engine.admission.check_memory(&sample, None);
+    assert_eq!(decision.a_bound, MemoryBound::MemAvailable);
+    assert_eq!(decision.a_bytes, i128::from(7000 * MB));
+    assert_eq!(decision.total.bound, MemoryBound::MemTotal);
+    assert_eq!(decision.total.bytes, 8000 * MB);
+    assert_eq!(decision.h_bytes, (1200 * MB) as f64);
+    assert!(decision.fits());
+    assert!(engine.logged_cgroup_fallback);
+    engine.record_admission("admission", None, "admitted", &decision);
+    let events = engine.store.events(0).unwrap();
+    assert!(events[0]
+        .1
+        .admission_fallback_reason
+        .as_ref()
+        .unwrap()
+        .contains("memory.current"));
+}
+
+#[test]
+fn queued_capacity_diagnostics_follow_limit_changes_behind_a_blocked_head() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(0);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let submit = |engine: &mut Engine<FakePlatform>, memory_reserve_bytes| {
+        engine
+            .run(
+                Run {
+                    agent: "codex".into(),
+                    memory_reserve_bytes,
+                    ..Run::default()
+                },
+                dir.path().to_owned(),
+                Config::default(),
+            )
+            .unwrap()
+    };
+    let head = submit(&mut engine, None);
+    let waiting = submit(&mut engine, Some(3000 * MB));
+    assert_eq!(waiting.reason.as_deref(), Some("queue_order"));
+
+    backend.0.lock().unwrap().cgroup_limit = Some(CgroupMemoryLimit {
+        path: "/sys/fs/cgroup/user.slice".into(),
+        control: MemoryControl::High,
+        limit_bytes: 2000 * MB,
+        current_bytes: 0,
+    });
+    let new = submit(&mut engine, Some(3000 * MB));
+    assert_eq!(new.state, AgentState::Queued);
+    assert!(new
+        .reason
+        .unwrap()
+        .starts_with("reservation_exceeds_capacity"));
+    engine.tick().unwrap();
+    let ls = call(&mut engine, 1, "ls", json!({}));
+    let waiting_view = ls
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["id"] == waiting.id.0)
+        .unwrap();
+    let diagnostic = waiting_view["reason"].as_str().unwrap();
+    for detail in [
+        "reservation_exceeds_capacity",
+        "3000000000 bytes",
+        "1700000000 bytes",
+        "memory_reserve_mb",
+        "cgroup memory limit",
+        "headroom",
+    ] {
+        assert!(diagnostic.contains(detail), "{diagnostic}");
+    }
+    let found = engine
+        .store
+        .events(0)
+        .unwrap()
+        .into_iter()
+        .any(|(_, event)| {
+            event.agent.as_ref() == Some(&waiting.id)
+                && event.reason.as_deref() == Some("reservation_exceeds_capacity")
+                && event
+                    .diagnostic
+                    .is_some_and(|text| diagnostic.contains(&text))
+        });
+    assert!(found);
+    assert_eq!(
+        engine.get(&head.id).unwrap().reason.as_deref(),
+        Some("memory")
+    );
+
+    backend
+        .0
+        .lock()
+        .unwrap()
+        .cgroup_limit
+        .as_mut()
+        .unwrap()
+        .limit_bytes = 4000 * MB;
+    engine.tick().unwrap();
+    for id in [&waiting.id, &new.id] {
+        let row = engine.get(id).unwrap();
+        assert_eq!(row.state, AgentState::Queued);
+        assert_eq!(row.reason.as_deref(), Some("queue_order"));
+    }
+}
+
+#[test]
+fn run_rpc_keeps_toml_parse_details_as_the_local_cause() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    assert!(Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    let mut engine = Engine::new(FakePlatform::default(), paths.clone()).unwrap();
+    let private_text = "private_config_text";
+    std::fs::write(
+        &paths.config,
+        format!("[admission]\nheadroom = \"{private_text}\n"),
+    )
+    .unwrap();
+    let local = load_config(&paths.config, None).unwrap_err();
+    assert!(format!("{local:#}").contains(private_text));
+    let error = call_rpc(
+        &mut engine,
+        1,
+        "run",
+        json!({"agent": "codex", "repo": dir.path()}),
+    )
+    .unwrap_err();
+    assert_eq!(error.message, "invalid vivarium config");
 }
 
 #[test]
@@ -1816,15 +1977,7 @@ fn bad_resource_values_fail_before_getting_a_queue_ticket() {
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);
     paths.prepare().unwrap();
-    let backend = FakePlatform::default();
-    backend.0.lock().unwrap().cgroup_limit = Some(CgroupMemoryLimit {
-        path: "/sys/fs/cgroup/user.slice".into(),
-        control: MemoryControl::Max,
-        limit_bytes: 4_000 * MB,
-        current_bytes: 3_000 * MB,
-    });
-    backend.0.lock().unwrap().cgroup_capacity = Some(3_000 * MB);
-    let mut engine = Engine::new(backend, paths).unwrap();
+    let mut engine = Engine::new(FakePlatform::default(), paths).unwrap();
     for (run, message) in [
         (
             Run {
@@ -1846,13 +1999,6 @@ fn bad_resource_values_fail_before_getting_a_queue_ticket() {
                 ..Run::default()
             },
             "at least the memory reserve",
-        ),
-        (
-            Run {
-                memory_reserve_bytes: Some(3001 * MB),
-                ..Run::default()
-            },
-            "exceeds the admission total",
         ),
         (
             Run {
@@ -2050,6 +2196,68 @@ fn resume_keeps_the_stored_resources_and_readmits_after_config_edits() {
 }
 
 #[test]
+fn fallback_recovery_and_resume_use_the_uncapped_reserve() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+    let cap = 700 * MIB;
+    let submit = |engine: &mut Engine<FakePlatform>| {
+        let agent = engine
+            .run(
+                Run {
+                    agent: "codex".into(),
+                    memory_max_bytes: Some(cap),
+                    ..Run::default()
+                },
+                dir.path().to_owned(),
+                Config::default(),
+            )
+            .unwrap();
+        engine.await_work();
+        assert_eq!(agent.memory_reserve_bytes, cap);
+        agent.id
+    };
+    let live = submit(&mut engine);
+    let stopped = submit(&mut engine);
+    assert_eq!(state_reply(&mut engine, "stop", &stopped), AgentState::Done);
+    let mut legacy = engine.get(&stopped).unwrap();
+    legacy.id = AgentId("legacy".into());
+    legacy.uncapped_estimate = None;
+    engine.put(legacy.clone(), None).unwrap();
+    drop(engine);
+
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.process_group = true;
+        state.available = Some(2600 * MB);
+        state.exited = false;
+        state.owned = true;
+    }
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let reserve = Config::default().admission.estimate_bytes(None);
+    let sample = engine.admission_memory();
+    let account = engine.admission.check_memory(&sample, None);
+    assert_eq!(account.running.len(), 1);
+    assert_eq!(account.running[0].r_bytes, reserve);
+    // The legacy row also has a completed 2200 MB history sample from the
+    // stop above. The original row retains its exact submission estimate.
+    for (id, expected) in [(&stopped, reserve), (&legacy.id, 2200 * MB)] {
+        let resumed = engine.resume(id, None).unwrap();
+        assert_eq!(resumed.state, AgentState::Queued);
+        assert_eq!(resumed.memory_reserve_bytes, expected);
+        assert_eq!(resumed.memory_max_bytes, cap);
+        assert_eq!(
+            engine.store.agent(id).unwrap().uncapped_estimate,
+            Some(expected)
+        );
+    }
+    assert_eq!(engine.store.agent(&live).unwrap().estimate, reserve);
+}
+
+#[test]
 fn history_records_launch_and_exit_events_and_bounds_only_the_same_binary_and_agent() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2172,11 +2380,11 @@ fn history_records_launch_and_exit_events_and_bounds_only_the_same_binary_and_ag
             let next = |run: &Run| {
                 engine
                     .agent_estimate(
-                        run,
+                        &run.agent,
                         &repo,
                         &config,
+                        &config.agents[&run.agent],
                         8_000 * MB,
-                        run.memory_max_bytes,
                         work::run_binary(run, &repo, &config).as_ref(),
                     )
                     .unwrap()

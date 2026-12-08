@@ -29,6 +29,8 @@ pub(crate) struct Agent {
     pub state: AgentState,
     pub priority: Priority,
     pub estimate: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncapped_estimate: Option<u64>,
     pub memory_max: u64,
     #[serde(default)]
     pub cpu_weight: Option<u32>,

@@ -48,7 +48,7 @@ pub enum WaitReason {
     QueueOrder,
     Pressure,
     Tokens,
-    Memory(MemoryDecision),
+    Memory(Box<MemoryDecision>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +72,7 @@ impl GateTimeout {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum GateDecision {
-    Granted(MemoryDecision),
+    Granted(Box<MemoryDecision>),
     Waiting { position: usize, reason: WaitReason },
     TimedOut(GateTimeout),
     AlreadyRunning,
@@ -287,9 +287,9 @@ impl BuildGate {
             if memory.fits() {
                 let ticket = self.tickets.remove(index).expect("grant requires a ticket");
                 admission.reserve_build(ticket.key, &memory);
-                return GateDecision::Granted(memory);
+                return GateDecision::Granted(Box::new(memory));
             }
-            WaitReason::Memory(memory)
+            WaitReason::Memory(Box::new(memory))
         };
         GateDecision::Waiting { position, reason }
     }

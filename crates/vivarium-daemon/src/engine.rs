@@ -15,7 +15,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use vivarium_core::admission::{Admission, Decision, Job};
 use vivarium_core::config::{Config, MB};
-use vivarium_core::gate::BuildGate;
+use vivarium_core::gate::{BuildCgroup, BuildGate, BuildUsage};
 use vivarium_core::history::{CommandSignature, History};
 use vivarium_core::pressure::PressureController;
 use vivarium_core::{
@@ -49,6 +49,20 @@ pub trait Backend: Send + Sync + 'static {
         persist: impl FnOnce(&OwnershipRecord) -> Result<()>,
     ) -> Result<OwnershipRecord>;
     fn verify(&self, record: &OwnershipRecord) -> Result<()>;
+    fn prepare_build(
+        &self,
+        record: &OwnershipRecord,
+        _launcher: u32,
+    ) -> Result<Option<BuildCgroup>> {
+        self.verify(record)?;
+        Ok(None)
+    }
+    fn build_usage(&self, _build: &BuildCgroup) -> Result<BuildUsage> {
+        bail!("build cgroup tracking is unavailable")
+    }
+    fn remove_build(&self, _build: &BuildCgroup) -> Result<bool> {
+        bail!("build cgroup tracking is unavailable")
+    }
     fn register(&self, record: &OwnershipRecord) -> Result<()>;
     fn exited(&self, record: &OwnershipRecord) -> Result<bool>;
     fn exit_code(&self, _record: &OwnershipRecord) -> Metric<i32> {
@@ -110,6 +124,10 @@ pub struct AgentView {
     pub pressure: Option<String>,
     pub reason: Option<String>,
     pub gate_position: Option<usize>,
+    #[serde(default)]
+    pub lingering_build_count: usize,
+    #[serde(default)]
+    pub lingering_build_memory_mb: Option<u64>,
 }
 
 pub struct Daemon<B> {
@@ -158,6 +176,8 @@ struct Engine<B> {
     admission: Admission,
     gate: BuildGate,
     tickets: HashMap<u64, gating::Ticket>,
+    builds: BTreeMap<PathBuf, crate::store::Build>,
+    docker: crate::docker::Tracker,
     pressure: PressureController,
     pressure_label: Option<String>,
     cpu_weight: Option<u32>,
@@ -235,6 +255,8 @@ impl<B: Backend> Engine<B> {
     fn new(backend: B, paths: Paths) -> Result<Self> {
         let config = load_config(&paths.config, None)?;
         let store = Store::open(&paths.state.join("vivarium.sqlite3"))?;
+        let mut admission = Admission::new(config.admission);
+        let docker = crate::docker::Tracker::recover(&store, &mut admission)?;
         let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
         let backend = Arc::new(backend);
         let mut engine = Self {
@@ -245,11 +267,13 @@ impl<B: Backend> Engine<B> {
             backend,
             paths,
             store,
-            admission: Admission::new(config.admission),
+            admission,
+            docker,
             gate: BuildGate::new(&config.gate.build, cores),
             pressure: PressureController::new(&config, cores),
             agents: BTreeMap::new(),
             tickets: HashMap::new(),
+            builds: BTreeMap::new(),
             metrics: HashMap::new(),
             observations: HashMap::new(),
             monitored: HashMap::new(),
@@ -263,6 +287,7 @@ impl<B: Backend> Engine<B> {
             io_weight: None,
             start: Instant::now(),
         };
+        engine.recover_builds()?;
         engine.recover()?;
         Ok(engine)
     }
@@ -330,6 +355,11 @@ impl<B: Backend> Engine<B> {
             }
             "gate.acquire" => self.acquire(client, parse(params)?).map_err(public_error)?,
             "gate.poll" => self.poll_gate(client).map_err(public_error)?,
+            "gate.started" => {
+                self.start_build(client, parse(params)?)
+                    .map_err(public_error)?;
+                json!({"ok":true})
+            }
             "gate.finish" => {
                 self.finish_gate(client, parse(params)?)
                     .map_err(public_error)?;
@@ -601,6 +631,7 @@ impl<B: Backend> Engine<B> {
     }
 
     fn view(&self, agent: &Agent) -> AgentView {
+        let (lingering_build_count, lingering_build_memory_mb) = self.lingering_builds(&agent.id);
         let sample = self
             .metrics
             .get(&agent.id)
@@ -618,6 +649,8 @@ impl<B: Backend> Engine<B> {
             processes: sample.map_or(Metric::Unavailable, |m| m.sample.pids),
             pressure: self.pressure_label.clone(),
             reason: agent.reason.clone(),
+            lingering_build_count,
+            lingering_build_memory_mb,
             gate_position: self
                 .tickets
                 .values()
@@ -635,7 +668,7 @@ fn mb(metric: Metric<u64>) -> Metric<u64> {
     }
 }
 
-fn repository(cwd: &Path) -> Result<PathBuf> {
+pub(crate) fn repository(cwd: &Path) -> Result<PathBuf> {
     let output = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(cwd)

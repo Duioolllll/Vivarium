@@ -1,7 +1,8 @@
 use vivarium_core::gate::{GateDecision, GateKey, WaitReason};
 
 use super::*;
-use crate::store::Sample;
+use crate::docker::{Discovery, Injection, ProcessIdentity};
+use crate::store::{Build, Sample, UsageSource};
 
 #[derive(Deserialize)]
 pub(super) struct Acquire {
@@ -9,11 +10,21 @@ pub(super) struct Acquire {
     argv: Vec<String>,
     cwd: PathBuf,
     agent: Option<AgentId>,
+    launcher: Option<u32>,
+    docker: Option<Discovery>,
+    #[serde(default)]
+    docker_untrackable: bool,
 }
 
 #[derive(Deserialize)]
 pub(super) struct Finish {
     sample: Option<Sample>,
+    build: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Started {
+    pid: u32,
 }
 
 pub(super) struct Ticket {
@@ -22,6 +33,34 @@ pub(super) struct Ticket {
     key: GateKey,
     signature: String,
     granted: bool,
+    preparation: Option<u64>,
+    failure: Option<String>,
+    estimate: u64,
+    launcher: Option<u32>,
+    build: Option<BuildCgroup>,
+    docker_plan: Option<(Discovery, u64, Vec<String>)>,
+    docker_key: Option<String>,
+    docker_label: Option<Injection>,
+    docker_untrackable: bool,
+}
+
+impl Ticket {
+    fn granted_reply(&self) -> Value {
+        let mut reply = json!({"status": "granted"});
+        if let Some(build) = &self.build {
+            reply["build"] = json!(build);
+        }
+        if let Some(label) = &self.docker_label {
+            reply["docker_label"] = json!(label);
+        }
+        if self.docker_key.is_some() {
+            reply["docker_tracked"] = json!(true);
+        }
+        if self.docker_untrackable {
+            reply["docker_untrackable"] = json!(true);
+        }
+        reply
+    }
 }
 
 impl<B: Backend> Engine<B> {
@@ -53,14 +92,18 @@ impl<B: Backend> Engine<B> {
         };
         let (worktree, repo) = match agent.as_ref() {
             Some(a) => {
-                let record = self.verify(a)?;
+                let record = if request.launcher.is_some() {
+                    a.ownership.as_ref().context("agent is not running")?
+                } else {
+                    self.verify(a)?
+                };
                 if !a.state.treatment().has_live_scope || a.stop_intent.is_some() {
                     bail!("agent is not available for build gating");
                 }
                 (record.worktree.clone(), a.repo.clone())
             }
             None => {
-                let worktree = repository(&cwd).unwrap_or(cwd);
+                let worktree = repository(&cwd).unwrap_or_else(|_| cwd.clone());
                 (worktree.clone(), worktree)
             }
         };
@@ -71,18 +114,15 @@ impl<B: Backend> Engine<B> {
         let config = load_config(&self.paths.config, Some(&repo))
             .context("cannot read the repository config")?;
         let signature = CommandSignature::new(repo, &request.argv);
-        // Docker uses a build reservation for the lifetime of the gate
-        // connection. Containers that outlive the CLI have no reservation.
+        let docker_bytes = config
+            .external
+            .docker
+            .reservation_bytes(&request.argv)
+            .unwrap_or(0);
         let estimate = self
             .estimate(&signature, config.admission.default_estimate_mb * MB)?
             .max(1)
-            .max(
-                config
-                    .external
-                    .docker
-                    .reservation_bytes(&request.argv)
-                    .unwrap_or(0),
-            );
+            .max(docker_bytes);
         let host = self.admission_memory();
         let decision = self.gate.request_with_timeout(
             &mut self.admission,
@@ -98,6 +138,18 @@ impl<B: Backend> Engine<B> {
             signature: signature_string(&signature)?,
             position: None,
             granted: false,
+            preparation: None,
+            failure: None,
+            estimate,
+            launcher: request.launcher,
+            build: None,
+            docker_plan: request
+                .docker
+                .filter(|plan| docker_bytes > 0 && plan.matches(&request.argv, &cwd))
+                .map(|plan| (plan, docker_bytes, request.argv)),
+            docker_key: None,
+            docker_label: None,
+            docker_untrackable: docker_bytes > 0 && request.docker_untrackable,
         };
         self.gate_reply(client, ticket, decision)
     }
@@ -107,15 +159,23 @@ impl<B: Backend> Engine<B> {
             .tickets
             .remove(&client)
             .context("no pending gate request")?;
-        if ticket.granted {
+        if let Some(error) = &ticket.failure {
+            bail!("{error}");
+        }
+        if ticket.preparation.is_some() {
             self.tickets.insert(client, ticket);
-            return Ok(json!({"status":"granted"}));
+            return Ok(json!({"status":"preparing"}));
+        }
+        if ticket.granted {
+            let reply = ticket.granted_reply();
+            self.tickets.insert(client, ticket);
+            return Ok(reply);
         }
         if let Some(id) = &ticket.agent {
             let agent = self.get(id)?;
             if !agent.state.treatment().has_live_scope
                 || agent.stop_intent.is_some()
-                || self.verify(&agent).is_err()
+                || (ticket.launcher.is_none() && self.verify(&agent).is_err())
             {
                 self.gate.cancel(&ticket.key);
                 bail!("the agent's gate request was cancelled");
@@ -136,11 +196,25 @@ impl<B: Backend> Engine<B> {
     ) -> Result<Value> {
         let id = ticket.agent.clone();
         let reply = match decision {
-            GateDecision::Granted(_) => {
+            GateDecision::Granted(memory) => {
                 ticket.granted = true;
                 ticket.position = None;
-                self.tickets.insert(client, ticket);
-                json!({"status":"granted"})
+                ticket.estimate = memory.r_new_bytes;
+                if let (Some(agent), Some(launcher)) = (&ticket.agent, ticket.launcher) {
+                    let ownership = self.get(agent)?.ownership.context("agent is not running")?;
+                    let generation = self.next_generation(agent);
+                    if let Err(error) =
+                        self.prepare_gate_build(client, generation, ownership, launcher)
+                    {
+                        self.gate.release(&mut self.admission, &ticket.key);
+                        return Err(error);
+                    }
+                    ticket.preparation = Some(generation);
+                    self.tickets.insert(client, ticket);
+                    json!({"status":"preparing"})
+                } else {
+                    self.complete_gate_grant(client, ticket)?
+                }
             }
             GateDecision::Waiting { position, reason } => {
                 ticket.position = Some(position);
@@ -173,26 +247,314 @@ impl<B: Backend> Engine<B> {
         Ok(reply)
     }
 
+    pub(super) fn finish_gate_preparation(
+        &mut self,
+        client: u64,
+        generation: u64,
+        ownership: &OwnershipRecord,
+        result: Result<Option<BuildCgroup>>,
+    ) {
+        let Some(mut ticket) = self.tickets.remove(&client) else {
+            if let Ok(Some(build)) = result {
+                let _ = self.backend.remove_build(&build);
+            }
+            return;
+        };
+        if ticket.preparation != Some(generation) {
+            self.tickets.insert(client, ticket);
+            if let Ok(Some(build)) = result {
+                let _ = self.backend.remove_build(&build);
+            }
+            return;
+        }
+        ticket.preparation = None;
+        let available = self.agents.get(&ownership.agent).is_some_and(|agent| {
+            agent.ownership.as_ref() == Some(ownership)
+                && agent.stop_intent.is_none()
+                && agent.state.treatment().has_live_scope
+        });
+        match result {
+            Ok(cgroup) if available => {
+                ticket.build = cgroup;
+                if self.complete_gate_grant(client, ticket).is_err() {
+                    eprintln!("vivarium: cannot finish preparing the build");
+                }
+            }
+            other => {
+                if let Ok(Some(build)) = other {
+                    let _ = self.backend.remove_build(&build);
+                }
+                self.gate.release(&mut self.admission, &ticket.key);
+                ticket.failure = Some("cannot prepare the owned build cgroup".into());
+                ticket.granted = false;
+                self.tickets.insert(client, ticket);
+            }
+        }
+    }
+
+    fn complete_gate_grant(&mut self, client: u64, mut ticket: Ticket) -> Result<Value> {
+        let setup = (|| {
+            if let Some((plan, bytes, argv)) = ticket.docker_plan.take() {
+                let key = self
+                    .docker
+                    .watch(&mut self.store, &plan, bytes, ticket.launcher)
+                    .context("cannot persist the Docker reservation")?;
+                ticket.docker_label = plan.inject_label(&argv, &key, ticket.agent.as_ref());
+                self.admission.set_external_reservation(key.clone(), bytes);
+                ticket.docker_key = Some(key);
+                ticket.estimate = ticket.estimate.saturating_sub(bytes);
+                self.gate
+                    .set_estimate(&mut self.admission, &ticket.key, ticket.estimate);
+            }
+            if let (Some(cgroup), Some(agent)) = (&ticket.build, &ticket.agent) {
+                let build = Build {
+                    cgroup: cgroup.clone(),
+                    agent: agent.clone(),
+                    key: ticket.key.clone(),
+                    signature: ticket.signature.clone(),
+                    estimate: ticket.estimate,
+                    command: None,
+                    lingering: false,
+                    fallback_sample: None,
+                    peak: None,
+                    cpu: None,
+                    current: None,
+                };
+                self.store
+                    .save_build(&build, None)
+                    .context("cannot persist the build reservation")?;
+                self.builds.insert(cgroup.path.clone(), build);
+            }
+            Ok(())
+        })();
+        if let Err(error) = setup {
+            if let Some(cgroup) = &ticket.build {
+                let _ = self.backend.remove_build(cgroup);
+            }
+            if let Some(key) = &ticket.docker_key {
+                self.docker.handoff(&mut self.admission, key);
+            }
+            self.gate.release(&mut self.admission, &ticket.key);
+            self.clear_gate_state(ticket.agent.as_ref())?;
+            return Err(error);
+        }
+        let reply = ticket.granted_reply();
+        self.tickets.insert(client, ticket);
+        Ok(reply)
+    }
+
+    pub(super) fn start_build(&mut self, client: u64, started: Started) -> Result<()> {
+        let cgroup = self
+            .tickets
+            .get(&client)
+            .and_then(|ticket| ticket.build.as_ref())
+            .context("no running build cgroup")?;
+        let mut build = self
+            .builds
+            .get(&cgroup.path)
+            .cloned()
+            .context("unknown build cgroup")?;
+        let command =
+            ProcessIdentity::read(started.pid).context("cannot identify the build command")?;
+        build.command = Some(command);
+        self.store.save_build(&build, None)?;
+        self.builds.insert(cgroup.path.clone(), build);
+        Ok(())
+    }
+
     pub(super) fn finish_gate(&mut self, client: u64, finish: Finish) -> Result<()> {
         let ticket = self
             .tickets
             .get(&client)
-            .filter(|t| t.granted)
-            .context("no running gate request")?;
-        let sample_result = finish
+            .filter(|ticket| ticket.granted && ticket.preparation.is_none());
+        let path = ticket
+            .and_then(|ticket| ticket.build.as_ref().map(|build| build.path.clone()))
+            .or(finish.build);
+        if let Some(path) = path {
+            if self
+                .builds
+                .get(&path)
+                .is_some_and(|build| build.command.as_ref().is_some_and(ProcessIdentity::live))
+            {
+                bail!("the build command is still running");
+            }
+            self.advance_build(&path, true, finish.sample)?;
+            self.release_ticket(client);
+            return Ok(());
+        }
+        let ticket = ticket.context("no running gate request")?;
+        let recorded = finish
             .sample
             .as_ref()
             .map(|sample| self.store.sample(&ticket.signature, sample))
             .transpose();
-        self.disconnect(client);
-        sample_result?;
+        self.release_ticket(client);
+        recorded?;
         Ok(())
     }
 
     pub(super) fn disconnect(&mut self, client: u64) {
+        self.release_ticket(client);
+    }
+
+    pub(super) fn recover_builds(&mut self) -> Result<()> {
+        // Grant replies are sent only after recording the cgroup identity.
+        // Check the population of each registered build before admitting work.
+        self.builds = self.store.builds()?;
+        for build in self.builds.values().filter(|build| !build.lingering) {
+            self.gate
+                .recover(&mut self.admission, build.key.clone(), build.estimate);
+        }
+        for path in self.builds.keys().cloned().collect::<Vec<_>>() {
+            self.advance_build(&path, false, None)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_gate_tracking(&mut self) {
+        let connected: std::collections::BTreeSet<_> = self
+            .tickets
+            .values()
+            .filter_map(|ticket| ticket.build.as_ref().map(|build| build.path.clone()))
+            .collect();
+        for path in self.builds.keys().cloned().collect::<Vec<_>>() {
+            if connected.contains(&path) {
+                self.sample_build(&path);
+            } else if self.advance_build(&path, false, None).is_err() {
+                eprintln!("vivarium: cannot update a build reservation");
+            }
+        }
+        if self
+            .docker
+            .tick(&mut self.store, &mut self.admission)
+            .is_err()
+        {
+            eprintln!("vivarium: cannot update Docker container reservations");
+        }
+    }
+
+    pub(super) fn sample_builds(&mut self) {
+        for path in self.builds.keys().cloned().collect::<Vec<_>>() {
+            self.sample_build(&path);
+        }
+    }
+
+    fn sample_build(&mut self, path: &Path) {
+        let Some(build) = self.builds.get_mut(path) else {
+            return;
+        };
+        match self.backend.build_usage(&build.cgroup) {
+            Ok(usage) => build.observe(&usage),
+            Err(_) => build.current = None,
+        }
+        self.account_build(path);
+    }
+
+    fn account_build(&mut self, path: &Path) {
+        let build = &self.builds[path];
+        let current = build.current.map_or(Metric::Unavailable, Metric::Value);
+        if build.lingering {
+            self.admission
+                .set_lingering_build(build.id(), build.estimate, current);
+        } else {
+            self.gate
+                .update_usage(&mut self.admission, &build.key, current);
+        }
+    }
+
+    fn advance_build(
+        &mut self,
+        path: &Path,
+        finished: bool,
+        fallback: Option<Sample>,
+    ) -> Result<()> {
+        let Some(mut build) = self.builds.get(path).cloned() else {
+            return Ok(());
+        };
+        // Even if the agent is now gone, reads and cleanup still use the
+        // recorded cgroup inode. A failed read retains admission accounting.
+        let usage = self.backend.build_usage(&build.cgroup).ok();
+        let previous = (build.peak, build.cpu);
+        match &usage {
+            Some(usage) => build.observe(usage),
+            None => build.current = None,
+        }
+        let done = finished
+            || build
+                .command
+                .as_ref()
+                .is_some_and(|command| !command.live());
+        if fallback.is_some() {
+            build.fallback_sample = fallback;
+        }
+        if let Some(mut usage) = usage.filter(|usage| !usage.populated) {
+            if self.backend.remove_build(&build.cgroup)? {
+                usage.memory_peak = build.peak;
+                usage.cpu_usage_usec = build.cpu;
+                let sample = build_sample(usage, build.fallback_sample.clone());
+                self.store.finish_build(&build, sample.as_ref())?;
+                if build.lingering {
+                    self.admission.release_lingering_build(&build.id());
+                } else {
+                    self.gate.release(&mut self.admission, &build.key);
+                }
+                self.builds.remove(path);
+                return Ok(());
+            }
+        }
+        if !build.lingering && done {
+            build.lingering = true;
+            let event = Event {
+                ts: timestamp(),
+                agent: Some(build.agent.clone()),
+                kind: "build_lingering".into(),
+                from: None,
+                to: None,
+                reason: None,
+                mem_mb: build.current.map(|bytes| bytes / MB),
+                snapshot: None,
+                errno: None,
+                count: None,
+            };
+            self.store.save_build(&build, Some(&event))?;
+            self.gate.release(&mut self.admission, &build.key);
+        } else if finished || (build.peak, build.cpu) != previous {
+            self.store.save_build(&build, None)?;
+        }
+        self.builds.insert(path.to_owned(), build);
+        self.account_build(path);
+        Ok(())
+    }
+
+    pub(super) fn lingering_builds(&self, agent: &AgentId) -> (usize, Option<u64>) {
+        let mut builds = self
+            .builds
+            .values()
+            .filter(|build| build.lingering && &build.agent == agent);
+        let count = builds.clone().count();
+        let bytes = builds.try_fold(0_u64, |total, build| {
+            Some(total.saturating_add(build.current?))
+        });
+        (count, bytes.map(|bytes| bytes / MB))
+    }
+
+    pub(super) fn controlled_build_memory(&self, agent: &AgentId) -> u64 {
+        self.builds
+            .values()
+            .filter(|build| &build.agent == agent)
+            .filter_map(|build| build.current)
+            .fold(0, u64::saturating_add)
+    }
+
+    fn release_ticket(&mut self, client: u64) {
         if let Some(ticket) = self.tickets.remove(&client) {
             if ticket.granted {
-                self.gate.release(&mut self.admission, &ticket.key);
+                if let Some(key) = &ticket.docker_key {
+                    self.docker.handoff(&mut self.admission, key);
+                }
+                if ticket.build.is_none() {
+                    self.gate.release(&mut self.admission, &ticket.key);
+                }
             } else {
                 self.gate.park(&ticket.key);
             }
@@ -213,5 +575,51 @@ impl<B: Backend> Engine<B> {
             }
         }
         Ok(())
+    }
+}
+
+fn build_sample(usage: BuildUsage, fallback: Option<Sample>) -> Option<Sample> {
+    let mut sample = match fallback {
+        Some(sample) => sample,
+        None => Sample {
+            peak_bytes: usage.memory_peak?,
+            cpu_usec: usage.cpu_usage_usec?,
+            memory_source: UsageSource::Cgroup,
+            cpu_source: UsageSource::Cgroup,
+        },
+    };
+    if let Some(peak) = usage.memory_peak {
+        sample.peak_bytes = peak;
+        sample.memory_source = UsageSource::Cgroup;
+    }
+    if let Some(cpu) = usage.cpu_usage_usec {
+        sample.cpu_usec = cpu;
+        sample.cpu_source = UsageSource::Cgroup;
+    }
+    Some(sample)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_memory_peak_preserves_wait4_peak_and_uses_cgroup_cpu() {
+        let fallback = Sample {
+            peak_bytes: 100,
+            cpu_usec: 50,
+            memory_source: UsageSource::Wait4,
+            cpu_source: UsageSource::Wait4,
+        };
+        let usage = BuildUsage {
+            memory_peak: None,
+            cpu_usage_usec: Some(125),
+            ..BuildUsage::default()
+        };
+        let sample = build_sample(usage, Some(fallback)).unwrap();
+        assert_eq!(sample.peak_bytes, 100);
+        assert_eq!(sample.cpu_usec, 125);
+        assert_eq!(sample.memory_source, UsageSource::Wait4);
+        assert_eq!(sample.cpu_source, UsageSource::Cgroup);
     }
 }

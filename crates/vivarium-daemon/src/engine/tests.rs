@@ -8,7 +8,7 @@ use vivarium_core::{PlatformError, PressureControls, Psi, PsiResource};
 
 use super::*;
 use crate::rpc;
-use crate::store::Sample;
+use crate::store::{Sample, UsageSource};
 
 #[derive(Default)]
 struct FakeState {
@@ -35,6 +35,7 @@ struct FakeState {
     cpu_critical: bool,
     pressure_ticks: usize,
     block_launch: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    build_populated: Option<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -194,6 +195,26 @@ impl Backend for FakePlatform {
         }
         Ok(())
     }
+    fn prepare_build(&self, record: &OwnershipRecord, _: u32) -> Result<Option<BuildCgroup>> {
+        self.verify(record)?;
+        Ok(self.0.lock().unwrap().build_populated.map(|_| BuildCgroup {
+            path: "/fake/builds/build".into(),
+            inode: 12,
+            parent_inode: 11,
+        }))
+    }
+    fn build_usage(&self, _: &BuildCgroup) -> Result<BuildUsage> {
+        let populated = self.0.lock().unwrap().build_populated == Some(true);
+        Ok(BuildUsage {
+            populated,
+            memory_current: Some(if populated { 50 * MB } else { 0 }),
+            memory_peak: Some(64 * MB),
+            cpu_usage_usec: Some(2000),
+        })
+    }
+    fn remove_build(&self, _: &BuildCgroup) -> Result<bool> {
+        Ok(self.0.lock().unwrap().build_populated != Some(true))
+    }
     fn register(&self, _: &OwnershipRecord) -> Result<()> {
         self.0.lock().unwrap().registered += 1;
         Ok(())
@@ -253,6 +274,13 @@ fn paths(dir: &TempDir) -> Paths {
     }
 }
 
+fn call(engine: &mut Engine<FakePlatform>, client: u64, method: &str, params: Value) -> Value {
+    let Reply::Value(value) = engine.handle(client, method, params).unwrap() else {
+        panic!("expected a gate response");
+    };
+    value
+}
+
 fn record(id: &str, worktree: &Path) -> OwnershipRecord {
     OwnershipRecord {
         agent: AgentId(id.into()),
@@ -300,6 +328,8 @@ fn sqlite_persists_ownership_events_samples_and_snapshots() {
                 &Sample {
                     peak_bytes: 2200 * MB,
                     cpu_usec: 42,
+                    memory_source: UsageSource::Cgroup,
+                    cpu_source: UsageSource::Wait4,
                 },
             )
             .unwrap();
@@ -316,6 +346,8 @@ fn sqlite_persists_ownership_events_samples_and_snapshots() {
     let samples = store.samples("cargo test").unwrap();
     assert_eq!(samples[0].peak_bytes, 2200 * MB);
     assert_eq!(samples[0].cpu_usec, 42);
+    assert_eq!(samples[0].memory_source, UsageSource::Cgroup);
+    assert_eq!(samples[0].cpu_source, UsageSource::Wait4);
 }
 
 #[test]
@@ -435,6 +467,138 @@ fn gate_timeout_preserves_order_and_never_grants_without_memory() {
         acquire(&mut engine, 4, &["cargo", "test"]),
         json!({"status":"granted"})
     );
+}
+
+#[test]
+fn delegated_gate_returns_token_and_recovers_lingering_memory() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[gate.build]\ntokens=1\n").unwrap();
+    let backend = FakePlatform::default();
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.owned = true;
+        state.build_populated = Some(true);
+    }
+    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+    let agent = row(dir.path());
+    engine.put(agent.clone(), None).unwrap();
+    let first = json!({
+        "class":"build","argv":["cargo","test"],"cwd":dir.path(),
+        "agent":agent.id,"launcher":123
+    });
+    let second = json!({"class":"build","argv":["/bin/true"],"cwd":dir.path()});
+    let fallback = json!({
+        "build":"/fake/builds/build",
+        "sample":{"peak_bytes":12,"cpu_usec":3,"memory_source":"wait4","cpu_source":"wait4"}
+    });
+    assert_eq!(
+        call(&mut engine, 1, "gate.acquire", first)["status"],
+        "preparing"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        engine.drain_work();
+        let polled = call(&mut engine, 1, "gate.poll", json!({}));
+        if polled["status"] == "granted" {
+            assert_eq!(polled["build"]["inode"], 12);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    engine.sample_builds();
+    assert_eq!(engine.controlled_build_memory(&agent.id), 50 * MB);
+    drop(engine);
+
+    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+    assert_eq!(
+        call(&mut engine, 2, "gate.acquire", second.clone())["status"],
+        "waiting"
+    );
+    call(&mut engine, 1, "gate.finish", fallback);
+    assert_eq!(engine.lingering_builds(&agent.id), (1, Some(50)));
+    assert_eq!(
+        call(&mut engine, 2, "gate.poll", json!({}))["status"],
+        "granted"
+    );
+    engine.disconnect(2);
+    drop(engine);
+
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    assert_eq!(engine.lingering_builds(&agent.id), (1, Some(50)));
+    assert_eq!(
+        call(&mut engine, 3, "gate.acquire", second)["status"],
+        "granted"
+    );
+    engine.disconnect(3);
+    backend.0.lock().unwrap().build_populated = Some(false);
+    engine.update_gate_tracking();
+    assert_eq!(engine.lingering_builds(&agent.id).0, 0);
+    let events = engine.store.events(0).unwrap();
+    assert!(events
+        .iter()
+        .any(|(_, event)| event.kind == "build_lingering"));
+    let signature = CommandSignature::new(dir.path(), &["cargo".into(), "test".into()]);
+    let samples = engine
+        .store
+        .samples(&signature_string(&signature).unwrap())
+        .unwrap();
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].peak_bytes, 64 * MB);
+    assert_eq!(samples[0].cpu_usec, 2000);
+    assert_eq!(samples[0].memory_source, UsageSource::Cgroup);
+    assert_eq!(samples[0].cpu_source, UsageSource::Cgroup);
+}
+
+#[test]
+fn docker_gate_persists_discovery_before_grant_and_hands_off_to_admission() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let mut engine = Engine::new(FakePlatform::default(), paths).unwrap();
+    let argv = ["docker", "run", "-d", "fixture"].map(str::to_string);
+    let crate::docker::DiscoveryResult::Ready(discovery) =
+        crate::docker::Discovery::from_command(Path::new("docker"), &argv, dir.path())
+    else {
+        panic!("expected Docker run discovery");
+    };
+    let granted = call(
+        &mut engine,
+        1,
+        "gate.acquire",
+        json!({
+            "class":"build","argv":argv,"cwd":dir.path(),"docker":discovery
+        }),
+    );
+    let rows = engine.store.docker_reservations().unwrap();
+    let key = rows.keys().next().unwrap();
+    assert_eq!(granted["docker_label"]["index"], 2);
+    assert_eq!(
+        granted["docker_label"]["labels"][0],
+        format!("vivarium.gate={key}")
+    );
+    let host = FakePlatform::default().host_memory().unwrap();
+    let reservations = |admission: &mut Admission| {
+        let id = AgentId("probe".into());
+        let decision = admission
+            .submit(
+                Job {
+                    id: id.clone(),
+                    priority: Priority::Background,
+                    expected_peak_bytes: Some(1),
+                },
+                host,
+            )
+            .unwrap();
+        admission.cancel(&id);
+        admission.finish(&id);
+        decision.memory.external
+    };
+    assert_eq!(reservations(&mut engine.admission)[key], 2048 * MB);
+    call(&mut engine, 1, "gate.finish", json!({}));
+    assert_eq!(reservations(&mut engine.admission)[key], 2048 * MB);
 }
 
 #[test]
@@ -666,13 +830,6 @@ fn admission_and_gate_use_current_memory_between_ticks() {
     assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
 
     let gate_request = json!({"class":"build","argv":["cargo","build"],"cwd":dir.path()});
-    let call = |engine: &mut Engine<FakePlatform>, client, method, params| {
-        let Reply::Value(value) = engine.handle(client, method, params).unwrap() else {
-            panic!("expected a gate response");
-        };
-        value
-    };
-
     engine.tick().unwrap();
     backend.0.lock().unwrap().available = Some(0);
     assert_eq!(

@@ -38,6 +38,7 @@ pub enum Reason {
 pub enum ReservationId {
     Agent(AgentId),
     Build(GateKey),
+    LingeringBuild(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -119,6 +120,7 @@ pub struct Admission {
     queue: Queue<Pending>,
     agents: BTreeMap<AgentId, Reservation>,
     builds: BTreeMap<GateKey, Reservation>,
+    lingering_builds: BTreeMap<String, Reservation>,
     external: BTreeMap<String, u64>,
     blocked: bool,
 }
@@ -130,6 +132,7 @@ impl Admission {
             queue: Queue::default(),
             agents: BTreeMap::new(),
             builds: BTreeMap::new(),
+            lingering_builds: BTreeMap::new(),
             external: BTreeMap::new(),
             blocked: false,
         }
@@ -149,6 +152,24 @@ impl Admission {
 
     pub fn release_external(&mut self, id: &str) -> bool {
         self.external.remove(id).is_some()
+    }
+
+    pub fn set_lingering_build(&mut self, id: String, estimate: u64, current: Metric<u64>) {
+        self.lingering_builds.insert(
+            id,
+            Reservation {
+                expected_peak: match current {
+                    Metric::Value(bytes) => bytes,
+                    Metric::Unavailable => estimate,
+                },
+                usage: Some(current),
+                job: None,
+            },
+        );
+    }
+
+    pub fn release_lingering_build(&mut self, id: &str) {
+        self.lingering_builds.remove(id);
     }
 
     pub fn submit(&mut self, job: Job, host: HostMemory) -> Result<Decision, AdmissionError> {
@@ -229,10 +250,14 @@ impl Admission {
     }
 
     pub(crate) fn reserve_build(&mut self, key: GateKey, decision: &MemoryDecision) {
+        self.recover_build(key, decision.r_new_bytes);
+    }
+
+    pub(crate) fn recover_build(&mut self, key: GateKey, estimate: u64) {
         self.builds.insert(
             key,
             Reservation {
-                expected_peak: decision.r_new_bytes,
+                expected_peak: estimate,
                 usage: None,
                 job: None,
             },
@@ -241,6 +266,12 @@ impl Admission {
 
     pub(crate) fn update_build_usage(&mut self, key: &GateKey, usage: Metric<u64>) -> bool {
         update_usage(self.builds.get_mut(key), usage)
+    }
+
+    pub(crate) fn set_build_estimate(&mut self, key: &GateKey, estimate: u64) {
+        if let Some(build) = self.builds.get_mut(key) {
+            build.expected_peak = estimate;
+        }
     }
 
     pub(crate) fn release_build(&mut self, key: &GateKey) -> bool {
@@ -258,6 +289,9 @@ impl Admission {
                 .map(|(id, reservation)| usage(ReservationId::Agent(id.clone()), reservation))
                 .chain(self.builds.iter().map(|(key, reservation)| {
                     usage(ReservationId::Build(key.clone()), reservation)
+                }))
+                .chain(self.lingering_builds.iter().map(|(id, reservation)| {
+                    usage(ReservationId::LingeringBuild(id.clone()), reservation)
                 }))
                 .collect();
         let sum_bytes = running

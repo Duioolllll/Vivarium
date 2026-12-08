@@ -6,12 +6,28 @@ use crate::{
     history::{normalize_command, normalize_path},
     HostMemory, Metric,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, path::PathBuf, time::Duration};
 
 pub const EX_TEMPFAIL: i32 = 75;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+/// Identity of a build cgroup created by the owning platform.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildCgroup {
+    pub path: PathBuf,
+    pub inode: u64,
+    pub parent_inode: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct BuildUsage {
+    pub populated: bool,
+    pub memory_current: Option<u64>,
+    pub memory_peak: Option<u64>,
+    pub cpu_usage_usec: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GateKey {
     pub argv: Vec<String>,
     pub worktree: PathBuf,
@@ -225,6 +241,15 @@ impl BuildGate {
 
     pub fn release(&mut self, admission: &mut Admission, key: &GateKey) -> bool {
         admission.release_build(key)
+    }
+
+    /// Restore a previously granted token before considering new requests.
+    pub fn recover(&mut self, admission: &mut Admission, key: GateKey, estimate: u64) {
+        admission.recover_build(key, estimate);
+    }
+
+    pub fn set_estimate(&mut self, admission: &mut Admission, key: &GateKey, estimate: u64) {
+        admission.set_build_estimate(key, estimate);
     }
 
     /// Supply memory attributed to the build only when it can be measured

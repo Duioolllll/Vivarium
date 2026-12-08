@@ -1,9 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use vivarium_core::gate::{BuildCgroup, GateKey};
 use vivarium_core::{AgentId, AgentState, Event, OwnershipRecord, Priority};
+
+use crate::docker::Reservation;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Agent {
@@ -41,6 +45,67 @@ pub(crate) struct StopIntent {
 pub(crate) struct Sample {
     pub peak_bytes: u64,
     pub cpu_usec: u64,
+    #[serde(default)]
+    pub memory_source: UsageSource,
+    #[serde(default)]
+    pub cpu_source: UsageSource,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UsageSource {
+    #[default]
+    Unknown,
+    Cgroup,
+    Wait4,
+}
+
+impl UsageSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Cgroup => "cgroup",
+            Self::Wait4 => "wait4",
+        }
+    }
+}
+
+impl From<String> for UsageSource {
+    fn from(value: String) -> Self {
+        match value.as_str() {
+            "cgroup" => Self::Cgroup,
+            "wait4" => Self::Wait4,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Build {
+    pub cgroup: BuildCgroup,
+    pub agent: AgentId,
+    pub key: GateKey,
+    pub signature: String,
+    pub estimate: u64,
+    pub command: Option<crate::docker::ProcessIdentity>,
+    pub lingering: bool,
+    pub fallback_sample: Option<Sample>,
+    pub peak: Option<u64>,
+    pub cpu: Option<u64>,
+    #[serde(skip)]
+    pub current: Option<u64>,
+}
+
+impl Build {
+    pub fn id(&self) -> String {
+        self.cgroup.path.to_string_lossy().into_owned()
+    }
+
+    pub fn observe(&mut self, usage: &vivarium_core::gate::BuildUsage) {
+        self.current = usage.memory_current;
+        self.peak = self.peak.max(usage.memory_peak);
+        self.cpu = self.cpu.max(usage.cpu_usage_usec);
+    }
 }
 
 pub(crate) struct Store(Connection);
@@ -63,9 +128,19 @@ impl Store {
                  seq INTEGER PRIMARY KEY,
                  signature TEXT NOT NULL,
                  peak_bytes INTEGER NOT NULL,
-                 cpu_usec INTEGER NOT NULL
+                 cpu_usec INTEGER NOT NULL,
+                 memory_source TEXT NOT NULL DEFAULT 'unknown',
+                 cpu_source TEXT NOT NULL DEFAULT 'unknown'
              );
              CREATE INDEX IF NOT EXISTS history_signature ON history (signature, seq);
+             CREATE TABLE IF NOT EXISTS docker_reservations (
+                 id TEXT PRIMARY KEY,
+                 record TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS builds (
+                 id TEXT PRIMARY KEY,
+                 record TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS snapshots (
                  agent TEXT NOT NULL,
                  number INTEGER NOT NULL,
@@ -73,6 +148,20 @@ impl Store {
                  PRIMARY KEY (agent, number)
              );",
         )?;
+        for column in ["memory_source", "cpu_source"] {
+            if !db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('history') WHERE name = ?1)",
+                [column],
+                |row| row.get::<_, bool>(0),
+            )? {
+                db.execute(
+                    &format!(
+                        "ALTER TABLE history ADD COLUMN {column} TEXT NOT NULL DEFAULT 'unknown'"
+                    ),
+                    [],
+                )?;
+            }
+        }
         Ok(Self(db))
     }
 
@@ -150,6 +239,77 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
+    pub fn docker_reservations(&self) -> Result<BTreeMap<String, Reservation>> {
+        let mut statement = self
+            .0
+            .prepare("SELECT id, record FROM docker_reservations")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (id, record) = row?;
+            Ok((id, serde_json::from_str(&record)?))
+        })
+        .collect()
+    }
+
+    pub fn builds(&self) -> Result<BTreeMap<PathBuf, Build>> {
+        let mut statement = self.0.prepare("SELECT record FROM builds")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|row| {
+            let build: Build = serde_json::from_str(&row?)?;
+            Ok((build.cgroup.path.clone(), build))
+        })
+        .collect()
+    }
+
+    pub fn save_build(&mut self, build: &Build, event: Option<&Event>) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "INSERT INTO builds (id, record) VALUES (?1, ?2)
+             ON CONFLICT (id) DO UPDATE SET record = excluded.record",
+            params![build.id(), serde_json::to_string(build)?],
+        )?;
+        if let Some(event) = event {
+            Self::insert_event(&tx, event)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn finish_build(&mut self, build: &Build, sample: Option<&Sample>) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute("DELETE FROM builds WHERE id = ?1", [build.id()])?;
+        if let Some(sample) = sample {
+            Self::insert_sample(&tx, &build.signature, sample)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_docker(
+        &mut self,
+        remove: &[String],
+        upsert: &BTreeMap<String, Reservation>,
+    ) -> Result<()> {
+        if remove.is_empty() && upsert.is_empty() {
+            return Ok(());
+        }
+        let tx = self.0.transaction()?;
+        for id in remove {
+            tx.execute("DELETE FROM docker_reservations WHERE id = ?1", [id])?;
+        }
+        for (id, record) in upsert {
+            tx.execute(
+                "INSERT INTO docker_reservations (id, record) VALUES (?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET record = excluded.record",
+                params![id, serde_json::to_string(record)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn save(&mut self, agent: &Agent, event: Option<&Event>) -> Result<()> {
         let tx = self.0.transaction()?;
         tx.execute(
@@ -186,21 +346,35 @@ impl Store {
     }
 
     pub fn sample(&self, signature: &str, sample: &Sample) -> Result<()> {
-        self.0.execute(
-            "INSERT INTO history (signature, peak_bytes, cpu_usec) VALUES (?1, ?2, ?3)",
-            params![signature, sample.peak_bytes, sample.cpu_usec],
+        Self::insert_sample(&self.0, signature, sample)
+    }
+
+    fn insert_sample(db: &Connection, signature: &str, sample: &Sample) -> Result<()> {
+        db.execute(
+            "INSERT INTO history (signature, peak_bytes, cpu_usec, memory_source, cpu_source)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                signature,
+                sample.peak_bytes,
+                sample.cpu_usec,
+                sample.memory_source.as_str(),
+                sample.cpu_source.as_str()
+            ],
         )?;
         Ok(())
     }
 
     pub fn samples(&self, signature: &str) -> Result<Vec<Sample>> {
         let mut statement = self.0.prepare(
-            "SELECT peak_bytes, cpu_usec FROM history WHERE signature = ?1 ORDER BY seq DESC LIMIT 100"
+            "SELECT peak_bytes, cpu_usec, memory_source, cpu_source FROM history
+             WHERE signature = ?1 ORDER BY seq DESC LIMIT 100",
         )?;
         let rows = statement.query_map([signature], |row| {
             Ok(Sample {
                 peak_bytes: row.get(0)?,
                 cpu_usec: row.get(1)?,
+                memory_source: row.get::<_, String>(2)?.into(),
+                cpu_source: row.get::<_, String>(3)?.into(),
             })
         })?;
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
@@ -224,5 +398,35 @@ impl Store {
             )
             .optional()?
             .is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_existing_history_without_guessing_measurement_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        let previous = Connection::open(&path).unwrap();
+        previous
+            .execute_batch(
+                "CREATE TABLE history (
+                    seq INTEGER PRIMARY KEY, signature TEXT NOT NULL,
+                    peak_bytes INTEGER NOT NULL, cpu_usec INTEGER NOT NULL
+                );
+                INSERT INTO history (signature, peak_bytes, cpu_usec) VALUES ('build', 600, 95);",
+            )
+            .unwrap();
+        drop(previous);
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            let samples = store.samples("build").unwrap();
+            assert_eq!(samples[0].peak_bytes, 600);
+            assert_eq!(samples[0].cpu_usec, 95);
+            assert_eq!(samples[0].memory_source, UsageSource::Unknown);
+            assert_eq!(samples[0].cpu_source, UsageSource::Unknown);
+        }
     }
 }

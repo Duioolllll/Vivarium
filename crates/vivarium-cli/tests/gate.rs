@@ -140,3 +140,93 @@ fn gate_rejects_an_explicit_path_to_a_shim() {
         String::from_utf8_lossy(&output.stderr).contains("cannot gate a Vivarium shim directly")
     );
 }
+
+#[test]
+fn fallback_waits_for_same_group_background_children() {
+    let directory = tempdir().unwrap();
+    let marker = directory.path().join("background-completed");
+    let completed = marker.clone();
+    let listener = UnixListener::bind(directory.path().join("vivarium.sock")).unwrap();
+    let daemon = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for method in ["gate.acquire", "gate.finish"] {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            if method == "gate.finish" {
+                assert!(completed.exists());
+                assert_eq!(request["params"]["sample"]["memory_source"], "wait4");
+                assert_eq!(request["params"]["sample"]["cpu_source"], "wait4");
+            }
+            writeln!(
+                stream,
+                "{}",
+                json!({"jsonrpc":"2.0","id":request["id"],"result":{"status":"granted"}})
+            )
+            .unwrap();
+        }
+    });
+    let status = Command::new(env!("CARGO_BIN_EXE_vivarium"))
+        .env("XDG_RUNTIME_DIR", directory.path())
+        .env_remove("VIVARIUM_AGENT_ID")
+        .args(["gate", "--class", "build", "--", "/bin/sh", "-c"])
+        .arg(r#"(sleep 0.25; touch "$1") & exit 23"#)
+        .arg("shell")
+        .arg(marker)
+        .status()
+        .unwrap();
+    daemon.join().unwrap();
+    assert_eq!(status.code(), Some(23));
+}
+
+#[test]
+fn busy_acquire_reconnects_and_busy_poll_keeps_the_queued_connection() {
+    let directory = tempdir().unwrap();
+    let listener = UnixListener::bind(directory.path().join("vivarium.sock")).unwrap();
+    let daemon = thread::spawn(move || {
+        for replies in [
+            &[("gate.acquire", None)][..],
+            &[
+                (
+                    "gate.acquire",
+                    Some(json!({"status":"waiting","position":2})),
+                ),
+                ("gate.poll", None),
+                ("gate.poll", Some(json!({"status":"granted"}))),
+                ("gate.finish", Some(json!({"ok":true}))),
+            ],
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for (method, result) in replies {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(&request["method"], method);
+                let mut response = json!({"jsonrpc":"2.0","id":request["id"]});
+                if let Some(result) = result {
+                    response["result"] = result.clone();
+                } else {
+                    response["error"] =
+                        json!({"code":-32001,"message":"vivarium daemon is busy, retry"});
+                }
+                writeln!(stream, "{response}").unwrap();
+            }
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_vivarium"))
+        .env("XDG_RUNTIME_DIR", directory.path())
+        .env_remove("VIVARIUM_AGENT_ID")
+        .args(["gate", "--class", "build", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    daemon.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("currently #2"));
+}

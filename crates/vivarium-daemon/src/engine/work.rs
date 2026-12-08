@@ -24,6 +24,12 @@ pub(super) struct Workers<B> {
 
 enum Completion {
     Run(Run, Responder, Result<(PathBuf, Box<Config>)>),
+    Build {
+        client: u64,
+        generation: u64,
+        ownership: Box<OwnershipRecord>,
+        result: Result<Option<BuildCgroup>>,
+    },
     Agent(AgentId, u64, Box<Outcome>),
 }
 
@@ -120,6 +126,29 @@ impl<B: Backend> Workers<B> {
 }
 
 impl<B: Backend> Engine<B> {
+    pub(super) fn prepare_gate_build(
+        &mut self,
+        client: u64,
+        generation: u64,
+        ownership: OwnershipRecord,
+        launcher: u32,
+    ) -> Result<()> {
+        self.workers.submit(
+            Box::new(move |backend| {
+                let result = backend
+                    .prepare_build(&ownership, launcher)
+                    .context("cannot prepare the owned build cgroup");
+                Completion::Build {
+                    client,
+                    generation,
+                    ownership: Box::new(ownership),
+                    result,
+                }
+            }),
+            false,
+        )
+    }
+
     pub(super) fn schedule(&mut self, messages: mpsc::Receiver<Message>) {
         let mut next = Duration::ZERO;
         loop {
@@ -256,6 +285,14 @@ impl<B: Backend> Engine<B> {
                         let _ = reply.send(Err(public_error(err)));
                     }
                 }
+            }
+            Completion::Build {
+                client,
+                generation,
+                ownership,
+                result,
+            } => {
+                self.finish_gate_preparation(client, generation, &ownership, result);
             }
             Completion::Agent(id, generation, result) => {
                 if let Err(err) = self.complete_work(&id, generation, *result) {

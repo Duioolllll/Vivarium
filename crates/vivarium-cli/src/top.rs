@@ -80,7 +80,7 @@ pub fn run(client: &mut Client) -> Result<()> {
                         memory,
                         cpu,
                         agent.pressure.clone().unwrap_or_else(|| "—".into()),
-                        reason,
+                        crate::agent_status(agent, &reason),
                     ])
                     .style(Style::default().fg(color))
                 });

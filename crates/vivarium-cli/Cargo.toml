@@ -22,4 +22,5 @@ ratatui = "0.29"
 libc = "0.2"
 
 [dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"

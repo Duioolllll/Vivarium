@@ -6,7 +6,7 @@ use vivarium_core::{PressureControls, Psi, PsiResource};
 use super::work::{check_cancelled, verify, Work};
 
 use super::*;
-use crate::store::Sample;
+use crate::store::{Sample, UsageSource};
 
 impl Throttle {
     pub(super) fn from_reason(reason: Option<&str>) -> Self {
@@ -239,6 +239,7 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn tick_at(&mut self, now: Duration) -> Result<()> {
+        self.update_gate_tracking();
         let host = self.backend.platform().host_memory().ok();
         let candidates: Vec<_> = self
             .agents
@@ -259,7 +260,11 @@ impl<B: Backend> Engine<B> {
                         .get(id)
                         .filter(|m| m.at.elapsed() <= SAMPLE_INTERVAL * 2)
                         .map_or(Metric::Unavailable, |m| {
-                            Metric::Value(m.sample.memory_current)
+                            Metric::Value(
+                                m.sample
+                                    .memory_current
+                                    .saturating_add(self.controlled_build_memory(id)),
+                            )
                         }),
                     swap_room_bytes: observed.swap,
                     // The platform does not yet discover owned idle development servers.
@@ -452,6 +457,7 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn admission_memory(&mut self) -> HostMemory {
+        self.sample_builds();
         let platform = self.backend.platform();
         for agent in self.agents.values() {
             if agent.state == AgentState::Starting {
@@ -463,8 +469,6 @@ impl<B: Backend> Engine<B> {
             let usage = self.backend.admission_usage(record);
             self.admission.update_usage(&agent.id, usage);
         }
-        // Gate child usage is not separately attributable, so it remains
-        // unavailable and the full build reservation stays in the ledger.
         platform.host_memory().unwrap_or(UNKNOWN_MEMORY)
     }
 
@@ -527,6 +531,8 @@ impl<B: Backend> Engine<B> {
                 &Sample {
                     peak_bytes: memory,
                     cpu_usec: cpu,
+                    memory_source: UsageSource::Cgroup,
+                    cpu_source: UsageSource::Cgroup,
                 },
             )?;
         }

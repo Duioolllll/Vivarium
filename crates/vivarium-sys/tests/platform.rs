@@ -232,7 +232,8 @@ fn delegated_lifecycle() {
     let (main, detached) = fixture.wait_payload();
     assert_eq!(detached.ppid, record.root_pid);
     let pane_group = Path::new(cgroup::MOUNT).join(record.cgroup.trim_start_matches('/'));
-    let group = pane_group.parent().unwrap();
+    let agent_group = pane_group.parent().unwrap();
+    let group = agent_group.parent().unwrap();
     let scope = group.parent().unwrap();
     assert!(record
         .cgroup
@@ -365,7 +366,7 @@ fn delegated_lifecycle() {
     let controls = recovered.pressure_controls(agent).unwrap();
     assert_eq!(controls.cpu_max, Metric::Value(None));
     assert_eq!(controls.children_frozen, Metric::Value((true, true)));
-    let freeze = fs::read_to_string(group.join("tasks/children/cgroup.events")).unwrap();
+    let freeze = fs::read_to_string(agent_group.join("tasks/children/cgroup.events")).unwrap();
     assert!(freeze.contains("frozen 1"));
     assert!(procfs::evidence(detached.pid)
         .unwrap()
@@ -385,7 +386,7 @@ fn delegated_lifecycle() {
     });
     recovered.freeze_children(agent, false).unwrap();
     assert!(
-        fs::read_to_string(group.join("tasks/children/cgroup.events"))
+        fs::read_to_string(agent_group.join("tasks/children/cgroup.events"))
             .unwrap()
             .contains("frozen 0")
     );
@@ -583,7 +584,7 @@ fn refuses_workload_when_pane_moves_during_launch() {
         |record| {
             prepared = Some(record.clone());
             let pane = Path::new(cgroup::MOUNT).join(record.cgroup.trim_start_matches('/'));
-            let scope = pane.parent().unwrap().parent().unwrap();
+            let scope = pane.ancestors().nth(3).unwrap();
             fs::write(
                 scope.join("manager/cgroup.procs"),
                 record.root_pid.to_string(),
@@ -704,7 +705,7 @@ payload[::4096] = b'x' * (len(payload) // 4096)
         .launch_agent(&fixture.agent, &fixture.root, &argv, None, &limits)
         .unwrap();
     let pane = Path::new(cgroup::MOUNT).join(record.cgroup.trim_start_matches('/'));
-    let group = pane.parent().unwrap();
+    let group = pane.parent().unwrap().parent().unwrap();
     let scope = group.parent().unwrap();
     let events = group.join("memory.events");
     eventually(|| fixture.root.join("ready").exists().then_some(()));

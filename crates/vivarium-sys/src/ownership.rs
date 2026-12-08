@@ -20,6 +20,20 @@ pub(crate) struct Scope {
     pub(crate) inode: u64,
     pub(crate) tasks_inode: u64,
     pub(crate) children_inode: u64,
+    #[serde(default)]
+    pub(crate) agent_inode: Option<u64>,
+    #[serde(default)]
+    pub(crate) builds_inode: Option<u64>,
+}
+
+impl Scope {
+    pub(crate) fn agent_group(&self) -> PathBuf {
+        if self.agent_inode.is_some() {
+            self.group.join(cgroup::AGENT)
+        } else {
+            self.group.clone()
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -127,7 +141,8 @@ pub(crate) fn record_matches(
                 .and_then(Path::file_name)
                 .and_then(|name| name.to_str())
                 != Some(&unit)
-            || cgroup::absolute(&record.cgroup).as_deref() != Some(&scope.group.join(cgroup::PANE))
+            || cgroup::absolute(&record.cgroup).as_deref()
+                != Some(&scope.agent_group().join(cgroup::PANE))
         {
             return Err(refused(&record.agent, "unexpected scope layout"));
         }
@@ -154,7 +169,14 @@ fn verify_members(
     let mut members = BTreeMap::new();
     if let Some(scope) = &slot.scope {
         cgroup::Dir::open(&scope.group, scope.inode)?;
-        let tasks = cgroup::relative(&scope.group.join("tasks"))?;
+        let tasks = cgroup::relative(&scope.agent_group().join("tasks"))?;
+        let builds = cgroup::relative(&scope.group.join(cgroup::BUILDS))?;
+        if let Some(inode) = scope.agent_inode {
+            cgroup::Dir::open(&scope.agent_group(), inode)?;
+        }
+        if let Some(inode) = scope.builds_inode {
+            cgroup::Dir::open(&scope.group.join(cgroup::BUILDS), inode)?;
+        }
         for pid in cgroup::members(&scope.group)? {
             if let Some(evidence) = procfs::evidence(pid)? {
                 let same_snapshot = table
@@ -163,10 +185,11 @@ fn verify_members(
                 let in_expected_group = if pid == root {
                     evidence.cgroup == anchor.cgroup
                 } else {
-                    evidence
-                        .cgroup
-                        .as_deref()
-                        .is_some_and(|group| Path::new(group).starts_with(&tasks))
+                    evidence.cgroup.as_deref().is_some_and(|group| {
+                        let group = Path::new(group);
+                        group.starts_with(&tasks)
+                            || (scope.builds_inode.is_some() && group.starts_with(&builds))
+                    })
                 };
                 if !same_snapshot || !in_expected_group || !descendants.contains(&pid) {
                     return Err(other(format!(

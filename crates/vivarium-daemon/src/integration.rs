@@ -83,6 +83,12 @@ pub(crate) fn load_config(global: &Path, repo: Option<&Path>) -> Result<Config> 
     Ok(Config::from_toml(global.as_deref(), local.as_deref())?)
 }
 
+pub fn gate_wait_limit(paths: &Paths, cwd: &Path) -> Result<std::time::Duration> {
+    let repo = crate::engine::repository(cwd).unwrap_or_else(|_| cwd.to_owned());
+    let config = load_config(&paths.config, Some(&repo))?;
+    Ok(std::time::Duration::from_secs(config.gate.build.max_wait_s))
+}
+
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }

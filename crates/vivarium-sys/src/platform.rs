@@ -124,15 +124,20 @@ impl LinuxPlatform {
     ) -> Result<bool, PlatformError> {
         // Older versions deleted receipts after bootstrap failure. A delegated
         // scope still provides independent evidence of any remaining processes.
-        let group = cgroup::absolute(&record.cgroup).filter(|pane| {
-            pane.ends_with(
-                Path::new("vivarium.slice")
-                    .join(tmux::unit(&record.agent))
-                    .join(cgroup::WORKLOAD)
-                    .join(cgroup::PANE),
-            )
+        let suffix = Path::new("vivarium.slice")
+            .join(tmux::unit(&record.agent))
+            .join(cgroup::WORKLOAD);
+        let scope = cgroup::absolute(&record.cgroup).and_then(|pane| {
+            let depth = if pane.ends_with(suffix.join(cgroup::AGENT).join(cgroup::PANE)) {
+                3
+            } else if pane.ends_with(suffix.join(cgroup::PANE)) {
+                2
+            } else {
+                return None;
+            };
+            pane.ancestors().nth(depth).map(Path::to_owned)
         });
-        let Some(scope) = group.as_deref().and_then(|pane| pane.ancestors().nth(2)) else {
+        let Some(scope) = scope else {
             return Err(refused(
                 &record.agent,
                 "missing launch receipt and delegated scope",
@@ -153,7 +158,7 @@ impl LinuxPlatform {
         {
             return Ok(false);
         }
-        match cgroup::populated(scope) {
+        match cgroup::populated(&scope) {
             Ok(populated) => Ok(!populated),
             Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
                 Ok(true)
@@ -259,10 +264,12 @@ impl LinuxPlatform {
             pid: slot.record.root_pid,
             ticks: slot.record.root_start_ticks,
             group: slot.record.cgroup.clone(),
-            workload: slot
-                .scope
-                .as_ref()
-                .map(|scope| (scope.group.clone(), scope.inode)),
+            workload: slot.scope.as_ref().map(|scope| {
+                (
+                    scope.agent_group(),
+                    scope.agent_inode.unwrap_or(scope.inode),
+                )
+            }),
             worktree,
             argv: argv.to_owned(),
             path,
@@ -461,7 +468,10 @@ impl LinuxPlatform {
         let Some(scope) = slot.scope else {
             return Ok(Metric::Unavailable);
         };
-        let group = cgroup::Dir::open(&scope.group, scope.inode)?;
+        let group = cgroup::Dir::open(
+            &scope.agent_group(),
+            scope.agent_inode.unwrap_or(scope.inode),
+        )?;
         Ok(Metric::Value(cgroup::number_required(
             &group.path().join("memory.current"),
         )?))
@@ -602,10 +612,13 @@ impl LinuxPlatform {
         let scope = if scoped {
             let root = scope_of(agent, initial.cgroup.as_deref())?;
             let group = cgroup::create_layout(&root, pane.server_pid, pane.pane_pid, limits)?;
+            let agent_group = group.join(cgroup::AGENT);
             Some(Scope {
                 inode: cgroup::inode(&group)?,
-                tasks_inode: cgroup::inode(&group.join("tasks"))?,
-                children_inode: cgroup::inode(&group.join(cgroup::CHILDREN))?,
+                tasks_inode: cgroup::inode(&agent_group.join("tasks"))?,
+                children_inode: cgroup::inode(&agent_group.join(cgroup::CHILDREN))?,
+                agent_inode: Some(cgroup::inode(&agent_group)?),
+                builds_inode: Some(cgroup::inode(&group.join(cgroup::BUILDS))?),
                 group,
             })
         } else {
@@ -615,7 +628,7 @@ impl LinuxPlatform {
             .ok_or_else(|| other("tmux pane exited during placement"))?;
         let expected = scope
             .as_ref()
-            .map(|scope| cgroup::relative(&scope.group.join(cgroup::PANE)))
+            .map(|scope| cgroup::relative(&scope.agent_group().join(cgroup::PANE)))
             .transpose()?
             .or(initial.cgroup);
         if placed.cgroup != expected || initial.process.start_ticks != placed.process.start_ticks {
@@ -665,6 +678,55 @@ impl LinuxPlatform {
         let slot = load_owned(&dir, agent)?;
         let members = ownership::verify(&dir, &slot, &record)?;
         Ok((dir, slot, members))
+    }
+
+    pub fn prepare_build(
+        &self,
+        record: &OwnershipRecord,
+        launcher_pid: u32,
+    ) -> Result<Option<vivarium_core::gate::BuildCgroup>, PlatformError> {
+        let _guard = self.lock(&record.agent)?;
+        let dir = self.slot_dir(&record.agent)?;
+        let slot = load_owned(&dir, &record.agent)?;
+        let members = ownership::verify(&dir, &slot, record)?;
+        let Some(scope) = slot.scope else {
+            return Ok(None);
+        };
+        if launcher_pid == slot.record.root_pid || !members.contains_key(&launcher_pid) {
+            return Ok(None);
+        }
+        let Some(parent_inode) = scope.builds_inode else {
+            return Ok(None);
+        };
+        let builds = build_branch(&scope)?.expect("scope has a build branch");
+        let name = format!("build-{}", random_hex()?);
+        let path = builds.path().join(&name);
+        fs::create_dir(&path).map_err(|e| io_error(&path, e))?;
+        Ok(Some(vivarium_core::gate::BuildCgroup {
+            inode: cgroup::inode(&path)?,
+            path: scope.group.join(cgroup::BUILDS).join(name),
+            parent_inode,
+        }))
+    }
+
+    pub fn build_usage(
+        &self,
+        build: &vivarium_core::gate::BuildCgroup,
+    ) -> Result<vivarium_core::gate::BuildUsage, PlatformError> {
+        cgroup::build_usage(build)
+    }
+
+    pub fn remove_build(
+        &self,
+        build: &vivarium_core::gate::BuildCgroup,
+    ) -> Result<bool, PlatformError> {
+        match cgroup::remove_build(build) {
+            Ok(()) => Ok(true),
+            Err(PlatformError::Io { source, .. }) if source.raw_os_error() == Some(libc::EBUSY) => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn control_group<T>(
@@ -745,7 +807,11 @@ impl Platform for LinuxPlatform {
         let dir = self.slot_dir(agent)?;
         let slot = ownership::load(&dir)?;
         if let Some(scope) = slot.scope {
-            cgroup::usage(&scope.group)
+            let group = cgroup::Dir::open(
+                &scope.agent_group(),
+                scope.agent_inode.unwrap_or(scope.inode),
+            )?;
+            cgroup::usage(&group.path())
         } else {
             process_usage(&slot.record)
         }
@@ -799,15 +865,27 @@ impl Platform for LinuxPlatform {
             Metric::Unavailable
         };
         let children_frozen = if self.capabilities.cgroup_freeze {
-            let dir = cgroup::Dir::open(&scope.group.join(cgroup::CHILDREN), scope.children_inode)?;
-            let path = dir.path();
-            let requested = cgroup::read(&path.join("cgroup.freeze"))?;
-            let requested = match requested.trim() {
-                "0" => false,
-                "1" => true,
-                _ => return Err(other("invalid cgroup.freeze")),
+            let children = cgroup::Dir::open(
+                &scope.agent_group().join(cgroup::CHILDREN),
+                scope.children_inode,
+            )?;
+            let state = |dir: &cgroup::Dir| -> Result<_, PlatformError> {
+                let path = dir.path();
+                let requested = match cgroup::read(&path.join("cgroup.freeze"))?.trim() {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(other("invalid cgroup.freeze")),
+                };
+                Ok((requested, cgroup::event(&path, "frozen")? == 1))
             };
-            Metric::Value((requested, cgroup::event(&path, "frozen")? == 1))
+            let children = state(&children)?;
+            let builds = build_branch(&scope)?.as_ref().map(state).transpose()?;
+            // A partial freeze or thaw does not satisfy either requested state.
+            Metric::Value(if builds.is_some_and(|builds| builds != children) {
+                (true, false)
+            } else {
+                children
+            })
         } else {
             Metric::Unavailable
         };
@@ -836,12 +914,17 @@ impl Platform for LinuxPlatform {
             .scope
             .as_ref()
             .ok_or_else(|| unavailable("child cgroup freezer"))?;
-        let children =
-            cgroup::Dir::open(&scope.group.join(cgroup::CHILDREN), scope.children_inode)?;
+        let agent_group = scope.agent_group();
+        let children = cgroup::Dir::open(&agent_group.join(cgroup::CHILDREN), scope.children_inode)
+            .map_err(|err| refused(agent, err))?;
+        let builds = build_branch(scope)?;
         if !frozen {
-            return cgroup::freeze(&children.path(), false);
+            let thaw_children = cgroup::freeze(&children.path(), false);
+            let thaw_builds = builds.map_or(Ok(()), |dir| cgroup::freeze(&dir.path(), false));
+            return thaw_children.and(thaw_builds);
         }
-        let group = cgroup::relative(&scope.group.join(cgroup::CHILDREN))?;
+        let group = cgroup::relative(&agent_group.join(cgroup::CHILDREN))?;
+        let build_group = cgroup::relative(&scope.group.join(cgroup::BUILDS))?;
         let main = ownership::main_member(&dir, &members)?;
         if main
             .and_then(|e| e.cgroup.as_deref())
@@ -861,10 +944,10 @@ impl Platform for LinuxPlatform {
                 let pid = member.process.pid;
                 if pid != slot.record.root_pid
                     && Some(pid) != main
-                    && !member
-                        .cgroup
-                        .as_deref()
-                        .is_some_and(|path| Path::new(path).starts_with(&group))
+                    && !member.cgroup.as_deref().is_some_and(|path| {
+                        let path = Path::new(path);
+                        path.starts_with(&group) || path.starts_with(&build_group)
+                    })
                 {
                     if let Some(_fd) = ownership::open_pidfd(member)? {
                         match cgroup::move_process(&children.path(), pid) {
@@ -877,7 +960,10 @@ impl Platform for LinuxPlatform {
                 }
             }
             if !moved {
-                return cgroup::freeze(&children.path(), true);
+                cgroup::freeze(&children.path(), true)?;
+                return builds
+                    .as_ref()
+                    .map_or(Ok(()), |dir| cgroup::freeze(&dir.path(), true));
             }
             if Instant::now() >= deadline {
                 return Err(other("could not settle the child cgroup"));
@@ -885,7 +971,10 @@ impl Platform for LinuxPlatform {
             members = ownership::verify(&dir, &slot, &slot.record)?;
         })();
         if result.is_err() {
-            cgroup::freeze(&children.path(), false)?;
+            let _ = cgroup::freeze(&children.path(), false);
+            if let Some(dir) = builds {
+                let _ = cgroup::freeze(&dir.path(), false);
+            }
         }
         result
     }
@@ -896,10 +985,14 @@ impl Platform for LinuxPlatform {
         // Frozen children cannot handle SIGINT/SIGTERM. Thaw them so the graceful
         // steps have a chance; cgroup.kill still covers a failed thaw.
         if let Some(scope) = slot.scope.as_ref() {
-            if let Ok(children) =
-                cgroup::Dir::open(&scope.group.join(cgroup::CHILDREN), scope.children_inode)
-            {
+            if let Ok(children) = cgroup::Dir::open(
+                &scope.agent_group().join(cgroup::CHILDREN),
+                scope.children_inode,
+            ) {
                 let _ = cgroup::freeze(&children.path(), false);
+            }
+            if let Ok(Some(dir)) = build_branch(scope) {
+                let _ = cgroup::freeze(&dir.path(), false);
             }
         }
         let mut seen = BTreeMap::new();
@@ -1014,26 +1107,40 @@ fn signal_children(members: &Members, pane: u32, signal: i32) -> Result<(), Plat
     Ok(())
 }
 
+fn build_branch(scope: &Scope) -> Result<Option<cgroup::Dir>, PlatformError> {
+    scope
+        .builds_inode
+        .map(|inode| {
+            let workload = cgroup::Dir::open(&scope.group, scope.inode)?;
+            cgroup::Dir::open(&workload.path().join(cgroup::BUILDS), inode)
+        })
+        .transpose()
+}
+
 fn kill_tasks(agent: &AgentId, slot: &Slot) -> Result<bool, PlatformError> {
     let Some(scope) = &slot.scope else {
         return Ok(false);
     };
-    let tasks = cgroup::Dir::open(&scope.group.join("tasks"), scope.tasks_inode)
+    let tasks = cgroup::Dir::open(&scope.agent_group().join("tasks"), scope.tasks_inode)
         .map_err(|err| refused(agent, err))?;
-    let path = tasks.path();
-    if !cgroup::populated(&path)? {
-        return Ok(true);
-    }
-    match cgroup::write(&path.join("cgroup.kill"), "1", false) {
-        Ok(()) => Ok(true),
-        Err(PlatformError::Io { source, .. })
-            if source.kind() == io::ErrorKind::NotFound
-                || source.raw_os_error() == Some(libc::EOPNOTSUPP) =>
-        {
-            Ok(false)
+    let mut supported = true;
+    for group in [Some(tasks), build_branch(scope)?].into_iter().flatten() {
+        let path = group.path();
+        if !cgroup::populated(&path)? {
+            continue;
         }
-        Err(err) => Err(err),
+        match cgroup::write(&path.join("cgroup.kill"), "1", false) {
+            Ok(()) => {}
+            Err(PlatformError::Io { source, .. })
+                if source.kind() == io::ErrorKind::NotFound
+                    || source.raw_os_error() == Some(libc::EOPNOTSUPP) =>
+            {
+                supported = false
+            }
+            Err(err) => return Err(err),
+        }
     }
+    Ok(supported)
 }
 
 fn process_usage(record: &OwnershipRecord) -> Result<CgroupUsage, PlatformError> {

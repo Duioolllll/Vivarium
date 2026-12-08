@@ -226,14 +226,24 @@ fn execute(action: Action) -> Result<i32> {
 }
 
 fn print_agent(agent: &AgentView) {
+    let reason = agent_status(agent, agent.reason.as_deref().unwrap_or("—"));
     println!(
         "{:<12}  {:<12}  {:<12?}  {:<12?}  {}",
-        agent.id.0,
-        agent.agent,
-        agent.state,
-        agent.priority,
-        agent.reason.as_deref().unwrap_or("—")
+        agent.id.0, agent.agent, agent.state, agent.priority, reason
     );
+}
+
+fn agent_status(agent: &AgentView, reason: &str) -> String {
+    if agent.lingering_build_count == 0 {
+        return reason.to_owned();
+    }
+    let memory = agent
+        .lingering_build_memory_mb
+        .map_or_else(|| "memory unavailable".into(), |mb| format!("{mb} MB"));
+    format!(
+        "{reason} | Lingering builds {} ({memory})",
+        agent.lingering_build_count
+    )
 }
 
 fn terminal_name() -> Result<String> {

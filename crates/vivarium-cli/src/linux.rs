@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
+use vivarium_core::gate::{BuildCgroup, BuildUsage};
 use vivarium_core::{AgentId, Metric, OwnershipRecord, Platform, PlatformError};
 use vivarium_daemon::{Backend, Client, Launch, Paths};
 use vivarium_sys::{worktree, LinuxPlatform};
@@ -51,6 +52,22 @@ impl Backend for Linux {
 
     fn verify(&self, record: &OwnershipRecord) -> Result<()> {
         Ok(self.0.check_ownership(record)?)
+    }
+
+    fn prepare_build(
+        &self,
+        record: &OwnershipRecord,
+        launcher: u32,
+    ) -> Result<Option<BuildCgroup>> {
+        Ok(self.0.prepare_build(record, launcher)?)
+    }
+
+    fn build_usage(&self, build: &BuildCgroup) -> Result<BuildUsage> {
+        Ok(self.0.build_usage(build)?)
+    }
+
+    fn remove_build(&self, build: &BuildCgroup) -> Result<bool> {
+        Ok(self.0.remove_build(build)?)
     }
 
     fn register(&self, record: &OwnershipRecord) -> Result<()> {

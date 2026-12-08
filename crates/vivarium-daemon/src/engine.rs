@@ -364,6 +364,7 @@ impl<B: Backend> Engine<B> {
             }
             "doctor" => json!({
                 "platform": self.caps,
+                "docker_unreachable": self.docker.unreachable_endpoints(),
                 "degraded_agents": self.control_status.iter()
                     .filter(|(_, status)| **status == enforce::ControlStatus::Degraded)
                     .map(|(id, _)| id).collect::<Vec<_>>(),

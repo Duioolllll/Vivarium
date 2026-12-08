@@ -42,6 +42,9 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 pub trait Backend: Send + Sync + 'static {
     fn platform(&self) -> &dyn Platform;
     fn create_worktree(&self, repo: &Path, id: &AgentId, copy: &[String]) -> Result<PathBuf>;
+    fn verify_worktree(&self, repo: &Path, id: &AgentId, path: &Path) -> Result<()> {
+        Ok(vivarium_sys::worktree::verify_for_agent(repo, id, path)?)
+    }
     /// Persist the checked ownership record before releasing the workload.
     fn launch(
         &self,

@@ -91,6 +91,126 @@ fn adopts_existing_deterministic_worktree_without_overwriting_files() {
 }
 
 #[test]
+fn failed_copy_preserves_checkout_and_retry_finishes_setup() {
+    let repo = Repo::new();
+    let root = &repo.0;
+    let agent = AgentId("interrupted".into());
+    fs::write(root.join("blocked"), "tracked blocker").unwrap();
+    fs::write(root.join(".gitattributes"), "tracked filter=fixture\n").unwrap();
+    git(root, &["add", "blocked", ".gitattributes"], None);
+    git(root, &["commit", "-m", "add tracked blocker"], None);
+    git(
+        root,
+        &[
+            "config",
+            "filter.fixture.smudge",
+            "echo 'written during checkout' > editor-note; cat",
+        ],
+        None,
+    );
+    fs::remove_file(root.join("blocked")).unwrap();
+    fs::create_dir(root.join("blocked")).unwrap();
+    fs::write(root.join("blocked/file"), "missing copy").unwrap();
+    fs::write(root.join(".env"), "original").unwrap();
+    let paths = vec![".env".into(), "blocked/file".into()];
+
+    let path = root.join(".vivarium/worktrees/interrupted");
+    let error = worktree::create(root, &agent, &paths).unwrap_err();
+    assert!(
+        error.to_string().contains("could not complete setup"),
+        "{error}"
+    );
+    let gitdir = git(&path, &["rev-parse", "--absolute-git-dir"], None);
+    let marker = Path::new(&gitdir).join("vivarium-setup.json");
+    assert!(!marker.exists());
+    assert!(worktree::verify_for_agent(root, &agent, &path)
+        .unwrap_err()
+        .to_string()
+        .contains("setup is incomplete"));
+    assert_eq!(
+        fs::read_to_string(path.join("editor-note")).unwrap(),
+        "written during checkout\n"
+    );
+    assert_eq!(fs::read_to_string(path.join(".env")).unwrap(), "original");
+
+    fs::remove_file(path.join("blocked")).unwrap();
+    fs::write(path.join(".env"), "agent edit").unwrap();
+    assert_eq!(worktree::create(root, &agent, &paths).unwrap(), path);
+    assert_eq!(fs::read_to_string(path.join(".env")).unwrap(), "agent edit");
+    assert_eq!(
+        fs::read_to_string(path.join("blocked/file")).unwrap(),
+        "missing copy"
+    );
+    assert!(marker.is_file());
+    worktree::verify_for_agent(root, &agent, &path).unwrap();
+}
+
+#[test]
+fn resumes_setup_after_git_worktree_add() {
+    let repo = Repo::new();
+    let root = &repo.0;
+    let agent = AgentId("setup".into());
+    let path = root.join(".vivarium/worktrees/setup");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vivarium/setup",
+            path.to_str().unwrap(),
+        ],
+        None,
+    );
+    fs::write(root.join(".env"), "original").unwrap();
+    fs::write(root.join("extra"), "copy me").unwrap();
+    symlink("absent", path.join(".env")).unwrap();
+
+    assert_eq!(
+        worktree::create(root, &agent, &[".env".into(), "extra".into()]).unwrap(),
+        path
+    );
+    assert_eq!(
+        fs::read_link(path.join(".env")).unwrap(),
+        Path::new("absent")
+    );
+    assert_eq!(fs::read_to_string(path.join("extra")).unwrap(), "copy me");
+    worktree::verify_for_agent(root, &agent, &path).unwrap();
+}
+
+#[test]
+fn rejects_replaced_worktree_with_the_original_git_registration() {
+    let repo = Repo::new();
+    let root = &repo.0;
+    let agent = AgentId("replaced".into());
+    let path = worktree::create(root, &agent, &[]).unwrap();
+    let original = path.with_extension("original");
+    fs::rename(&path, &original).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::copy(original.join(".git"), path.join(".git")).unwrap();
+    fs::write(path.join("editor-note"), "replacement file").unwrap();
+
+    assert_eq!(
+        git(&path, &["symbolic-ref", "HEAD"], None),
+        "refs/heads/vivarium/replaced"
+    );
+    let error = worktree::verify_for_agent(root, &agent, &path).unwrap_err();
+    assert!(
+        error.to_string().contains("worktree identity mismatch"),
+        "{error}"
+    );
+    assert!(worktree::create(root, &agent, &[]).is_err());
+    assert_eq!(
+        fs::read_to_string(path.join("editor-note")).unwrap(),
+        "replacement file"
+    );
+    assert_eq!(
+        fs::read_to_string(original.join("tracked")).unwrap(),
+        "base\n"
+    );
+}
+
+#[test]
 fn recreates_missing_unregistered_worktree_from_existing_branch() {
     let repo = Repo::new();
     let agent = AgentId("branch-only".into());

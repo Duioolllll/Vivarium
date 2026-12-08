@@ -20,7 +20,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use vivarium_core::{AgentId, PlatformError};
 
@@ -69,13 +69,22 @@ pub(crate) fn validate_id(id: &AgentId) -> Result<(), PlatformError> {
 /// Run a non-interactive command with a deadline and capped output per stream.
 /// Returns the exit status even when it is unsuccessful.
 pub fn run_bounded(cmd: &mut Command, timeout: Duration) -> Result<Output, PlatformError> {
-    command_output(cmd, timeout, &[])
+    command_output(cmd, timeout, &[], true)
+}
+
+/// Wait for the launcher of an intentionally detached service. Its
+/// descendants must never inherit capture pipes from Vivarium.
+pub(crate) fn checked_detached(cmd: &mut Command, timeout: Duration) -> Result<(), PlatformError> {
+    let path = PathBuf::from(cmd.get_program());
+    let output = command_output(cmd, timeout, &[], false)?;
+    require_success(&path, output).map(|_| ())
 }
 
 fn command_output(
     cmd: &mut Command,
     timeout: Duration,
     input: &[u8],
+    capture: bool,
 ) -> Result<Output, PlatformError> {
     let program = PathBuf::from(cmd.get_program());
     let started = Instant::now();
@@ -86,11 +95,18 @@ fn command_output(
         } else {
             Stdio::piped()
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .map_err(|err| io_error(&program, err))?;
-    let mut reaped = false;
     let result = (|| {
         let mut stdout = child.stdout.take();
         let mut stderr = child.stderr.take();
@@ -106,7 +122,6 @@ fn command_output(
         let mut errors = Vec::new();
         let mut remaining = input;
         let mut input_error = None;
-        let mut status: Option<ExitStatus> = None;
         loop {
             let available = timeout.saturating_sub(started.elapsed());
             if available.is_zero() {
@@ -138,44 +153,72 @@ fn command_output(
             if progress {
                 continue;
             }
-            if let Some(status) = status {
-                if status.success() && !remaining.is_empty() {
-                    return Err(io_error(
-                        &program,
-                        input_error.unwrap_or_else(|| io::ErrorKind::BrokenPipe.into()),
-                    ));
-                }
-                return Ok(Output {
-                    status,
-                    stdout: output,
-                    stderr: errors,
-                });
-            }
-            status = child.try_wait().map_err(|err| io_error(&program, err))?;
-            reaped = status.is_some();
-            if !reaped {
-                let mut pipes = [
-                    poll_fd(stdout.as_ref(), libc::POLLIN),
-                    poll_fd(stderr.as_ref(), libc::POLLIN),
-                    poll_fd(stdin.as_ref(), libc::POLLOUT),
-                ];
-                let millis = available.min(COMMAND_POLL_INTERVAL).as_millis().max(1);
-                // SAFETY: the slice contains three initialized poll descriptors.
-                if unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as _, millis as _) } == -1 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        return Err(io_error(&program, err));
+            // Keep the group leader unreaped until capture and any cleanup
+            // have completed. A helper may still own one of these pipes.
+            if stdout.is_none() && stderr.is_none() && stdin.is_none() {
+                if let Some(success) =
+                    command_exited(&child).map_err(|err| io_error(&program, err))?
+                {
+                    if success && !remaining.is_empty() {
+                        return Err(io_error(
+                            &program,
+                            input_error.unwrap_or_else(|| io::ErrorKind::BrokenPipe.into()),
+                        ));
                     }
+                    return Ok((success, output, errors));
                 }
             }
-            // Drain data written just before exit. An inherited pipe may
-            // stay open in a detached process even after the command exits.
+            let mut pipes = [
+                poll_fd(stdout.as_ref(), libc::POLLIN),
+                poll_fd(stderr.as_ref(), libc::POLLIN),
+                poll_fd(stdin.as_ref(), libc::POLLOUT),
+            ];
+            let millis = available.min(COMMAND_POLL_INTERVAL).as_millis().max(1);
+            // SAFETY: the slice contains three initialized poll descriptors.
+            if unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as _, millis as _) } == -1 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(io_error(&program, err));
+                }
+            }
         }
     })();
-    if !reaped {
-        terminate_command(&mut child);
+    match &result {
+        Ok((true, _, _)) => {}
+        // If another waiter already reaped the child, the PID is unsafe.
+        Err(PlatformError::Io { source, .. }) if source.raw_os_error() == Some(libc::ECHILD) => {}
+        _ => terminate_command(&mut child),
     }
-    result
+    let status = child.wait().map_err(|err| io_error(&program, err));
+    let (_, stdout, stderr) = result?;
+    Ok(Output {
+        status: status?,
+        stdout,
+        stderr,
+    })
+}
+
+fn command_exited(child: &Child) -> io::Result<Option<bool>> {
+    // SAFETY: info is writable and waitid observes only this child. WNOWAIT
+    // leaves its exit status to be collected by Child::wait.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == -1
+        {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::Interrupted {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        Ok((info.si_pid() != 0).then(|| info.si_code == libc::CLD_EXITED && info.si_status() == 0))
+    }
 }
 
 fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
@@ -224,11 +267,10 @@ fn poll_fd(pipe: Option<&impl AsRawFd>, events: libc::c_short) -> libc::pollfd {
 
 fn terminate_command(child: &mut Child) {
     // SAFETY: process_group(0) created this group and the unreaped child
-    // still holds its PID. Signal only that group and reap our direct child.
+    // still holds its PID. Signal only that group or our direct child.
     if unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) } == -1 {
         let _ = child.kill();
     }
-    let _ = child.wait();
 }
 
 pub(crate) fn checked(cmd: &mut Command, timeout: Duration) -> Result<Output, PlatformError> {
@@ -241,17 +283,22 @@ pub(crate) fn checked_input(
     input: &[u8],
 ) -> Result<Output, PlatformError> {
     let path = Path::new(cmd.get_program()).to_path_buf();
-    let output = command_output(cmd, timeout, input)?;
+    let output = command_output(cmd, timeout, input, true)?;
+    require_success(&path, output)
+}
+
+fn require_success(path: &Path, output: Output) -> Result<Output, PlatformError> {
     if output.status.success() {
         Ok(output)
     } else {
         let error = String::from_utf8_lossy(&output.stderr);
-        Err(other(format!(
-            "{} exited with {}: {}",
-            path.display(),
-            output.status,
-            error.trim()
-        )))
+        let message = format!("{} exited with {}", path.display(), output.status);
+        let error = error.trim();
+        Err(other(if error.is_empty() {
+            message
+        } else {
+            format!("{message}: {error}")
+        }))
     }
 }
 
@@ -283,6 +330,15 @@ pub(crate) fn random_hex() -> Result<String, PlatformError> {
 }
 
 pub(crate) fn lock(path: &Path) -> Result<File, PlatformError> {
+    acquire_lock(path, None)
+}
+
+pub(crate) fn lock_with_timeout(path: &Path, timeout: Duration) -> Result<File, PlatformError> {
+    acquire_lock(path, Some(timeout))
+}
+
+fn acquire_lock(path: &Path, timeout: Option<Duration>) -> Result<File, PlatformError> {
+    let started = Instant::now();
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -292,14 +348,31 @@ pub(crate) fn lock(path: &Path) -> Result<File, PlatformError> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|e| io_error(path, e))?;
+    let operation = if timeout.is_some() {
+        libc::LOCK_EX | libc::LOCK_NB
+    } else {
+        libc::LOCK_EX
+    };
     loop {
         // SAFETY: flock operates on the open descriptor; closing it releases the lock.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
             return Ok(file);
         }
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
+        if error.kind() != io::ErrorKind::Interrupted
+            && !(timeout.is_some() && error.kind() == io::ErrorKind::WouldBlock)
+        {
             return Err(io_error(path, error));
+        }
+        if let Some(timeout) = timeout {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            if started.elapsed() >= timeout {
+                return Err(other(format!(
+                    "timed out after {timeout:?} acquiring lock at {}",
+                    path.display()
+                )));
+            }
         }
     }
 }
@@ -372,7 +445,11 @@ mod command_tests {
             .map(|pid| pid.parse().unwrap())
             .collect();
         assert_eq!(pids.len(), 2);
-        let deadline = Instant::now() + Duration::from_millis(500);
+        assert_group_stopped(&pids);
+    }
+
+    fn assert_group_stopped(pids: &[u32]) {
+        let deadline = Instant::now() + Duration::from_secs(2);
         while pids
             .iter()
             .any(|&pid| procfs::process(pid).unwrap().is_some_and(|p| p.live()))
@@ -380,6 +457,63 @@ mod command_tests {
             assert!(Instant::now() < deadline, "command group is still running");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn deadline_kills_helper_holding_a_pipe_after_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let error = run_bounded(
+            Command::new("sh")
+                .args(["-c", r#"sleep 30 & printf '%s\n' "$!" > "$1""#, "sh"])
+                .arg(&pid),
+            Duration::from_millis(250),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert_group_stopped(&[fs::read_to_string(pid).unwrap().trim().parse().unwrap()]);
+    }
+
+    #[test]
+    fn output_limit_kills_helper_writing_after_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let error = run_bounded(
+            Command::new("sh")
+                .args([
+                    "-c",
+                    r#"sh -c '
+                        printf "%s\n" "$$" > "$2"
+                        while [ -e "/proc/$1/stat" ] && [ "$(cut -d " " -f 3 "/proc/$1/stat")" != Z ]; do
+                            sleep 0.01
+                        done
+                        exec yes
+                    ' helper "$$" "$1" &"#,
+                    "sh",
+                ])
+                .arg(&pid),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("output exceeded"), "{error}");
+        assert_group_stopped(&[fs::read_to_string(pid).unwrap().trim().parse().unwrap()]);
+    }
+
+    #[test]
+    fn flock_acquisition_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resource.lock");
+        let guard = lock_with_timeout(&path, Duration::ZERO).unwrap();
+        let started = Instant::now();
+        let error = lock_with_timeout(&path, Duration::from_millis(50)).unwrap_err();
+        assert!(
+            error.to_string().contains("timed out after 50ms"),
+            "{error}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(guard);
+        lock_with_timeout(&path, Duration::ZERO).unwrap();
     }
 
     #[test]

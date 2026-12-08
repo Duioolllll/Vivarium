@@ -15,7 +15,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use vivarium_core::{AgentId, PlatformError};
 
-use crate::{cgroup, checked, io_error, other, procfs, SYSTEMD_TIMEOUT, TMUX_TIMEOUT};
+use crate::{
+    cgroup, checked, checked_detached, io_error, other, procfs, SYSTEMD_TIMEOUT, TMUX_TIMEOUT,
+};
 
 pub const AGENT_ENV: &str = "VIVARIUM_AGENT_ID";
 pub const OWNER_ENV: &str = "VIVARIUM_OWNER_TOKEN";
@@ -101,16 +103,7 @@ pub(crate) fn create(
     // Keep the identity visible even while the launcher is creating its socket.
     cmd.env(AGENT_ENV, &agent.0)
         .env(PREPARING_ENV, token)
-        .args([
-            "new-session",
-            "-d",
-            "-P",
-            "-F",
-            "#{session_id}",
-            "-s",
-            &session(agent),
-            "-c",
-        ])
+        .args(["new-session", "-d", "-s", &session(agent), "-c"])
         .arg(&pane_args[0])
         .args([
             "-e",
@@ -126,7 +119,12 @@ pub(crate) fn create(
     } else {
         TMUX_TIMEOUT
     };
-    let result = checked(&mut cmd, timeout)?;
+    checked_detached(&mut cmd, timeout)?;
+    let target = format!("={}:", session(agent));
+    let result = checked(
+        command(dir).args(["display-message", "-p", "-t", &target, "#{session_id}"]),
+        TMUX_TIMEOUT,
+    )?;
     let session_id = String::from_utf8_lossy(&result.stdout).trim().to_owned();
     if !session_id
         .strip_prefix('$')

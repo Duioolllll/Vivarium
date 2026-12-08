@@ -1,7 +1,7 @@
 //! Git worktrees and checkpoints for Vivarium agents.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -14,12 +14,15 @@ use serde::{Deserialize, Serialize};
 use vivarium_core::{AgentId, PlatformError};
 
 use crate::{
-    checked, checked_input, io_error, lock, other, ownership, procfs, random_hex, read_json,
-    run_bounded, validate_id, write_json, GIT_METADATA_TIMEOUT, GIT_WORKTREE_TIMEOUT,
+    checked, checked_input, io_error, lock_with_timeout, other, ownership, procfs, random_hex,
+    read_json, run_bounded, validate_id, write_json, GIT_METADATA_TIMEOUT, GIT_WORKTREE_TIMEOUT,
 };
 
 const INDEX_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const INDEX_LOCK_RETRY: Duration = Duration::from_millis(25);
+const WORKTREE_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+const CHECKPOINT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const SETUP_MARKER: &str = "vivarium-setup.json";
 
 pub fn create(
     repo: &Path,
@@ -32,7 +35,10 @@ pub fn create(
     let branch = format!("vivarium/{agent}");
     let branch_ref = format!("refs/heads/{branch}");
     let common = git_common_dir(&root)?;
-    let _guard = lock(&common.join("vivarium-worktrees.lock"))?;
+    let _guard = lock_with_timeout(
+        &common.join("vivarium-worktrees.lock"),
+        WORKTREE_LOCK_TIMEOUT,
+    )?;
     let status = run_bounded(
         git(&root).args(["show-ref", "--verify", "--quiet", &branch_ref]),
         GIT_METADATA_TIMEOUT,
@@ -45,17 +51,15 @@ pub fn create(
     };
     let parent = ensure_dirs(&root, Path::new(".vivarium/worktrees"))?;
     let path = parent.join(&agent.0);
-    let registered = existing_branch && worktree_registered(&root, &path, &branch_ref)?;
+    let registered = worktree_registered(&root, &path, &branch_ref)?;
     match fs::symlink_metadata(&path) {
         Ok(meta) if registered && meta.is_dir() => {
-            let managed = Managed::open(&path, agent)?;
-            if managed.path == path && git_common_dir(&path)? == common {
-                return Ok(path);
+            let (managed, identity) = setup_identity(&path, agent, &branch_ref, &common)?;
+            if !completed_setup(&managed, &identity)? {
+                let files = listed_untracked(&root, copy_untracked)?;
+                complete_setup(&root, &managed, &identity, &files)?;
             }
-            return Err(other(format!(
-                "worktree identity mismatch at {}",
-                path.display()
-            )));
+            return Ok(path);
         }
         Ok(_) => {
             return Err(other(format!(
@@ -63,7 +67,7 @@ pub fn create(
                 path.display()
             )))
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !registered => {}
         Err(err) => return Err(io_error(&path, err)),
     }
     let paths = listed_untracked(&root, copy_untracked)?;
@@ -80,24 +84,123 @@ pub fn create(
         add.args(["-b", &branch, "--"]).arg(&path).arg(&base);
     }
     checked_worktree(&mut add)?;
-    if let Err(error) = paths
-        .iter()
-        .try_for_each(|rel| copy_file(&root, &path, rel))
-    {
-        if !existing_branch {
-            checked_worktree(
-                git(&root)
-                    .args(["worktree", "remove", "--force", "--"])
-                    .arg(&path),
-            )
-            .and_then(|_| {
-                checked_worktree(git(&root).args(["update-ref", "-d", &branch_ref, &base]))
-            })
-            .map_err(|cleanup| other(format!("{error}; worktree cleanup failed: {cleanup}")))?;
-        }
-        return Err(error);
-    }
+    let (managed, identity) = setup_identity(&path, agent, &branch_ref, &common)?;
+    complete_setup(&root, &managed, &identity, &paths)?;
     Ok(path)
+}
+
+/// Check a persisted worktree's Git registration and completed setup identity.
+pub fn verify_for_agent(repo: &Path, agent: &AgentId, path: &Path) -> Result<(), PlatformError> {
+    validate_id(agent)?;
+    let root = output_path(git(repo).args(["rev-parse", "--show-toplevel"]))?;
+    let branch = format!("refs/heads/vivarium/{agent}");
+    if path != root.join(".vivarium/worktrees").join(&agent.0)
+        || !worktree_registered(&root, path, &branch)?
+    {
+        return Err(worktree_mismatch(path));
+    }
+    let (worktree, identity) = setup_identity(path, agent, &branch, &git_common_dir(&root)?)?;
+    if !completed_setup(&worktree, &identity)? {
+        return Err(other(format!(
+            "worktree setup is incomplete at {}: missing {SETUP_MARKER}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+struct SetupIdentity {
+    agent: AgentId,
+    branch: String,
+    path: OsString,
+    dev: u64,
+    ino: u64,
+}
+
+fn setup_identity(
+    path: &Path,
+    agent: &AgentId,
+    branch: &str,
+    common: &Path,
+) -> Result<(Managed, SetupIdentity), PlatformError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| io_error(path, e))?;
+    if !meta.is_dir() {
+        return Err(worktree_mismatch(path));
+    }
+    let worktree = Managed::open(path, agent)?;
+    if worktree.path != path
+        || git_common_dir(path)? != common
+        || worktree.gitdir.parent() != Some(common.join("worktrees").as_path())
+    {
+        return Err(worktree_mismatch(path));
+    }
+    let backlink = worktree.gitdir.join("gitdir");
+    let target = fs::read(&backlink).map_err(|e| io_error(&backlink, e))?;
+    let target = OsStr::from_bytes(target.strip_suffix(b"\n").unwrap_or(&target));
+    let target = worktree.gitdir.join(target);
+    if fs::canonicalize(&target).map_err(|e| io_error(&target, e))? != path.join(".git") {
+        return Err(worktree_mismatch(path));
+    }
+    Ok((
+        worktree,
+        SetupIdentity {
+            agent: agent.clone(),
+            branch: branch.to_owned(),
+            path: path.as_os_str().to_owned(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+    ))
+}
+
+fn completed_setup(worktree: &Managed, identity: &SetupIdentity) -> Result<bool, PlatformError> {
+    let marker = worktree.gitdir.join(SETUP_MARKER);
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(worktree_mismatch(&worktree.path)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(io_error(&marker, err)),
+    }
+    let recorded: SetupIdentity = read_json(&marker)?;
+    if recorded != *identity {
+        return Err(worktree_mismatch(&worktree.path));
+    }
+    verify_setup_directory(&worktree.path, identity)?;
+    Ok(true)
+}
+
+fn complete_setup(
+    root: &Path,
+    worktree: &Managed,
+    identity: &SetupIdentity,
+    paths: &[PathBuf],
+) -> Result<(), PlatformError> {
+    let result = (|| {
+        for file in paths {
+            copy_file(root, &worktree.path, file)?;
+        }
+        verify_setup_directory(&worktree.path, identity)?;
+        write_json(&worktree.gitdir.join(SETUP_MARKER), identity)
+    })();
+    result.map_err(|err| {
+        other(format!(
+            "could not complete setup at {}: {err}",
+            worktree.path.display()
+        ))
+    })
+}
+
+fn verify_setup_directory(path: &Path, identity: &SetupIdentity) -> Result<(), PlatformError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| io_error(path, e))?;
+    if !meta.is_dir() || (meta.dev(), meta.ino()) != (identity.dev, identity.ino) {
+        return Err(worktree_mismatch(path));
+    }
+    Ok(())
+}
+
+fn worktree_mismatch(path: &Path) -> PlatformError {
+    other(format!("worktree identity mismatch at {}", path.display()))
 }
 
 fn git_common_dir(root: &Path) -> Result<PathBuf, PlatformError> {
@@ -140,8 +243,10 @@ pub fn snapshot(
     copy_untracked: &[String],
 ) -> Result<u64, PlatformError> {
     let worktree = Managed::open(worktree, agent)?;
-    let _index = IndexLock::take(&worktree)?;
-    save(&worktree, agent, copy_untracked).map(|cp| cp.number)
+    let index = IndexLock::take(&worktree)?;
+    let checkpoint = save(&worktree, agent, copy_untracked)?;
+    index.release()?;
+    Ok(checkpoint.number)
 }
 
 /// Restore a checkpoint in the agent worktree. Returns the number of the
@@ -165,7 +270,7 @@ pub fn restore_with_registration(
     register: impl FnOnce(u64) -> Result<(), PlatformError>,
 ) -> Result<u64, PlatformError> {
     let worktree = Managed::open(worktree, agent)?;
-    let mut held_index = IndexLock::take(&worktree)?;
+    let held_index = IndexLock::take(&worktree)?;
     let reference = format!("{}{target}", ref_prefix(agent));
     let commit = text(git(&worktree.path).args([
         "rev-parse",
@@ -181,7 +286,9 @@ pub fn restore_with_registration(
     let scratch = Scratch::new(&worktree.gitdir)?;
     let stage = scratch.0.join("staged");
     checked_worktree(index_git(&worktree.path, &stage).args(["read-tree", &target_index]))?;
-    held_index.prepare(&stage)?;
+    // Keep index.lock immutable. Recovery uses its ctime to distinguish it
+    // from another Git process's lock even after an inode number is reused.
+    sync_path(&stage)?;
 
     let update = scratch.0.join("update");
     checked_worktree(index_git(&worktree.path, &update).args(["read-tree", &prior.tree]))?;
@@ -208,7 +315,7 @@ pub fn restore_with_registration(
             prior.number
         ))
     })?;
-    if let Err(err) = held_index.install(&worktree) {
+    if let Err(err) = held_index.install(&worktree, &stage) {
         let rollback = checked_worktree(index_git(&worktree.path, &update).args([
             "read-tree",
             "-m",
@@ -221,6 +328,7 @@ pub fn restore_with_registration(
             Err(rollback) => other(format!("{err}; restore rollback failed: {rollback}; pre-restore checkpoint cp-{} is retained", prior.number)),
         });
     }
+    held_index.release()?;
     Ok(prior.number)
 }
 
@@ -296,7 +404,8 @@ impl Managed {
             return Err(other("expected the agent's Vivarium worktree and branch"));
         }
         let gitdir = output_path(git(&path).args(["rev-parse", "--absolute-git-dir"]))?;
-        if !path.join(".git").is_file() || gitdir == path.join(".git") {
+        let dot_git = path.join(".git");
+        if !fs::symlink_metadata(&dot_git).is_ok_and(|meta| meta.is_file()) || gitdir == dot_git {
             return Err(other("expected a linked worktree"));
         }
         Ok(Self { path, gitdir })
@@ -326,8 +435,7 @@ struct IndexLock {
     path: PathBuf,
     marker: PathBuf,
     file: File,
-    owner: IndexOwner,
-    installed: bool,
+    release_on_drop: bool,
     _checkpoints: File,
 }
 
@@ -346,8 +454,8 @@ struct LockIdentity {
     ctime_ns: i128,
 }
 
-impl From<fs::Metadata> for LockIdentity {
-    fn from(meta: fs::Metadata) -> Self {
+impl From<&fs::Metadata> for LockIdentity {
+    fn from(meta: &fs::Metadata) -> Self {
         Self {
             dev: meta.dev(),
             ino: meta.ino(),
@@ -362,7 +470,10 @@ impl IndexLock {
     }
 
     fn take_with_timeout(worktree: &Managed, timeout: Duration) -> Result<Self, PlatformError> {
-        let checkpoints = lock(&worktree.gitdir.join("vivarium-checkpoints.lock"))?;
+        let checkpoints = lock_with_timeout(
+            &worktree.gitdir.join("vivarium-checkpoints.lock"),
+            CHECKPOINT_LOCK_TIMEOUT,
+        )?;
         let path = worktree.gitdir.join("index.lock");
         let marker = worktree.gitdir.join("vivarium-index.owner");
         let boot_id = ownership::boot_id()?;
@@ -393,60 +504,76 @@ impl IndexLock {
                 Err(err) => return Err(io_error(&path, err)),
             }
         };
-        let identity = file.metadata().map_err(|e| io_error(&path, e))?.into();
         let held = Self {
             path,
             marker,
             file,
-            owner: IndexOwner {
+            release_on_drop: true,
+            _checkpoints: checkpoints,
+        };
+        let identity = held.file.metadata().map_err(|e| io_error(&held.path, e))?;
+        write_json(
+            &held.marker,
+            &IndexOwner {
                 pid,
                 start_ticks,
                 boot_id,
-                lock: identity,
+                lock: (&identity).into(),
             },
-            installed: false,
-            _checkpoints: checkpoints,
-        };
-        write_json(&held.marker, &held.owner)?;
+        )?;
         Ok(held)
     }
 
-    fn prepare(&mut self, staged: &Path) -> Result<(), PlatformError> {
-        let mut source = File::open(staged).map_err(|e| io_error(staged, e))?;
-        io::copy(&mut source, &mut self.file)
-            .and_then(|_| self.file.sync_all())
-            .map_err(|e| io_error(&self.path, e))?;
-        // Writing the staged index changes the lock inode's ctime.
-        self.owner.lock = self
-            .file
-            .metadata()
-            .map_err(|e| io_error(&self.path, e))?
-            .into();
-        write_json(&self.marker, &self.owner)
+    fn verify_path(&self) -> Result<(), PlatformError> {
+        let held = self.file.metadata().map_err(|e| io_error(&self.path, e))?;
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.is_file() && LockIdentity::from(&held) == (&meta).into() => Ok(()),
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(io_error(&self.path, err)),
+            _ => Err(other(format!(
+                "index lock at {} was removed or replaced",
+                self.path.display()
+            ))),
+        }
     }
 
-    fn install(&mut self, worktree: &Managed) -> Result<(), PlatformError> {
-        clear_index_marker(&self.marker)?;
-        fs::rename(&self.path, worktree.gitdir.join("index"))
-            .map_err(|e| io_error(&self.path, e))?;
-        self.installed = true;
-        Ok(())
+    fn install(&self, worktree: &Managed, staged: &Path) -> Result<(), PlatformError> {
+        self.verify_path()?;
+        let index = worktree.gitdir.join("index");
+        fs::rename(staged, &index).map_err(|e| io_error(&index, e))
+    }
+
+    fn remove(&self) -> Result<(), PlatformError> {
+        self.verify_path()?;
+        fs::remove_file(&self.path).map_err(|e| io_error(&self.path, e))?;
+        finish_index_unlock(&self.marker)
+    }
+
+    fn release(mut self) -> Result<(), PlatformError> {
+        self.release_on_drop = false;
+        self.remove()
     }
 }
 
 impl Drop for IndexLock {
     fn drop(&mut self) {
-        if !self.installed && clear_index_marker(&self.marker).is_ok() {
-            let _ = fs::remove_file(&self.path);
+        if self.release_on_drop {
+            let _ = self.remove();
         }
     }
 }
 
-fn clear_index_marker(marker: &Path) -> Result<(), PlatformError> {
+fn sync_path(path: &Path) -> Result<(), PlatformError> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| io_error(path, err))
+}
+
+fn finish_index_unlock(marker: &Path) -> Result<(), PlatformError> {
+    let dir = marker.parent().expect("marker in git directory");
+    // Make removal of the lock durable before removing its recovery record.
+    sync_path(dir)?;
     match fs::remove_file(marker) {
-        Ok(()) => File::open(marker.parent().expect("marker in git directory"))
-            .and_then(|dir| dir.sync_all())
-            .map_err(|err| io_error(marker, err)),
+        Ok(()) => sync_path(dir),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(io_error(marker, err)),
     }
@@ -469,11 +596,10 @@ fn recover_index_lock(path: &Path, marker: &Path, boot_id: &str) -> Result<(), P
     {
         return Ok(());
     }
-    clear_index_marker(marker)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             // Check at unlink time. Git only replaces a lock it acquired.
-            let matches = meta.is_file() && owner.lock == LockIdentity::from(meta);
+            let matches = meta.is_file() && owner.lock == LockIdentity::from(&meta);
             if matches {
                 fs::remove_file(path).map_err(|err| io_error(path, err))?;
             }
@@ -481,7 +607,7 @@ fn recover_index_lock(path: &Path, marker: &Path, boot_id: &str) -> Result<(), P
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(io_error(path, err)),
     }
-    Ok(())
+    finish_index_unlock(marker)
 }
 
 struct Checkpoint {
@@ -704,28 +830,62 @@ fn copy_file(root: &Path, worktree: &Path, relative: &Path) -> Result<(), Platfo
     let parent = relative
         .parent()
         .ok_or_else(|| other("missing untracked parent"))?;
-    ensure_dirs(worktree, parent)?;
-    let metadata = fs::symlink_metadata(&src).map_err(|e| io_error(&src, e))?;
-    if metadata.file_type().is_symlink() {
-        let target = fs::read_link(&src).map_err(|e| io_error(&src, e))?;
-        symlink(target, &dst).map_err(|e| io_error(&dst, e))?;
-    } else {
-        let mut src_file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&src)
-            .map_err(|e| io_error(&src, e))?;
-        let mut dst_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dst)
-            .map_err(|e| io_error(&dst, e))?;
-        dst_file
-            .set_permissions(metadata.permissions())
-            .and_then(|()| io::copy(&mut src_file, &mut dst_file))
-            .map_err(|e| io_error(&dst, e))?;
+    let dir = ensure_dirs(worktree, parent)?;
+    match fs::symlink_metadata(&dst) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            match copy_missing_file(&src, &dst, worktree) {
+                Ok(()) => {}
+                // An editor can create the path after the existence check.
+                Err(PlatformError::Io { path, source })
+                    if path == dst && source.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(err) => return Err(io_error(&dst, err)),
+    }
+    for parent in dir.ancestors() {
+        sync_path(parent)?;
+        if parent == worktree {
+            break;
+        }
     }
     Ok(())
+}
+
+fn copy_missing_file(src: &Path, dst: &Path, worktree: &Path) -> Result<(), PlatformError> {
+    let metadata = fs::symlink_metadata(src).map_err(|e| io_error(src, e))?;
+    if metadata.file_type().is_symlink() {
+        let target = fs::read_link(src).map_err(|e| io_error(src, e))?;
+        return symlink(target, dst).map_err(|e| io_error(dst, e));
+    }
+    let mut src_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(src)
+        .map_err(|e| io_error(src, e))?;
+    let metadata = src_file.metadata().map_err(|e| io_error(src, e))?;
+    if !metadata.is_file() {
+        return Err(other(format!(
+            "unsupported untracked file {}",
+            src.display()
+        )));
+    }
+    // Stage outside the checkout. Publish only a complete file, without
+    // replacing a destination created by the agent in the meantime.
+    let scratch = Scratch::new(worktree.parent().expect("linked worktree has a parent"))?;
+    let staged = scratch.0.join("untracked");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .map_err(|e| io_error(&staged, e))?;
+    io::copy(&mut src_file, &mut file)
+        .and_then(|_| file.set_permissions(metadata.permissions()))
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io_error(&staged, e))?;
+    fs::hard_link(staged, dst).map_err(|e| io_error(dst, e))
 }
 
 #[cfg(test)]
@@ -752,7 +912,7 @@ mod tests {
                 pid,
                 start_ticks,
                 boot_id: ownership::boot_id().unwrap(),
-                lock: fs::metadata(path).unwrap().into(),
+                lock: (&fs::metadata(path).unwrap()).into(),
             },
         )
         .unwrap();
@@ -809,6 +969,60 @@ mod tests {
     fn preserves_unmarked_index_lock() {
         let (_dir, worktree, path, marker) = lock_fixture();
         assert_contended(&worktree, &path, "original index lock");
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn refuses_to_install_or_unlink_a_replacement_index_lock() {
+        let (_dir, worktree, path, marker) = lock_fixture();
+        fs::remove_file(&path).unwrap();
+        let lock = IndexLock::take_with_timeout(&worktree, Duration::ZERO).unwrap();
+        let index = worktree.gitdir.join("index");
+        let staged = worktree.gitdir.join("staged");
+        fs::write(&index, "old index").unwrap();
+        fs::write(&staged, "restored index").unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "foreign lock").unwrap();
+
+        let err = lock.install(&worktree, &staged).unwrap_err();
+        assert!(err.to_string().contains("was removed or replaced"), "{err}");
+        drop(lock);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "foreign lock");
+        assert_eq!(fs::read_to_string(&index).unwrap(), "old index");
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "restored index");
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn recovers_lock_when_interrupted_while_staging_or_after_installing_index() {
+        for installed in [false, true] {
+            let (_dir, worktree, path, marker) = lock_fixture();
+            record_owner(&path, &marker, u32::MAX, 0);
+            let staged = worktree.gitdir.join("staged");
+            fs::write(&staged, "restored index").unwrap();
+            let index = worktree.gitdir.join("index");
+            if installed {
+                sync_path(&staged).unwrap();
+                fs::rename(&staged, &index).unwrap();
+            }
+
+            recover_index_lock(&path, &marker, &ownership::boot_id().unwrap()).unwrap();
+            assert!(!path.exists());
+            assert!(!marker.exists());
+            assert_eq!(index.exists(), installed);
+        }
+    }
+
+    #[test]
+    fn clears_marker_when_interrupted_after_unlinking_index_lock() {
+        let (_dir, worktree, path, marker) = lock_fixture();
+        record_owner(&path, &marker, u32::MAX, 0);
+        fs::remove_file(&path).unwrap();
+        recover_index_lock(&path, &marker, &ownership::boot_id().unwrap()).unwrap();
+        assert!(!marker.exists());
+        let lock = IndexLock::take_with_timeout(&worktree, Duration::ZERO).unwrap();
+        lock.release().unwrap();
+        assert!(!path.exists());
         assert!(!marker.exists());
     }
 

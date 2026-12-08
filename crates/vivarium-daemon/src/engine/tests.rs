@@ -188,6 +188,9 @@ impl Backend for FakePlatform {
     fn create_worktree(&self, repo: &Path, _: &AgentId, _: &[String]) -> Result<PathBuf> {
         Ok(repo.to_owned())
     }
+    fn verify_worktree(&self, _: &Path, _: &AgentId, _: &Path) -> Result<()> {
+        Ok(())
+    }
     fn launch(
         &self,
         spec: &Launch<'_>,

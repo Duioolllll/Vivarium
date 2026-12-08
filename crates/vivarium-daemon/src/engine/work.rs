@@ -1520,7 +1520,12 @@ fn launch<B: Backend>(
     let mut store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
     check_cancelled(token)?;
     let worktree = match &agent.worktree {
-        Some(worktree) => worktree.clone(),
+        Some(worktree) => {
+            backend
+                .verify_worktree(&agent.repo, &agent.id, worktree)
+                .context("cannot reuse the persisted worktree")?;
+            worktree.clone()
+        }
         None => {
             let worktree = backend
                 .create_worktree(&agent.repo, &agent.id, &config.worktree.copy_untracked)

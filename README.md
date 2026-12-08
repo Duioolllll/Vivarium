@@ -60,6 +60,7 @@ cgroup v2               available
 delegated (mem/pids/cpu/io) true/true/true/false
 memory.reclaim          available
 PSI                     available
+admission memory        4462788608 bytes (bound by MemAvailable)
 tmux                    available
 git                     available
 inside git repo         available

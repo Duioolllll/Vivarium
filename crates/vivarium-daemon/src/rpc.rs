@@ -25,6 +25,7 @@ const MAX_ORDINARY_CLIENTS: usize = 32;
 const MAX_LONG_LIVED_CLIENTS: usize = 32;
 const MAX_OVERFLOW_CLIENTS: usize = 16;
 const MAX_REQUIRED_CLIENTS: usize = 8;
+const MAX_STOP_CLIENTS: usize = 8;
 const REQUIRED_QUEUE_CAPACITY: usize = 16;
 const CAPACITY_RETRY: Duration = Duration::from_millis(5);
 const PRIORITY_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -108,21 +109,29 @@ pub(crate) enum Reply {
 pub(crate) struct Scheduler {
     ordinary: SyncSender<Message>,
     required: SyncSender<Message>,
+    stop: SyncSender<Message>,
 }
 
 pub(crate) struct Requests {
     ordinary: mpsc::Receiver<Message>,
     required: mpsc::Receiver<Message>,
+    stop: mpsc::Receiver<Message>,
 }
 
 pub(crate) fn scheduler_channel(capacity: usize) -> (Scheduler, Requests) {
     let (ordinary, normal) = mpsc::sync_channel(capacity);
     let (required, priority) = mpsc::sync_channel(REQUIRED_QUEUE_CAPACITY);
+    let (stop, stops) = mpsc::sync_channel(MAX_STOP_CLIENTS);
     (
-        Scheduler { ordinary, required },
+        Scheduler {
+            ordinary,
+            required,
+            stop,
+        },
         Requests {
             ordinary: normal,
             required: priority,
+            stop: stops,
         },
     )
 }
@@ -132,7 +141,7 @@ impl Requests {
         &self,
         timeout: Duration,
     ) -> Result<Message, mpsc::RecvTimeoutError> {
-        if let Ok(message) = self.required.try_recv() {
+        if let Ok(message) = self.stop.try_recv().or_else(|_| self.required.try_recv()) {
             return Ok(message);
         }
         match self
@@ -141,8 +150,9 @@ impl Requests {
         {
             // The last sender can drop after a priority message was enqueued.
             Err(mpsc::RecvTimeoutError::Disconnected) => self
-                .required
+                .stop
                 .try_recv()
+                .or_else(|_| self.required.try_recv())
                 .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             result => result,
         }
@@ -236,10 +246,10 @@ fn call(
     let (reply, wait) = mpsc::channel();
     let unavailable = || RpcError::new(-32603, "Scheduler unavailable");
     let priority = required(method);
-    let sender = if priority {
-        &scheduler.required
-    } else {
-        &scheduler.ordinary
+    let sender = match method {
+        "stop" => &scheduler.stop,
+        _ if priority => &scheduler.required,
+        _ => &scheduler.ordinary,
     };
     let mut message = Message::Request {
         client,
@@ -363,6 +373,7 @@ struct ConnectionLimits {
     long_lived: Arc<SlotPool>,
     overflow: Arc<SlotPool>,
     required: Arc<SlotPool>,
+    stop: Arc<SlotPool>,
     first_request_timeout: Duration,
     idle_timeout: Duration,
     response_timeout: Duration,
@@ -376,6 +387,7 @@ impl Default for ConnectionLimits {
             long_lived: SlotPool::new(MAX_LONG_LIVED_CLIENTS),
             overflow: SlotPool::new(MAX_OVERFLOW_CLIENTS),
             required: SlotPool::new(MAX_REQUIRED_CLIENTS),
+            stop: SlotPool::new(MAX_STOP_CLIENTS),
             first_request_timeout: FIRST_REQUEST_TIMEOUT,
             idle_timeout: IDLE_TIMEOUT,
             response_timeout: SCHEDULER_RESPONSE_TIMEOUT,
@@ -403,6 +415,9 @@ struct Session<'a> {
 
 impl Session<'_> {
     fn dispatch(&mut self, method: &str, params: Value) -> Result<Reply, RpcError> {
+        if Arc::ptr_eq(&self.slot.0, &self.limits.stop) && method != "stop" {
+            return Err(overload(method));
+        }
         if self.timed_out && !required(method) {
             return Err(RpcError::timeout());
         }
@@ -412,7 +427,12 @@ impl Session<'_> {
             } else {
                 self.limits.response_timeout
             };
-        if required(method) && Arc::ptr_eq(&self.slot.0, &self.limits.overflow) {
+        if method == "stop" && Arc::ptr_eq(&self.slot.0, &self.limits.overflow) {
+            // Keep the overflow slot if stop connections are already at capacity.
+            if let Some(slot) = self.limits.stop.acquire() {
+                self.slot = slot;
+            }
+        } else if required(method) && Arc::ptr_eq(&self.slot.0, &self.limits.overflow) {
             self.slot = loop {
                 if let Some(slot) = self.limits.required.acquire() {
                     break slot;
@@ -588,7 +608,7 @@ fn serve_requests(
                 &error(Value::Null, RpcError::new(-32700, "Parse error")),
             )?,
         }
-        if session.timed_out {
+        if session.timed_out || Arc::ptr_eq(&session.slot.0, &session.limits.stop) {
             break;
         }
         reader.get_mut().deadline = if session.gate == GateState::Active {
@@ -731,6 +751,9 @@ fn start_client(
         .ordinary
         .acquire()
         .or_else(|| limits.overflow.acquire())
+        // The first frame is deadline-bounded. Only stop can stay in this pool
+        // while waiting for the scheduler.
+        .or_else(|| limits.stop.acquire())
     else {
         refuse(stream);
         return None;
@@ -1108,7 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_uses_reserved_ingress_when_ordinary_connections_and_requests_are_full() {
+    fn stop_uses_reserved_ingress_when_non_stop_connections_and_queues_are_full() {
         let (scheduler, requests) = scheduler_channel(1);
         let limits = Arc::new(limits());
         let occupied = limits.ordinary.acquire().unwrap();
@@ -1129,17 +1152,32 @@ mod tests {
         drop(gate);
         gate_worker.unwrap().join().unwrap();
 
-        let (mut client, stop_worker) = connect(2, &scheduler, &limits);
+        let _overflow: Vec<_> = (0..MAX_OVERFLOW_CLIENTS)
+            .map(|_| limits.overflow.acquire().unwrap())
+            .collect();
+        let _required: Vec<_> = (0..MAX_REQUIRED_CLIENTS)
+            .map(|_| limits.required.acquire().unwrap())
+            .collect();
+        for id in 0..REQUIRED_QUEUE_CAPACITY {
+            scheduler
+                .required
+                .try_send(Message::Disconnect(id as u64))
+                .unwrap();
+        }
+
+        let (mut other, other_worker) = connect(2, &scheduler, &limits);
+        assert_busy(&mut other, "run");
+        drop(other);
+        other_worker.unwrap().join().unwrap();
+
+        let (mut client, stop_worker) = connect(3, &scheduler, &limits);
         let finish = thread::spawn(move || {
             let Message::Request {
                 method,
                 params,
                 reply,
                 ..
-            } = requests
-                .required
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap()
+            } = requests.stop.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
                 panic!("expected a stop request");
             };
@@ -1149,6 +1187,7 @@ mod tests {
                 .send(Ok(Reply::Value(json!({"state": "Done"}))))
                 .unwrap();
             assert!(requests.ordinary.try_recv().is_ok());
+            assert!(requests.required.try_recv().is_ok());
         });
         let response = client.call::<Value>("stop", json!({"id":"a1"})).unwrap();
         assert_eq!(response["state"], "Done");

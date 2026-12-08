@@ -1,4 +1,302 @@
+mod gate;
+mod linux;
+mod top;
+
+use std::io::{self, IsTerminal, Write};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::{json, Value};
+use vivarium_core::{AgentId, Priority};
+use vivarium_daemon::{matches_shim, AgentView, Client, Daemon, Paths};
+
+#[derive(Parser)]
+#[command(name = "vivarium", version, about = "Resource scheduler for coding agents")]
+struct Cli {
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Run the per-user scheduler daemon
+    Daemon,
+    /// Start an agent once admission allows it
+    Run {
+        agent: String,
+        #[arg(long, value_enum, default_value = "interactive")]
+        prio: Prio,
+    },
+    /// List agents
+    Ls,
+    /// Live view of resources and state
+    Top,
+    /// Attach to an agent's terminal
+    Attach { id: String },
+    /// Run a command once a build token and memory are available
+    Gate {
+        #[arg(long, value_enum)]
+        class: GateClass,
+        #[arg(last = true, required = true, num_args = 1.., allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Report an event from an agent hook
+    Event {
+        #[arg(long, env = "VIVARIUM_AGENT_ID")]
+        agent: String,
+        kind: String,
+        payload: Option<String>,
+    },
+    /// Print the event stream as JSONL
+    Events {
+        #[arg(long, required = true)]
+        follow: bool,
+    },
+    /// Stop an agent and all its descendants
+    Stop { id: String },
+    /// Resume on the current worktree
+    Resume { id: String },
+    /// Archive the current state, then restore a checkpoint
+    Restore {
+        id: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        cp: u64,
+    },
+    /// Check resource control support and required tools on this host
+    Doctor,
+    #[command(name = "__shim", hide = true)]
+    Shim {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        name: String,
+        #[arg(last = true, required = true, num_args = 1.., allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Prio {
+    Interactive,
+    Background,
+}
+
+impl From<Prio> for Priority {
+    fn from(value: Prio) -> Self {
+        match value {
+            Prio::Interactive => Self::Interactive,
+            Prio::Background => Self::Background,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum GateClass {
+    Build,
+}
+
 fn main() {
-    eprintln!("vivarium: not implemented yet");
-    std::process::exit(2);
+    if let Some(result) = vivarium_sys::pane_entrypoint() {
+        if result.is_err() {
+            eprintln!("vivarium: cannot prepare the agent environment");
+            std::process::exit(1);
+        }
+        return;
+    }
+    match execute(Cli::parse().command) {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            eprintln!("vivarium: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn execute(action: Action) -> Result<i32> {
+    if let Action::Doctor = action {
+        linux::doctor()?;
+        return Ok(0);
+    }
+    if let Action::Shim {
+        config,
+        agent,
+        name,
+        command,
+    } = action
+    {
+        let mut argv = command.clone();
+        argv[0] = name;
+        if matches_shim(&config, &argv)? {
+            return gate::execute(&Paths::from_env()?, argv, &command, Some(AgentId(agent)));
+        }
+        return Err(Command::new(&command[0]).args(&command[1..]).exec().into());
+    }
+    let paths = Paths::from_env()?;
+    if matches!(action, Action::Daemon) {
+        paths.prepare()?;
+        Daemon::new(linux::Linux::new(&paths.runtime)?, paths).serve()?;
+        return Ok(0);
+    }
+    if let Action::Gate {
+        class: GateClass::Build,
+        command,
+    } = action
+    {
+        let agent = std::env::var("VIVARIUM_AGENT_ID").ok().map(AgentId);
+        return gate::execute(&paths, command.clone(), &command, agent);
+    }
+    let mut client = Client::connect(&paths.socket)?;
+    match action {
+        Action::Run { agent, prio } => print_agent(&client.call(
+            "run",
+            json!({
+                "agent": agent,
+                "priority": Priority::from(prio),
+                "repo": std::env::current_dir()?,
+            }),
+        )?),
+        Action::Ls => {
+            let entries: Vec<AgentView> = client.call("ls", json!({}))?;
+            println!(
+                "{:<12}  {:<12}  {:<12}  {:<12}  REASON",
+                "ID", "AGENT", "STATE", "PRIORITY"
+            );
+            for entry in &entries {
+                print_agent(entry);
+            }
+        }
+        Action::Top => top::run(&mut client)?,
+        Action::Attach { id } => {
+            let tty = terminal_name()?;
+            let term = std::env::var("TERM").unwrap_or_else(|_| "xterm".into());
+            let response: Value = client.call("attach", json!({"id":id,"tty":tty,"term":term}))?;
+            let code = response["exit_code"]
+                .as_i64()
+                .context("cannot read the terminal exit status")?;
+            return Ok(i32::try_from(code)?);
+        }
+        Action::Event {
+            agent,
+            kind,
+            payload,
+        } => {
+            let kind = if kind == "codex-notify" {
+                let payload = payload.context("Codex notify event is empty")?;
+                let payload: Value = serde_json::from_str(&payload)
+                    .context("malformed Codex notify event")?;
+                let Some(kind) = payload["type"].as_str() else {
+                    return Ok(0);
+                };
+                if kind != "agent-turn-complete" {
+                    return Ok(0);
+                }
+                kind.to_owned()
+            } else {
+                kind
+            };
+            client.call::<Value>("event", json!({"id":agent,"kind":kind}))?;
+        }
+        Action::Events { follow: true } => {
+            client.call::<Value>("events.follow", json!({}))?;
+            let mut stdout = io::stdout().lock();
+            while let Some(event) = client.next_event()? {
+                serde_json::to_writer(&mut stdout, &event)?;
+                stdout.write_all(b"\n")?;
+                stdout.flush()?;
+            }
+        }
+        Action::Stop { id } => print_agent(&client.call("stop", json!({"id":id}))?),
+        Action::Resume { id } => print_agent(&client.call("resume", json!({"id":id}))?),
+        Action::Restore { id, cp } => {
+            let result: Value = client.call("restore", json!({"id":id,"cp":cp}))?;
+            println!(
+                "restored cp-{cp}. Previous state archived as cp-{}",
+                result["saved"]
+            );
+        }
+        _ => unreachable!("command handled before opening RPC client"),
+    }
+    Ok(0)
+}
+
+fn print_agent(agent: &AgentView) {
+    println!(
+        "{:<12}  {:<12}  {:<12?}  {:<12?}  {}",
+        agent.id.0,
+        agent.agent,
+        agent.state,
+        agent.priority,
+        agent.reason.as_deref().unwrap_or("—")
+    );
+}
+
+fn terminal_name() -> Result<String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!("attach needs an interactive terminal");
+    }
+    let mut name = [0u8; 256];
+    // SAFETY: name is a writable buffer of the supplied length.
+    let status =
+        unsafe { libc::ttyname_r(libc::STDIN_FILENO, name.as_mut_ptr().cast(), name.len()) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status))
+            .context("cannot determine the current terminal");
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&name)?.to_str()?;
+    Ok(path.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_v01_commands() {
+        for args in [
+            &["daemon"][..],
+            &["run", "codex", "--prio", "background"],
+            &["ls"],
+            &["top"],
+            &["attach", "a3f2"],
+            &[
+                "gate",
+                "--class",
+                "build",
+                "--",
+                "cargo",
+                "test",
+                "--release",
+            ],
+            &[
+                "event",
+                "--agent",
+                "a3f2",
+                "codex-notify",
+                r#"{"type":"agent-turn-complete"}"#,
+            ],
+            &["events", "--follow"],
+            &["stop", "a3f2"],
+            &["resume", "a3f2"],
+            &["restore", "a3f2", "--cp", "1"],
+            &["doctor"],
+        ] {
+            assert!(
+                Cli::try_parse_from(std::iter::once("vivarium").chain(args.iter().copied()))
+                    .is_ok(),
+                "{args:?}"
+            );
+        }
+        assert!(Cli::try_parse_from(["vivarium", "restore", "a3f2"]).is_err());
+        assert!(Cli::try_parse_from(["vivarium", "restore", "a3f2", "--cp", "0"]).is_err());
+        assert!(Cli::try_parse_from(["vivarium", "gate", "--class", "build"]).is_err());
+        assert!(
+            Cli::try_parse_from(["vivarium", "gate", "--class", "other", "--", "cargo"]).is_err()
+        );
+    }
 }

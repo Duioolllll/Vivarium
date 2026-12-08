@@ -1,0 +1,12 @@
+[Unit]
+Description=Vivarium user resource scheduler
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/vivarium daemon
+Delegate=yes
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

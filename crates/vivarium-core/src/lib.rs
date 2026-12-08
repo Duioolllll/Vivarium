@@ -7,6 +7,15 @@
 //! - this file (shared types, `Platform`): changes need agreement across workers
 //! - `config`, `admission`, `queue`, `pressure`, `eviction`, `gate`, `history`: scheduler worker
 
+pub mod admission;
+pub mod config;
+pub mod eviction;
+pub mod gate;
+pub mod history;
+pub mod pressure;
+pub mod queue;
+pub mod state;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -30,7 +39,7 @@ pub enum Priority {
     Background,
 }
 
-/// Agent lifecycle states (design doc, "에이전트 상태 감지와 관측성").
+/// Agent lifecycle states (design doc, "agent state detection and observability").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AgentState {
     Queued,

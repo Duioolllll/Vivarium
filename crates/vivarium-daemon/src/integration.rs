@@ -1,0 +1,239 @@
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
+use vivarium_core::{config::Config, AgentId};
+
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub socket: PathBuf,
+    pub state: PathBuf,
+    pub runtime: PathBuf,
+    pub config: PathBuf,
+}
+
+impl Paths {
+    pub fn from_env() -> Result<Self> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("HOME is not set")?;
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .context("XDG_RUNTIME_DIR is not set")?;
+        let state = std::env::var_os("XDG_STATE_HOME")
+            .map_or_else(|| home.join(".local/state"), PathBuf::from);
+        let config =
+            std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+        Ok(Self {
+            socket: runtime.join("vivarium.sock"),
+            runtime: runtime.join("vivarium"),
+            state: state.join("vivarium"),
+            config: config.join("vivarium/vivarium.toml"),
+        })
+    }
+
+    pub fn prepare(&self) -> Result<()> {
+        private_dir(&self.state)?;
+        private_dir(&self.runtime)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    // SAFETY: geteuid takes no arguments and reads the effective uid.
+    let euid = unsafe { libc::geteuid() };
+    if !metadata.is_dir() || metadata.uid() != euid || metadata.mode() & 0o077 != 0 {
+        bail!("check permissions on private directory ({})", path.display());
+    }
+    Ok(())
+}
+
+fn optional_text(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to read config ({})", path.display()))
+        }
+    }
+}
+
+pub(crate) fn load_config(global: &Path, repo: Option<&Path>) -> Result<Config> {
+    let global = optional_text(global)?;
+    let local = repo
+        .map(|path| optional_text(&path.join(".vivarium/vivarium.toml")))
+        .transpose()?
+        .flatten();
+    Ok(Config::from_toml(global.as_deref(), local.as_deref())?)
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+pub fn matches_shim(path: &Path, argv: &[String]) -> Result<bool> {
+    let text = fs::read_to_string(path)?;
+    let config = Config::from_toml(Some(&text), None)?;
+    Ok(config.gate.build.matches(argv) || config.external.docker.reservation_bytes(argv).is_some())
+}
+
+pub(crate) fn install_shims(
+    root: &Path,
+    agent: &AgentId,
+    cli: &Path,
+    config: &Config,
+) -> Result<PathBuf> {
+    let dir = shim_dir(root, agent)?;
+    private_dir(&dir)?;
+    let config_path = dir.join(".matches.toml");
+    fs::write(&config_path, toml::to_string(config)?)?;
+
+    // A wildcard first word can match any executable present on PATH at launch.
+    let programs: Vec<_> = config
+        .gate
+        .build
+        .patterns
+        .iter()
+        .chain(&config.external.docker.patterns)
+        .filter_map(|pattern| pattern.split_whitespace().next())
+        .collect();
+    let all_programs = programs.contains(&"*");
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let mut commands = BTreeMap::new();
+    for path in std::env::split_paths(&paths).filter(|path| path.is_absolute()) {
+        let Ok(entries) = fs::read_dir(path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_text) = name.to_str() else {
+                continue;
+            };
+            if matches!(name_text, "vivarium" | ".matches.toml")
+                || (!all_programs && !programs.contains(&name_text))
+            {
+                continue;
+            }
+            let candidate = entry.path();
+            if fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0) {
+                commands.entry(name).or_insert(candidate);
+            }
+        }
+    }
+
+    let cli = text_path(cli)?;
+    let config_path = text_path(&config_path)?;
+    for (name, executable) in commands {
+        let Ok(executable) = text_path(&executable) else {
+            continue;
+        };
+        let Some(name_text) = name.to_str() else {
+            continue;
+        };
+        let script = format!(
+            "#!/bin/sh\nexec {} __shim --config {} --agent {} --name {} -- {} \"$@\"\n",
+            shell_quote(&cli),
+            shell_quote(&config_path),
+            shell_quote(&agent.0),
+            shell_quote(name_text),
+            shell_quote(&executable),
+        );
+        let path = dir.join(name);
+        let mut file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o700)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        file.write_all(script.as_bytes())?;
+    }
+    Ok(dir)
+}
+
+fn shim_dir(root: &Path, agent: &AgentId) -> Result<PathBuf> {
+    let name = Path::new(&agent.0);
+    if name.file_name() != Some(name.as_os_str()) {
+        bail!("invalid agent ID");
+    }
+    Ok(root.join("shims").join(name))
+}
+
+pub(crate) fn remove_shims(root: &Path, agent: &AgentId) -> Result<()> {
+    let dir = shim_dir(root, agent)?;
+    let parent = root.join("shims");
+    match fs::symlink_metadata(&parent) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => bail!("expected a directory at {}", parent.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn text_path(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("path must be UTF-8"))
+}
+
+pub(crate) fn codex_notify(worktree: &Path, cli: &Path, agent: &AgentId) -> Result<String> {
+    #[derive(Serialize)]
+    struct Notify {
+        notify: Vec<String>,
+    }
+    let dir = worktree.join(".vivarium");
+    fs::create_dir_all(&dir)?;
+    if fs::symlink_metadata(&dir)?.is_symlink() {
+        bail!("hook config path is a symlink");
+    }
+    let path = dir.join(format!("codex-notify-{}.toml", agent.0));
+    let temp = path.with_extension("tmp");
+    match fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let notify = Notify {
+        notify: vec![
+            text_path(cli)?,
+            "event".into(),
+            "--agent".into(),
+            agent.0.clone(),
+            "codex-notify".into(),
+        ],
+    };
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    file.write_all(toml::to_string(&notify)?.as_bytes())?;
+    fs::rename(temp, path)?;
+    // Codex ignores notify in the project config layer. Apply the saved value
+    // explicitly to this invocation.
+    let notify = notify.notify.into_iter().map(toml::Value::String).collect();
+    Ok(format!("notify={}", toml::Value::Array(notify)))
+}
+
+pub(crate) fn executable(name: &OsStr) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|path| {
+            fs::metadata(path.join(name)).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        })
+    })
+}

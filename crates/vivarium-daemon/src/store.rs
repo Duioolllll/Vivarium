@@ -10,7 +10,7 @@ use vivarium_core::history::{BinaryIdentity, BoundSample, SampleOutcome};
 use vivarium_core::{
     AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, PlatformError, Priority,
 };
-use vivarium_sys::worktree::CheckpointRegistration;
+use vivarium_sys::worktree::{CheckpointRegistration, RestorePlan};
 
 use crate::docker::Reservation;
 
@@ -189,7 +189,15 @@ impl Build {
     }
 }
 
+const RESTORE_RECEIPTS: usize = 1024;
+
 pub(crate) struct Store(Connection);
+
+pub(crate) struct PendingRestore {
+    pub request_id: Option<String>,
+    pub target: u64,
+    pub plan: RestorePlan,
+}
 
 pub(crate) struct CheckpointRow<'a> {
     store: &'a Store,
@@ -276,6 +284,8 @@ impl Store {
                  PRIMARY KEY (agent, number)
              );",
         )?;
+        // The two parent schemas added different history columns independently
+        // of user_version, so either can need this repair at any version.
         for (column, definition) in [
             ("memory_source", "TEXT NOT NULL DEFAULT 'unknown'"),
             ("cpu_source", "TEXT NOT NULL DEFAULT 'unknown'"),
@@ -321,6 +331,25 @@ impl Store {
                 }
             }
             tx.pragma_update(None, "user_version", 2)?;
+            tx.commit()?;
+        }
+        if version < 3 {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE restore_operations (
+                     seq INTEGER PRIMARY KEY,
+                     agent TEXT NOT NULL,
+                     request_id TEXT,
+                     target INTEGER NOT NULL,
+                     saved INTEGER NOT NULL,
+                     before_tree TEXT NOT NULL,
+                     after_tree TEXT NOT NULL,
+                     complete INTEGER NOT NULL DEFAULT 0,
+                     UNIQUE (agent, request_id)
+                 );
+                 CREATE UNIQUE INDEX restore_pending ON restore_operations (agent) WHERE NOT complete;",
+            )?;
+            tx.pragma_update(None, "user_version", 3)?;
             tx.commit()?;
         }
         Ok(Self(db))
@@ -546,6 +575,16 @@ impl Store {
         event: Option<&Event>,
         history: Option<(i64, FinishedSample)>,
     ) -> Result<Option<rusqlite::Error>> {
+        self.save_agent(agent, event, history, None)
+    }
+
+    pub fn save_agent(
+        &mut self,
+        agent: &Agent,
+        event: Option<&Event>,
+        history: Option<(i64, FinishedSample)>,
+        restored: Option<u64>,
+    ) -> Result<Option<rusqlite::Error>> {
         let mut tx = self.0.transaction()?;
         tx.execute(
             "INSERT INTO agents (id, record) VALUES (?1, ?2)
@@ -566,6 +605,25 @@ impl Store {
                     history_error = Some(err);
                 }
             }
+        }
+        if let Some(saved) = restored {
+            let changed = tx.execute(
+                "UPDATE restore_operations SET complete = 1
+                 WHERE agent = ?1 AND saved = ?2 AND NOT complete",
+                params![agent.id.0, saved],
+            )?;
+            anyhow::ensure!(changed == 1, "restore journal entry is missing");
+            tx.execute(
+                "DELETE FROM restore_operations WHERE complete AND request_id IS NULL",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM restore_operations WHERE seq IN (
+                    SELECT seq FROM restore_operations WHERE complete
+                    ORDER BY seq DESC LIMIT -1 OFFSET ?1
+                 )",
+                [RESTORE_RECEIPTS],
+            )?;
         }
         tx.commit()?;
         Ok(history_error)
@@ -731,6 +789,55 @@ impl Store {
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
+    pub fn prepare_restore(
+        &self,
+        agent: &AgentId,
+        request_id: Option<&str>,
+        target: u64,
+        plan: &RestorePlan,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO restore_operations (agent, request_id, target, saved, before_tree, after_tree)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![agent.0, request_id, target, plan.saved, plan.before, plan.after],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_restore(&self, agent: &AgentId) -> Result<Option<PendingRestore>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT request_id, target, saved, before_tree, after_tree FROM restore_operations
+             WHERE agent = ?1 AND NOT complete",
+                [&agent.0],
+                |row| {
+                    Ok(PendingRestore {
+                        request_id: row.get(0)?,
+                        target: row.get(1)?,
+                        plan: RestorePlan {
+                            saved: row.get(2)?,
+                            before: row.get(3)?,
+                            after: row.get(4)?,
+                        },
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn restore_result(&self, agent: &AgentId, request_id: &str) -> Result<Option<(u64, u64)>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT target, saved FROM restore_operations
+             WHERE agent = ?1 AND request_id = ?2 AND complete",
+                params![agent.0, request_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub fn checkpoint_registration<'a>(&'a self, agent: &'a AgentId) -> CheckpointRow<'a> {
         CheckpointRow { store: self, agent }
     }
@@ -802,6 +909,254 @@ impl Store {
 mod tests {
     use super::*;
     use vivarium_core::{config::AdmissionConfig, history::quantile};
+
+    #[test]
+    fn opens_history_from_both_parents_and_the_original_base() {
+        // DDL from a621675, 478d438, a0f2acb (v1), and 8c21f48 (v3).
+        const SHARED: &str = "
+            CREATE TABLE IF NOT EXISTS agents (
+                id TEXT PRIMARY KEY,
+                record TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS history_signature ON history (signature, seq);
+            CREATE TABLE IF NOT EXISTS docker_reservations (
+                id TEXT PRIMARY KEY,
+                record TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS builds (
+                id TEXT PRIMARY KEY,
+                record TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS snapshots (
+                agent TEXT NOT NULL,
+                number INTEGER NOT NULL,
+                ts TEXT NOT NULL,
+                PRIMARY KEY (agent, number)
+            );";
+        const BASE_HISTORY: &str = "
+            CREATE TABLE IF NOT EXISTS history (
+                seq INTEGER PRIMARY KEY,
+                signature TEXT NOT NULL,
+                peak_bytes INTEGER NOT NULL,
+                cpu_usec INTEGER NOT NULL,
+                memory_source TEXT NOT NULL DEFAULT 'unknown',
+                cpu_source TEXT NOT NULL DEFAULT 'unknown'
+            );";
+        const UPSTREAM_HISTORY: &str = "
+            CREATE TABLE IF NOT EXISTS history (
+                seq INTEGER PRIMARY KEY,
+                signature TEXT NOT NULL,
+                peak_bytes INTEGER NOT NULL,
+                cpu_usec INTEGER NOT NULL,
+                memory_source TEXT NOT NULL DEFAULT 'unknown',
+                cpu_source TEXT NOT NULL DEFAULT 'unknown',
+                sample_id TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS history_sample_id
+            ON history (sample_id) WHERE sample_id IS NOT NULL;";
+        const FEATURE_HISTORY: &str = "
+            CREATE TABLE IF NOT EXISTS history (
+                seq INTEGER PRIMARY KEY,
+                signature TEXT NOT NULL,
+                peak_bytes INTEGER NOT NULL,
+                cpu_usec INTEGER NOT NULL,
+                memory_source TEXT NOT NULL DEFAULT 'unknown',
+                cpu_source TEXT NOT NULL DEFAULT 'unknown',
+                outcome TEXT NOT NULL DEFAULT 'unknown',
+                launch_seq INTEGER,
+                memory_limit TEXT,
+                finished_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS agent_launches (
+                seq INTEGER PRIMARY KEY,
+                signature TEXT NOT NULL,
+                binary TEXT,
+                manual_max TEXT
+            );
+            CREATE INDEX IF NOT EXISTS launches_command ON agent_launches (signature, binary, seq);";
+        const RESTORE_SCHEMA: &str = "
+            CREATE TABLE restore_operations (
+                    seq INTEGER PRIMARY KEY,
+                    agent TEXT NOT NULL,
+                    request_id TEXT,
+                    target INTEGER NOT NULL,
+                    saved INTEGER NOT NULL,
+                    before_tree TEXT NOT NULL,
+                    after_tree TEXT NOT NULL,
+                    complete INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE (agent, request_id)
+                );
+            CREATE UNIQUE INDEX restore_pending ON restore_operations (agent) WHERE NOT complete;";
+
+        for (history_schema, version) in [
+            (BASE_HISTORY, 0),
+            (UPSTREAM_HISTORY, 0),
+            (FEATURE_HISTORY, 1),
+            (FEATURE_HISTORY, 3),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("db");
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(history_schema).unwrap();
+            old.execute_batch(SHARED).unwrap();
+            old.execute_batch(
+                "INSERT INTO snapshots (agent, number, ts) VALUES ('agent', 1, 'old');
+                 INSERT INTO history (signature, peak_bytes, cpu_usec, memory_source, cpu_source)
+                     VALUES ('existing', 600, 95, 'cgroup', 'cgroup'),
+                            ('existing', 500, 80, 'unknown', 'unknown');",
+            )
+            .unwrap();
+            let mut existing = ("unknown", None, None, None, None);
+            if history_schema == UPSTREAM_HISTORY {
+                old.execute_batch(
+                    "UPDATE history SET sample_id = 'upstream-session' WHERE seq = 1",
+                )
+                .unwrap();
+                existing.4 = Some("upstream-session");
+            }
+            if version >= 1 {
+                old.execute_batch(
+                    "INSERT INTO agent_launches (seq, signature) VALUES (1, 'existing');
+                     UPDATE history SET outcome = 'oom_killed', launch_seq = 1,
+                         memory_limit = '700', finished_at = 7 WHERE seq = 1;",
+                )
+                .unwrap();
+                old.pragma_update(None, "user_version", version).unwrap();
+                existing = ("oom_killed", Some(1), Some("700"), Some(7), None);
+            }
+            if version >= 3 {
+                old.execute_batch(
+                    "ALTER TABLE snapshots ADD COLUMN oid TEXT;
+                     ALTER TABLE snapshots ADD COLUMN status TEXT NOT NULL DEFAULT 'complete';",
+                )
+                .unwrap();
+                old.execute_batch(RESTORE_SCHEMA).unwrap();
+                old.execute_batch(
+                    "INSERT INTO restore_operations
+                         (agent, request_id, target, saved, before_tree, after_tree, complete)
+                     VALUES ('agent', 'restore-1', 1, 2, 'before', 'after', 1);",
+                )
+                .unwrap();
+            }
+            drop(old);
+
+            for _ in 0..2 {
+                let store = Store::open(&path).unwrap();
+                let version_after = store
+                    .0
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                    .unwrap();
+                assert_eq!(version_after, 3);
+                let has_unique_partial_index: bool = store
+                    .0
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM pragma_index_list('history')
+                          WHERE name = 'history_sample_id' AND [unique] AND partial)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(has_unique_partial_index);
+                let samples = store.samples("existing").unwrap();
+                assert_eq!(samples.len(), 2);
+                assert_eq!(samples[1].peak_bytes, 600);
+                assert_eq!(samples[1].cpu_usec, 95);
+                assert_eq!(samples[1].memory_source, UsageSource::Cgroup);
+                assert_eq!(samples[1].cpu_source, UsageSource::Cgroup);
+                for (seq, (outcome, launch, limit, finished, id)) in
+                    [(1, existing), (2, ("unknown", None, None, None, None))]
+                {
+                    store
+                        .0
+                        .query_row(
+                            "SELECT outcome, launch_seq, memory_limit, finished_at, sample_id
+                             FROM history WHERE seq = ?1",
+                            [seq],
+                            |row| {
+                                assert_eq!(row.get::<_, String>(0)?, outcome);
+                                assert_eq!(row.get::<_, Option<i64>>(1)?, launch);
+                                assert_eq!(row.get::<_, Option<String>>(2)?.as_deref(), limit);
+                                assert_eq!(row.get::<_, Option<i64>>(3)?, finished);
+                                assert_eq!(row.get::<_, Option<String>>(4)?.as_deref(), id);
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                }
+                let snapshot: (String, Option<String>, String) = store
+                    .0
+                    .query_row(
+                        "SELECT ts, oid, status FROM snapshots WHERE agent = 'agent' AND number = 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(snapshot, ("old".into(), None, "complete".into()));
+                assert_eq!(
+                    store
+                        .restore_result(&AgentId("agent".into()), "restore-1")
+                        .unwrap(),
+                    (version == 3).then_some((1, 2))
+                );
+
+                let sample_id = existing.4.unwrap_or("new-session");
+                store.sample_once("dedup", &samples[0], sample_id).unwrap();
+                store.sample_once("dedup", &samples[1], sample_id).unwrap();
+                let dedup = store.samples("dedup").unwrap();
+                if existing.4.is_some() {
+                    assert!(dedup.is_empty());
+                } else {
+                    assert_eq!(dedup.len(), 1);
+                    assert_eq!(dedup[0].peak_bytes, 500);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restore_receipt_pruning_keeps_unfinished_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db")).unwrap();
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": "test", "provider": "test-agent", "repo": "/repo",
+            "state": "Done", "priority": "interactive", "estimate": 100, "memory_max": 100
+        }))
+        .unwrap();
+        let mut plan = RestorePlan {
+            saved: 1,
+            before: "before".into(),
+            after: "after".into(),
+        };
+        let interrupted = AgentId("interrupted".into());
+        store
+            .prepare_restore(&interrupted, Some("pending"), 1, &plan)
+            .unwrap();
+        for i in 0..=RESTORE_RECEIPTS {
+            plan.saved += 1;
+            store
+                .prepare_restore(&agent.id, Some(&i.to_string()), 1, &plan)
+                .unwrap();
+            store
+                .save_agent(&agent, None, None, Some(plan.saved))
+                .unwrap();
+        }
+
+        assert!(store.restore_result(&agent.id, "0").unwrap().is_none());
+        assert_eq!(store.restore_result(&agent.id, "1").unwrap(), Some((1, 3)));
+        assert_eq!(
+            store
+                .pending_restore(&interrupted)
+                .unwrap()
+                .unwrap()
+                .plan
+                .saved,
+            1
+        );
+    }
 
     #[test]
     fn reconciles_interrupted_checkpoint_publication_and_legacy_refs() {
@@ -1100,6 +1455,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("db");
         let previous = Store::open(&path).unwrap().0;
+        previous
+            .execute_batch("DROP TABLE restore_operations")
+            .unwrap();
         previous.pragma_update(None, "user_version", 0).unwrap();
         let binary = BinaryIdentity {
             path: "/bin/test-agent".into(),
@@ -1131,7 +1489,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            2
+            3
         );
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": "test", "provider": "test-agent", "repo": "/repo",

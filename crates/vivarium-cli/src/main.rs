@@ -6,14 +6,15 @@ mod top;
 
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use vivarium_core::{AgentId, Priority};
-use vivarium_daemon::{matches_shim, AgentView, Client, Daemon, Paths};
+use vivarium_daemon::{matches_shim, AgentView, Client, Daemon, Paths, RpcError};
 
 #[derive(Parser)]
 #[command(
@@ -181,7 +182,6 @@ fn execute(action: Action) -> Result<i32> {
         let agent = std::env::var("VIVARIUM_AGENT_ID").ok().map(AgentId);
         return gate::execute(&paths, command.clone(), &command, agent);
     }
-    let mut client = Client::connect(&paths.socket)?;
     match action {
         Action::Run {
             agent,
@@ -191,7 +191,7 @@ fn execute(action: Action) -> Result<i32> {
             cpu_max,
             cpu_weight,
         } => print_agent(&lifecycle_call(
-            &mut client,
+            &paths.socket,
             "run",
             json!({
                 "agent": agent,
@@ -203,6 +203,23 @@ fn execute(action: Action) -> Result<i32> {
                 "repo": std::env::current_dir()?,
             }),
         )?),
+        Action::Resume { id } => {
+            print_agent(&lifecycle_call(&paths.socket, "resume", json!({"id":id}))?)
+        }
+        Action::Restore { id, cp } => {
+            let result: Value = lifecycle_call(&paths.socket, "restore", json!({"id":id,"cp":cp}))?;
+            println!(
+                "restored cp-{cp}. Previous state archived as cp-{}",
+                result["saved"]
+            );
+        }
+        action => return execute_rpc(action, Client::connect(&paths.socket)?),
+    }
+    Ok(0)
+}
+
+fn execute_rpc(action: Action, mut client: Client) -> Result<i32> {
+    match action {
         Action::Ls => {
             let entries: Vec<AgentView> = client.call("ls", json!({}))?;
             println!(
@@ -254,23 +271,13 @@ fn execute(action: Action) -> Result<i32> {
             }
         }
         Action::Stop { id } => print_agent(&client.call("stop", json!({"id":id}))?),
-        Action::Resume { id } => {
-            print_agent(&lifecycle_call(&mut client, "resume", json!({"id":id}))?)
-        }
-        Action::Restore { id, cp } => {
-            let result: Value = lifecycle_call(&mut client, "restore", json!({"id":id,"cp":cp}))?;
-            println!(
-                "restored cp-{cp}. Previous state archived as cp-{}",
-                result["saved"]
-            );
-        }
         _ => unreachable!("command handled before opening RPC client"),
     }
     Ok(0)
 }
 
 fn lifecycle_call<T: serde::de::DeserializeOwned>(
-    client: &mut Client,
+    socket: &Path,
     method: &str,
     mut params: Value,
 ) -> Result<T> {
@@ -290,11 +297,23 @@ fn lifecycle_call<T: serde::de::DeserializeOwned>(
     );
     params["request_id"] = json!(request_id);
 
-    let id = params.get("id").and_then(Value::as_str).map(str::to_owned);
-    client.call(method, params).map_err(|err| {
+    let id = params.get("id").and_then(Value::as_str);
+    let mut delays = [Duration::from_millis(250), Duration::from_millis(750)].into_iter();
+    let result = loop {
+        let result =
+            Client::connect(socket).and_then(|mut client| client.call(method, params.clone()));
+        if !result.as_ref().is_err_and(retry_lifecycle) {
+            break result;
+        }
+        let Some(delay) = delays.next() else {
+            break result;
+        };
+        std::thread::sleep(delay);
+    };
+    result.map_err(|err| {
         let timed_out = err
-            .downcast_ref::<vivarium_daemon::RpcError>()
-            .is_some_and(vivarium_daemon::RpcError::is_timeout)
+            .downcast_ref::<RpcError>()
+            .is_some_and(RpcError::is_timeout)
             || err
                 .downcast_ref::<io::Error>()
                 .is_some_and(|err| err.kind() == io::ErrorKind::TimedOut);
@@ -303,6 +322,24 @@ fn lifecycle_call<T: serde::de::DeserializeOwned>(
             _ => err,
         }
     })
+}
+
+fn retry_lifecycle(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<RpcError>()
+        .is_some_and(|err| err.is_busy() || err.is_timeout())
+        || err.downcast_ref::<io::Error>().is_some_and(|err| {
+            matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::WouldBlock
+            )
+        })
 }
 
 fn print_agent(agent: &AgentView) {
@@ -351,6 +388,42 @@ fn terminal_name() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_retry_reuses_request_id_after_losing_the_reply() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("rpc.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let read_request = |stream| {
+                let mut frame = String::new();
+                BufReader::new(stream).read_line(&mut frame).unwrap();
+                serde_json::from_str::<Value>(&frame).unwrap()
+            };
+            let (stream, _) = listener.accept().unwrap();
+            let first = read_request(&stream);
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let second = read_request(&stream);
+            assert!(first["params"]["request_id"].is_string());
+            assert_eq!(first["params"], second["params"]);
+            writeln!(
+                stream,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0", "id": second["id"], "result": {"saved": 2}
+                })
+            )
+            .unwrap();
+        });
+        let saved: Value =
+            lifecycle_call(&socket, "restore", json!({"id": "agent", "cp": 1})).unwrap();
+        assert_eq!(saved, json!({"saved": 2}));
+        server.join().unwrap();
+    }
 
     #[test]
     fn run_preserves_absent_overrides_and_parses_explicit_limits() {

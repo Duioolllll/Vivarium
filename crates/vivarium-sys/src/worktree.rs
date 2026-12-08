@@ -414,14 +414,22 @@ pub fn restore_with_registration(
     copy_untracked: &[String],
     register: impl FnOnce(u64) -> Result<(), PlatformError>,
 ) -> Result<u64, PlatformError> {
-    restore_registered(
+    restore_inner(
         worktree,
         agent,
         target,
         copy_untracked,
         &Unregistered,
         register,
+        None::<fn(&RestorePlan) -> Result<(), PlatformError>>,
     )
+}
+
+#[derive(Debug, Clone)]
+pub struct RestorePlan {
+    pub saved: u64,
+    pub before: String,
+    pub after: String,
 }
 
 pub fn restore_registered(
@@ -430,7 +438,27 @@ pub fn restore_registered(
     target: u64,
     copy_untracked: &[String],
     registration: &dyn CheckpointRegistration,
+    prepare: impl FnOnce(&RestorePlan) -> Result<(), PlatformError>,
+) -> Result<u64, PlatformError> {
+    restore_inner(
+        worktree,
+        agent,
+        target,
+        copy_untracked,
+        registration,
+        |_| Ok(()),
+        Some(prepare),
+    )
+}
+
+fn restore_inner(
+    worktree: &Path,
+    agent: &AgentId,
+    target: u64,
+    copy_untracked: &[String],
+    registration: &dyn CheckpointRegistration,
     register: impl FnOnce(u64) -> Result<(), PlatformError>,
+    prepare: Option<impl FnOnce(&RestorePlan) -> Result<(), PlatformError>>,
 ) -> Result<u64, PlatformError> {
     let worktree = Managed::open(worktree, agent)?;
     let held_index = IndexLock::take(&worktree)?;
@@ -455,7 +483,7 @@ pub fn restore_registered(
 
     let update = scratch.0.join("update");
     checked_worktree(index_git(&worktree.path, &update).args(["read-tree", &prior.tree]))?;
-    protect_untracked(&worktree.path, &update, &prior.tree, &target_tree)?;
+    protect_untracked(&worktree.path, &update, &prior.tree, &target_tree, false)?;
     checked_worktree(index_git(&worktree.path, &update).args(["update-index", "--refresh"]))?;
     checked_worktree(index_git(&worktree.path, &update).args([
         "read-tree",
@@ -465,26 +493,35 @@ pub fn restore_registered(
         &prior.tree,
         &target_tree,
     ]))?;
-    checked_worktree(index_git(&worktree.path, &update).args([
-        "read-tree",
-        "-m",
-        "-u",
-        &prior.tree,
-        &target_tree,
-    ]))
-    .map_err(|err| {
-        other(format!(
-            "{err}; pre-restore checkpoint cp-{} is retained",
-            prior.number
-        ))
-    })?;
+    let journaled = prepare.is_some();
+    let plan = RestorePlan {
+        saved: prior.number,
+        before: prior.tree,
+        after: target_tree,
+    };
+    let stage = if let Some(prepare) = prepare {
+        let durable = worktree.restore_stage(plan.saved);
+        fs::rename(&stage, &durable).map_err(|err| io_error(&durable, err))?;
+        if let Err(err) = prepare(&plan) {
+            let _ = fs::remove_file(&durable);
+            return Err(err);
+        }
+        durable
+    } else {
+        stage
+    };
+
+    update_worktree(&worktree, &held_index, &update, &plan, "-m")?;
     if let Err(err) = held_index.install(&worktree, &stage) {
+        if journaled {
+            return Err(err);
+        }
         let rollback = checked_worktree(index_git(&worktree.path, &update).args([
             "read-tree",
             "-m",
             "-u",
-            &target_tree,
-            &prior.tree,
+            &plan.after,
+            &plan.before,
         ]));
         return Err(match rollback {
             Ok(_) => err,
@@ -495,11 +532,58 @@ pub fn restore_registered(
     Ok(prior.number)
 }
 
+/// Finish a journaled restore. The staged index is consumed by the atomic
+/// install after Git finishes updating the working files.
+pub fn recover_restore(
+    worktree: &Path,
+    agent: &AgentId,
+    plan: &RestorePlan,
+) -> Result<(), PlatformError> {
+    let worktree = Managed::open(worktree, agent)?;
+    let held_index = IndexLock::take(&worktree)?;
+    let stage = worktree.restore_stage(plan.saved);
+    match fs::symlink_metadata(&stage) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(other("expected a staged restore index")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return held_index.release(),
+        Err(err) => return Err(io_error(&stage, err)),
+    }
+    let scratch = Scratch::new(&worktree.gitdir)?;
+    let update = scratch.0.join("update");
+    checked_worktree(index_git(&worktree.path, &update).args(["read-tree", &plan.before]))?;
+    protect_untracked(&worktree.path, &update, &plan.before, &plan.after, true)?;
+    // Two-tree reset tolerates files Git already replaced before the crash.
+    update_worktree(&worktree, &held_index, &update, plan, "--reset")?;
+    held_index.install(&worktree, &stage)?;
+    held_index.release()
+}
+
+fn update_worktree(
+    worktree: &Managed,
+    lock: &IndexLock,
+    update: &Path,
+    plan: &RestorePlan,
+    mode: &str,
+) -> Result<(), PlatformError> {
+    let mut command = index_git(&worktree.path, update);
+    hold_checkpoint_lock(&mut command, &lock.checkpoints);
+    checked_worktree(command.args(["read-tree", mode, "-u", &plan.before, &plan.after])).map_err(
+        |err| {
+            other(format!(
+                "{err}; pre-restore checkpoint cp-{} is retained",
+                plan.saved
+            ))
+        },
+    )?;
+    Ok(())
+}
+
 fn protect_untracked(
     path: &Path,
     index: &Path,
     current: &str,
     target: &str,
+    recovering: bool,
 ) -> Result<(), PlatformError> {
     let output = checked_worktree(git(path).args([
         "diff-tree",
@@ -513,7 +597,13 @@ fn protect_untracked(
     ]))?;
     let current =
         checked_worktree(git(path).args(["ls-tree", "-r", "--name-only", "-z", current]))?;
-    let tracked: BTreeSet<_> = nul_fields(&current.stdout).collect();
+    let mut tracked: BTreeSet<_> = nul_fields(&current.stdout).collect();
+    let restored;
+    if recovering {
+        restored =
+            checked_worktree(git(path).args(["ls-tree", "-r", "--name-only", "-z", target]))?;
+        tracked.extend(nul_fields(&restored.stdout));
+    }
     for file in nul_fields(&output.stdout) {
         let relative = Path::new(OsStr::from_bytes(file));
         // Walk top-down so an untracked symlink cannot redirect the lookup.
@@ -532,7 +622,7 @@ fn protect_untracked(
                             .args(["--literal-pathspecs", "ls-files", "--others", "-z", "--"])
                             .arg(candidate),
                     )?;
-                    if others.stdout.is_empty() {
+                    if nul_fields(&others.stdout).all(|file| tracked.contains(file)) {
                         break;
                     }
                 }
@@ -556,6 +646,10 @@ struct Managed {
 }
 
 impl Managed {
+    fn restore_stage(&self, saved: u64) -> PathBuf {
+        self.gitdir.join(format!("vivarium-restore-{saved}.index"))
+    }
+
     fn lock_checkpoints(&self) -> Result<File, PlatformError> {
         lock_with_timeout(
             &self.gitdir.join("vivarium-checkpoints.lock"),

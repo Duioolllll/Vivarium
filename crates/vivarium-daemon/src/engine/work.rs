@@ -1290,7 +1290,11 @@ impl<B: Backend> Engine<B> {
     ) -> Result<()> {
         let agent = self.get(id)?;
         if let Some(request_id) = &request_id {
-            if let Some(&(requested, saved)) = agent.restore_requests.get(request_id) {
+            let result = self
+                .store
+                .restore_result(id, request_id)?
+                .or_else(|| agent.restore_requests.get(request_id).copied());
+            if let Some((requested, saved)) = result {
                 anyhow::ensure!(
                     cp == requested,
                     "request ID already used for a different checkpoint"
@@ -1316,17 +1320,36 @@ impl<B: Backend> Engine<B> {
             "stop the agent before restoring"
         );
         let worktree = agent.worktree.context("no worktree")?;
-        anyhow::ensure!(self.store.has_snapshot(id, cp)?, "checkpoint not found");
+        let pending = self.store.pending_restore(id)?;
+        if let Some(pending) = &pending {
+            anyhow::ensure!(
+                pending.target == cp && pending.request_id == request_id,
+                "another checkpoint restore is pending"
+            );
+        } else {
+            anyhow::ensure!(self.store.has_snapshot(id, cp)?, "checkpoint not found");
+        }
         let paths = self.paths.clone();
         let target = id.clone();
+        let operation = request_id.clone();
         let flight = self.submit(id.clone(), Work::Restore, move |backend, token| {
             Outcome::Restore((|| {
                 check_cancelled(token)?;
-                let config = load_config(&paths.config, Some(&agent.repo))?;
-                let store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return Err(RpcError::timeout().into());
                 }
+                backend.verify_worktree(
+                    &agent.repo,
+                    &target,
+                    &worktree,
+                    agent.worktree_setup_required,
+                )?;
+                if let Some(pending) = pending {
+                    backend.recover_restore(&worktree, &target, &pending.plan)?;
+                    return Ok(pending.plan.saved);
+                }
+                let config = load_config(&paths.config, Some(&agent.repo))?;
+                let store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
                 backend
                     .restore(
                         &worktree,
@@ -1334,6 +1357,7 @@ impl<B: Backend> Engine<B> {
                         cp,
                         &config.worktree.copy_untracked,
                         &store.checkpoint_registration(&target),
+                        |plan| store.prepare_restore(&target, operation.as_deref(), cp, plan),
                     )
                     .context("failed to restore the checkpoint")
             })())
@@ -1427,6 +1451,9 @@ impl<B: Backend> Engine<B> {
         let mut flight = self.flights.remove(id).expect("pending work");
         let result = self.apply_completion(id, &mut flight, outcome);
         if let Err(err) = &result {
+            if kind == Work::Restore && !matches!(self.store.pending_restore(id), Ok(None)) {
+                self.admission.cancel(id);
+            }
             if kind == Work::Evict && flight.superseded.is_none() && !err.is::<Busy>() {
                 self.pressure_outcome(Action::Evict(id.clone()), Err(anyhow!("{err}")));
             }
@@ -1632,13 +1659,15 @@ impl<B: Backend> Engine<B> {
             }
             Outcome::Restore(result) => {
                 let saved = result?;
-                if let Some((request_id, checkpoint)) = flight.restore_request.take() {
-                    agent
-                        .restore_requests
-                        .insert(request_id, (checkpoint, saved));
+                self.record_restore(agent.clone(), saved)?;
+                if agent.state.treatment().requires_admission
+                    && self.admission.queue_position(id).is_none()
+                {
+                    self.admission.submit(
+                        job(&agent, self.caps.delegated_memory),
+                        AdmissionSample::UNAVAILABLE,
+                    )?;
                 }
-                let state = agent.state;
-                self.change(agent, state, "checkpoint_restored", Some(saved))?;
                 return Ok(Some(saved));
             }
         }
@@ -1943,7 +1972,14 @@ mod tests {
     fn finish_launch(engine: &mut Engine<FakePlatform>, mut agent: Agent, sample: FinishedSample) {
         agent.ownership = None;
         engine
-            .change_with_history(agent, AgentState::Done, "session_ended", None, Some(sample))
+            .change_with_history(
+                agent,
+                AgentState::Done,
+                "session_ended",
+                None,
+                Some(sample),
+                None,
+            )
             .unwrap();
     }
 

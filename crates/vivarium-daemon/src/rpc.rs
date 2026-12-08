@@ -67,6 +67,10 @@ pub struct RpcError {
 }
 
 impl RpcError {
+    pub fn is_busy(&self) -> bool {
+        self.code == BUSY
+    }
+
     pub fn is_timeout(&self) -> bool {
         self.code == RESPONSE_TIMEOUT
     }
@@ -190,7 +194,11 @@ fn read_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<usize
     let size = reader.take(MAX_LINE).read_until(b'\n', bytes)?;
     if size > 0 && !bytes.ends_with(b"\n") {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            if (size as u64) < MAX_LINE {
+                io::ErrorKind::UnexpectedEof
+            } else {
+                io::ErrorKind::InvalidData
+            },
             "invalid JSON-RPC frame length",
         ));
     }
@@ -924,7 +932,11 @@ impl Client {
     fn read_response(&mut self) -> Result<Value> {
         let mut line = Vec::new();
         if read_line(&mut self.reader, &mut line)? == 0 {
-            bail!("connection to the vivarium daemon closed");
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection to the vivarium daemon closed",
+            )
+            .into());
         }
         Ok(serde_json::from_slice(&line)?)
     }

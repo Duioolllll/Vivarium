@@ -29,7 +29,7 @@ use vivarium_core::{
     Metric, OwnershipRecord, Platform, Priority, MIB,
 };
 
-use vivarium_sys::worktree::{self, CheckpointRegistration};
+use vivarium_sys::worktree::{self, CheckpointRegistration, RestorePlan};
 
 use crate::integration::{
     binary_identity, executable, load_config, prepare_command, retire_shims, Paths, RETIRED_SHIMS,
@@ -117,6 +117,7 @@ pub trait Backend: Send + Sync + 'static {
         cp: u64,
         copy: &[String],
         registration: &dyn CheckpointRegistration,
+        prepare: impl FnOnce(&RestorePlan) -> Result<()>,
     ) -> Result<u64> {
         Ok(worktree::restore_registered(
             worktree,
@@ -124,8 +125,13 @@ pub trait Backend: Send + Sync + 'static {
             cp,
             copy,
             registration,
-            |_| Ok(()),
+            |plan| {
+                prepare(plan).map_err(|err| vivarium_core::PlatformError::Other(err.to_string()))
+            },
         )?)
+    }
+    fn recover_restore(&self, worktree: &Path, id: &AgentId, plan: &RestorePlan) -> Result<()> {
+        Ok(worktree::recover_restore(worktree, id, plan)?)
     }
     fn swap_room(&self, _record: &OwnershipRecord) -> Metric<u64> {
         Metric::Unavailable
@@ -549,6 +555,13 @@ impl<B: Backend> Engine<B> {
             }
         }
         for mut agent in agents.into_iter().filter(|a| a.ownership.is_none()) {
+            if let Some(pending) = self.store.pending_restore(&agent.id)? {
+                if let Err(err) = self.recover_restore(&agent, &pending.plan) {
+                    eprintln!("vivarium: cannot finish restore for {}: {err}", agent.id);
+                    continue;
+                }
+                agent = self.get(&agent.id)?;
+            }
             if agent.state == AgentState::Starting {
                 if agent.stop_intent.is_some() {
                     self.complete_stop(agent)?;
@@ -570,6 +583,30 @@ impl<B: Backend> Engine<B> {
             }
         }
         Ok(())
+    }
+
+    fn recover_restore(&mut self, agent: &Agent, plan: &RestorePlan) -> Result<()> {
+        let path = agent.worktree.as_deref().context("no worktree")?;
+        self.backend.verify_worktree(
+            &agent.repo,
+            &agent.id,
+            path,
+            agent.worktree_setup_required,
+        )?;
+        self.backend.recover_restore(path, &agent.id, plan)?;
+        self.record_restore(agent.clone(), plan.saved)
+    }
+
+    fn record_restore(&mut self, agent: Agent, saved: u64) -> Result<()> {
+        let state = agent.state;
+        self.change_with_history(
+            agent,
+            state,
+            "checkpoint_restored",
+            Some(saved),
+            None,
+            Some(saved),
+        )
     }
 
     fn handle(&mut self, client: u64, method: &str, params: Value) -> Result<Reply, RpcError> {
@@ -627,7 +664,7 @@ impl<B: Backend> Engine<B> {
         reason: &str,
         cp: Option<u64>,
     ) -> Result<()> {
-        self.change_with_history(agent, state, reason, cp, None)
+        self.change_with_history(agent, state, reason, cp, None, None)
     }
 
     fn change_with_history(
@@ -637,6 +674,7 @@ impl<B: Backend> Engine<B> {
         reason: &str,
         cp: Option<u64>,
         history: Option<FinishedSample>,
+        restored: Option<u64>,
     ) -> Result<()> {
         let from = agent.state;
         if !(from.can_transition_to(state)
@@ -677,22 +715,23 @@ impl<B: Backend> Engine<B> {
             agent.throttle = Throttle::default();
         }
         let id = agent.id.clone();
-        if ended {
-            let launch = agent.launch.take();
-            let history = launch
+        let history = if ended {
+            agent
+                .launch
+                .take()
                 .zip(history)
-                .map(|(launch, sample)| (launch.seq, sample));
-            let history_error = self
-                .store
-                .save_with_history(&agent, Some(&event), history)
-                .context("failed to save agent")?;
-            if let (Some((launch, sample)), Some(err)) = (history, history_error) {
-                self.retry_finished_history(&id, launch, sample, &err);
-            }
-            self.agents.insert(id.clone(), agent);
+                .map(|(launch, sample)| (launch.seq, sample))
         } else {
-            self.put(agent, Some(event))?;
+            None
+        };
+        let history_error = self
+            .store
+            .save_agent(&agent, Some(&event), history, restored)
+            .context("failed to save agent")?;
+        if let (Some((launch, sample)), Some(err)) = (history, history_error) {
+            self.retry_finished_history(&id, launch, sample, &err);
         }
+        self.agents.insert(id.clone(), agent);
         if ended && self.retire_agent_shims(&id).is_err() {
             eprintln!("vivarium: cannot remove PATH shims for {id}");
         }
@@ -1037,6 +1076,7 @@ impl<B: Backend> Engine<B> {
             &intent.reason,
             intent.checkpoint,
             history,
+            None,
         )?;
         self.metrics.remove(&id);
         self.observations.remove(&id);
@@ -1089,7 +1129,7 @@ impl<B: Backend> Engine<B> {
                 (AgentState::Done, "session_ended")
             };
             agent.ownership = None;
-            self.change_with_history(agent, state, reason, None, history)?;
+            self.change_with_history(agent, state, reason, None, history, None)?;
             self.admission.finish(&id);
             self.forget_controls(&id);
             self.checkpoint_holds.remove(&id);
@@ -1124,6 +1164,10 @@ impl<B: Backend> Engine<B> {
         if agent.ownership.is_some() {
             bail!("cannot resume: a run record still exists");
         }
+        anyhow::ensure!(
+            self.store.pending_restore(id)?.is_none(),
+            "a checkpoint restore is pending"
+        );
         anyhow::ensure!(self.workers.lifecycle_available(), Busy);
         let identified = request_id.is_some();
         agent.resume_requests.extend(request_id);

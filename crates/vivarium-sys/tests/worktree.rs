@@ -443,6 +443,77 @@ fn checkpoint_preserves_staged_and_untracked_files_and_restore_snapshots_first()
 }
 
 #[test]
+fn interrupted_restore_finishes_partial_checkout_and_consumes_staged_index_once() {
+    use vivarium_core::PlatformError;
+    use worktree::{CheckpointRegistration, RestorePlan};
+
+    struct Registration;
+    impl CheckpointRegistration for Registration {
+        fn prepare(&self, minimum: u64, _: &str) -> Result<u64, PlatformError> {
+            Ok(minimum)
+        }
+
+        fn complete(&self, _: u64) -> Result<(), PlatformError> {
+            Ok(())
+        }
+    }
+
+    let repo = Repo::new();
+    let agent = AgentId("interrupted".into());
+    let path = worktree::create(&repo.0, &agent, &[]).unwrap();
+    let tracked = path.join("tracked");
+    let env = path.join(".env");
+    let listed = [".env".to_owned()];
+    fs::write(&tracked, "target index").unwrap();
+    git(&path, &["add", "tracked"], None);
+    fs::write(&tracked, "target working files").unwrap();
+    fs::write(&env, "target env").unwrap();
+    assert_eq!(worktree::snapshot(&path, &agent, &listed).unwrap(), 1);
+    fs::write(&tracked, "before").unwrap();
+    git(&path, &["add", "tracked"], None);
+    fs::write(&env, "before env").unwrap();
+
+    let mut journal: Option<RestorePlan> = None;
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        worktree::restore_registered(&path, &agent, 1, &listed, &Registration, |plan| {
+            journal = Some(plan.clone());
+            fs::write(&tracked, "target working files").unwrap();
+            panic!("crash after one working file was updated");
+        })
+        .unwrap();
+    }));
+    assert!(interrupted.is_err());
+    let journal = journal.unwrap();
+    assert_eq!(git(&path, &["show", ":tracked"], None), "before");
+    assert_eq!(fs::read_to_string(&env).unwrap(), "before env");
+
+    worktree::recover_restore(&path, &agent, &journal).unwrap();
+    assert_eq!(
+        fs::read_to_string(&tracked).unwrap(),
+        "target working files"
+    );
+    assert_eq!(fs::read_to_string(&env).unwrap(), "target env");
+    assert_eq!(git(&path, &["show", ":tracked"], None), "target index");
+
+    fs::write(&tracked, "edit after index install").unwrap();
+    worktree::recover_restore(&path, &agent, &journal).unwrap();
+    assert_eq!(
+        fs::read_to_string(&tracked).unwrap(),
+        "edit after index install"
+    );
+    assert_eq!(
+        git(
+            &path,
+            &["for-each-ref", "--format=%(refname)", "refs/vivarium/"],
+            None
+        )
+        .lines()
+        .count(),
+        2
+    );
+}
+
+#[test]
 fn restore_refuses_to_overwrite_an_unselected_file_and_keeps_autosnapshot() {
     let repo = Repo::new();
     let root = &repo.0;

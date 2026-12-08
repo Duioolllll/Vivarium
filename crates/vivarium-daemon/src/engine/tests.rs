@@ -29,6 +29,7 @@ struct FakeState {
     fail_after_launch: bool,
     fail_before_spawn: bool,
     fail_restore: bool,
+    restores: usize,
     verified: usize,
     registered: usize,
     terminated: usize,
@@ -373,13 +374,25 @@ impl Backend for FakePlatform {
         _: u64,
         _: &[String],
         registration: &dyn CheckpointRegistration,
+        prepare: impl FnOnce(&RestorePlan) -> Result<()>,
     ) -> Result<u64> {
         let saved = registration.prepare(2, "fixture")?;
         registration.complete(saved)?;
         if self.0.lock().unwrap().fail_restore {
             bail!("fixture blocked the restore after its snapshot");
         }
+        prepare(&RestorePlan {
+            saved,
+            before: "before".into(),
+            after: "after".into(),
+        })?;
+        self.0.lock().unwrap().restores += 1;
         Ok(saved)
+    }
+    fn recover_restore(&self, _: &Path, _: &AgentId, _: &RestorePlan) -> Result<()> {
+        // In this fixture the staged index was already installed.
+        assert_eq!(self.0.lock().unwrap().restores, 1);
+        Ok(())
     }
     fn attach(&self, _: &OwnershipRecord, _: &str) -> Command {
         Command::new("true")
@@ -2692,6 +2705,62 @@ fn repeated_restore_request_reuses_the_saved_checkpoint_after_restart() {
     backend.0.lock().unwrap().fail_restore = true;
     let mut engine = Engine::new(backend, paths).unwrap();
     assert_eq!(call(&mut engine, 2, "restore", params), json!({"saved":2}));
+}
+
+#[test]
+fn restart_finishes_a_restore_whose_worker_applied_it_before_receipt_commit() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+    let mut agent = row(dir.path());
+    agent.ownership = None;
+    agent.state = AgentState::Done;
+    engine.put(agent.clone(), None).unwrap();
+    engine.store.snapshot(&agent.id, 1, &timestamp()).unwrap();
+
+    let request_id = "restore-interrupted";
+    // Run exactly the worker's portion and drop the scheduler before it can
+    // commit the state event and RPC result.
+    backend
+        .restore(
+            dir.path(),
+            &agent.id,
+            1,
+            &[],
+            &engine.store.checkpoint_registration(&agent.id),
+            |plan| {
+                engine
+                    .store
+                    .prepare_restore(&agent.id, Some(request_id), 1, plan)
+            },
+        )
+        .unwrap();
+    assert!(engine.store.events(0).unwrap().is_empty());
+    assert!(engine.store.pending_restore(&agent.id).unwrap().is_some());
+    drop(engine);
+
+    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+    let params = json!({"id":agent.id, "cp":1, "request_id":request_id});
+    for _ in 0..2 {
+        assert_eq!(
+            call(&mut engine, 1, "restore", params.clone()),
+            json!({"saved":2})
+        );
+    }
+    assert!(request(
+        &mut engine,
+        "restore",
+        json!({"id":agent.id, "cp":2, "request_id":request_id})
+    )
+    .is_err());
+    assert_eq!(backend.0.lock().unwrap().restores, 1);
+    assert!(engine.store.pending_restore(&agent.id).unwrap().is_none());
+    assert!(!engine.store.has_snapshot(&agent.id, 3).unwrap());
+    let events = engine.store.events(0).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1.reason.as_deref(), Some("checkpoint_restored"));
 }
 
 #[test]

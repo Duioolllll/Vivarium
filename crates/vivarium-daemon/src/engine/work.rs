@@ -1647,6 +1647,7 @@ fn validate_request_id(request_id: Option<&str>) -> Result<(), RpcError> {
 }
 
 pub(super) fn work_error(err: &anyhow::Error) -> RpcError {
+    use std::io::Write as _;
     if let Some(error) = err.downcast_ref::<RpcError>() {
         error.clone()
     } else if err.is::<Busy>() {
@@ -1654,7 +1655,8 @@ pub(super) fn work_error(err: &anyhow::Error) -> RpcError {
     } else {
         // Callers only see the outer context; inner errors can name private
         // runtime state. Keep the cause chain in the daemon's own log.
-        eprintln!("vivarium: {err:#}");
+        // Best effort: a failing stderr must never panic the scheduler thread.
+        let _ = writeln!(std::io::stderr(), "vivarium: {err:#}");
         RpcError::domain(err.to_string())
     }
 }

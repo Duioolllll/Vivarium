@@ -195,18 +195,27 @@ fn shim_dir(root: &Path, agent: &AgentId) -> Result<PathBuf> {
     Ok(root.join("shims").join(name))
 }
 
-pub(crate) fn remove_shims(root: &Path, agent: &AgentId) -> Result<()> {
+pub(crate) const RETIRED_SHIMS: &str = "retired-shims";
+
+/// Remove the active shim path before a later launch can reuse it. A worker
+/// deletes retired directories without walking the active shim tree.
+pub(crate) fn retire_shims(root: &Path, agent: &AgentId) -> Result<bool> {
     let dir = shim_dir(root, agent)?;
     let parent = root.join("shims");
     match fs::symlink_metadata(&parent) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => bail!("expected a directory at {}", parent.display()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.into()),
     }
-    match fs::remove_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    let retired = root.join(RETIRED_SHIMS);
+    private_dir(&retired)?;
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce).map_err(|_| anyhow!("cannot retire the shim directory"))?;
+    let target = retired.join(format!("{:032x}", u128::from_le_bytes(nonce)));
+    match fs::rename(dir, target) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err.into()),
     }
 }

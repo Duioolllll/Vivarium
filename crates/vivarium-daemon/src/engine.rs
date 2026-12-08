@@ -3,7 +3,7 @@ mod enforce;
 mod gating;
 mod work;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc};
@@ -25,10 +25,12 @@ use vivarium_core::{
     OwnershipRecord, Platform, Priority,
 };
 
-use crate::integration::{executable, load_config, prepare_command, remove_shims, Paths};
+use crate::integration::{
+    executable, load_config, prepare_command, retire_shims, Paths, RETIRED_SHIMS,
+};
 use crate::rpc::{Message, Reply, RpcError, Socket};
 use crate::store::{Agent, StopIntent, Store, Throttle};
-use work::{Flight, Workers};
+use work::{skip_busy, Busy, Flight, Workers};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const TERM_GRACE: Duration = Duration::from_secs(2);
@@ -166,6 +168,16 @@ struct Engine<B> {
     workers: Workers<B>,
     flights: HashMap<AgentId, Flight>,
     generations: HashMap<AgentId, u64>,
+    orphaned_starts: HashMap<AgentId, u8>,
+    monitor_cursor: Option<AgentId>,
+    deferred_stops: HashMap<AgentId, Vec<work::Responder>>,
+    deferred_control: BTreeMap<u64, work::Task<B>>,
+    detached_evictions: HashMap<AgentId, u64>,
+    checkpoint_holds: HashSet<AgentId>,
+    allow_eviction_without_checkpoint: bool,
+    memory_critical: bool,
+    shims_dirty: bool,
+    shims_cleanup_active: bool,
     paths: Paths,
     store: Store,
     agents: BTreeMap<AgentId, Agent>,
@@ -173,6 +185,7 @@ struct Engine<B> {
     gate: BuildGate,
     tickets: HashMap<u64, gating::Ticket>,
     builds: BTreeMap<PathBuf, crate::store::Build>,
+    build_cleanups: HashSet<PathBuf>,
     docker: crate::docker::Tracker,
     pressure: PressureController,
     pressure_label: Option<String>,
@@ -188,6 +201,8 @@ struct Engine<B> {
     memory_blocked: Arc<std::sync::atomic::AtomicBool>,
     start: Instant,
     caps: Capabilities,
+    tools_available: [bool; 2],
+    last_slow_step: Option<Duration>,
 }
 
 fn timestamp() -> String {
@@ -259,7 +274,19 @@ impl<B: Backend> Engine<B> {
             workers: Workers::new(backend.clone(), config.scheduler.workers)?,
             flights: HashMap::new(),
             generations: HashMap::new(),
+            orphaned_starts: HashMap::new(),
+            monitor_cursor: None,
+            deferred_stops: HashMap::new(),
+            deferred_control: BTreeMap::new(),
+            detached_evictions: HashMap::new(),
+            checkpoint_holds: HashSet::new(),
+            allow_eviction_without_checkpoint: config.allow_eviction_without_checkpoint,
+            memory_critical: false,
+            shims_dirty: true,
+            shims_cleanup_active: false,
             caps: backend.platform().capabilities(),
+            tools_available: [executable("tmux".as_ref()), executable("git".as_ref())],
+            last_slow_step: None,
             backend,
             paths,
             store,
@@ -270,6 +297,7 @@ impl<B: Backend> Engine<B> {
             agents: BTreeMap::new(),
             tickets: HashMap::new(),
             builds: BTreeMap::new(),
+            build_cleanups: HashSet::new(),
             metrics: HashMap::new(),
             observations: HashMap::new(),
             monitored: HashMap::new(),
@@ -298,14 +326,17 @@ impl<B: Backend> Engine<B> {
             }
             if agent.ownership.is_some() {
                 self.admission.recover(job(agent), Metric::Unavailable)?;
+                if agent.reason.as_deref() == Some("eviction_checkpoint_failed") {
+                    self.checkpoint_holds.insert(agent.id.clone());
+                }
             }
             self.agents.insert(agent.id.clone(), agent.clone());
         }
         for agent in agents.iter().filter(|agent| agent.ownership.is_some()) {
             if agent.stop_intent.is_some() {
-                self.start_stop(agent.clone())?;
+                self.queue_stop(agent.clone(), &mut Vec::new())?;
             } else {
-                self.start_monitor(agent.clone())?;
+                self.start_monitor(agent.clone()).or_else(skip_busy)?;
             }
         }
         for mut agent in agents.into_iter().filter(|a| a.ownership.is_none()) {
@@ -337,21 +368,10 @@ impl<B: Backend> Engine<B> {
                 .values()
                 .map(|agent| self.view(agent))
                 .collect::<Vec<_>>()),
-            "attach" => {
-                let Attach { id, tty, term } = parse(params)?;
-                return self.attach(&id, tty, &term).map_err(public_error);
-            }
-            "event" => {
-                let Hook { id, kind } = parse(params)?;
-                self.hook(&id, &kind).map_err(public_error)?;
-                json!({"ok":true})
-            }
             "events.follow" => {
                 let Follow { after } = parse(params)?;
                 return Ok(Reply::Follow(after.max(0)));
             }
-            "gate.acquire" => self.acquire(client, parse(params)?).map_err(public_error)?,
-            "gate.poll" => self.poll_gate(client).map_err(public_error)?,
             "gate.started" => {
                 self.start_build(client, parse(params)?)
                     .map_err(public_error)?;
@@ -368,8 +388,8 @@ impl<B: Backend> Engine<B> {
                 "degraded_agents": self.control_status.iter()
                     .filter(|(_, status)| **status == enforce::ControlStatus::Degraded)
                     .map(|(id, _)| id).collect::<Vec<_>>(),
-                "tmux": executable("tmux".as_ref()),
-                "git": executable("git".as_ref()),
+                "tmux": self.tools_available[0],
+                "git": self.tools_available[1],
                 "control": if self.caps.delegated_memory { "cgroup-v2" } else { "process-group" },
             }),
             _ => return Err(RpcError::new(-32601, "Method not found")),
@@ -428,7 +448,7 @@ impl<B: Backend> Engine<B> {
         }
         let id = agent.id.clone();
         self.put(agent, Some(event))?;
-        if ended && remove_shims(&self.paths.runtime, &id).is_err() {
+        if ended && self.retire_agent_shims(&id).is_err() {
             eprintln!("vivarium: cannot remove PATH shims for {id}");
         }
         Ok(())
@@ -447,6 +467,7 @@ impl<B: Backend> Engine<B> {
     }
 
     fn run(&mut self, run: Run, repo: PathBuf, config: Config) -> Result<AgentView> {
+        anyhow::ensure!(self.workers.lifecycle_available(), Busy);
         if !config.agents.contains_key(&run.agent) {
             bail!("specify a supported agent");
         }
@@ -538,15 +559,13 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    fn verify<'a>(&self, agent: &'a Agent) -> Result<&'a OwnershipRecord> {
-        let record = agent.ownership.as_ref().context("agent is not running")?;
-        self.backend
-            .verify(record)
-            .context("cannot verify agent ownership")?;
-        self.backend
-            .register(record)
-            .context("cannot register agent ownership")?;
-        Ok(record)
+    fn check_current_ownership(&self, record: &OwnershipRecord) -> Result<Agent> {
+        let agent = self.get(&record.agent)?;
+        anyhow::ensure!(
+            agent.ownership.as_ref() == Some(record),
+            "agent changed during background work"
+        );
+        Ok(agent)
     }
 
     fn complete_stop(&mut self, mut agent: Agent) -> Result<()> {
@@ -559,6 +578,7 @@ impl<B: Backend> Engine<B> {
         self.observations.remove(&id);
         self.forget_controls(&id);
         self.stop_retry.remove(&id);
+        self.checkpoint_holds.remove(&id);
         if intent.state == AgentState::Evicted {
             self.admission.evict(&id);
         } else {
@@ -598,6 +618,7 @@ impl<B: Backend> Engine<B> {
             self.change(agent, state, reason, None)?;
             self.admission.finish(&id);
             self.forget_controls(&id);
+            self.checkpoint_holds.remove(&id);
             self.metrics.remove(&id);
             self.observations.remove(&id);
         } else if agent.reason.as_deref() != Some("ownership_unverified") {
@@ -618,6 +639,7 @@ impl<B: Backend> Engine<B> {
             bail!("cannot resume: a run record still exists");
         }
         if !agent.state.treatment().requires_admission {
+            anyhow::ensure!(self.workers.lifecycle_available(), Busy);
             self.next_generation(id);
             agent.stop_intent = None;
             self.change(agent.clone(), AgentState::Queued, "user_resume", None)?;
@@ -626,7 +648,7 @@ impl<B: Backend> Engine<B> {
         Ok(self.view(&self.get(id)?))
     }
 
-    fn attach(&self, id: &AgentId, tty: PathBuf, term: &str) -> Result<Reply> {
+    fn attach_target(&self, id: &AgentId, tty: &Path, term: &str) -> Result<OwnershipRecord> {
         let valid_terminal = tty.parent() == Some(Path::new("/dev/pts"))
             && tty
                 .file_name()
@@ -635,30 +657,24 @@ impl<B: Backend> Engine<B> {
         if !valid_terminal || term.is_empty() || term.len() > 128 {
             bail!("run attach from a valid terminal");
         }
-        let agent = self.get(id)?;
-        let record = self.verify(&agent)?;
-        Ok(Reply::Attach(
-            Box::new(self.backend.attach(record, term)),
-            tty,
-        ))
+        self.get(id)?.ownership.context("agent is not running")
     }
 
-    fn hook(&mut self, id: &AgentId, kind: &str) -> Result<()> {
-        let agent = self.get(id)?;
+    fn hook(&mut self, record: &OwnershipRecord, kind: &str) -> Result<()> {
+        let agent = self.check_current_ownership(record)?;
         let (state, reason) = match kind {
             "agent-turn-complete" | "stop" | "idle" => (AgentState::Idle, "agent_turn_complete"),
             "waiting-input" | "notification" => (AgentState::WaitingInput, "agent_waiting_input"),
             "running" => (AgentState::Running, "agent_running"),
             _ => bail!("unsupported agent event"),
         };
-        self.verify(&agent)?;
         if agent.stop_intent.is_none()
             && agent.state.treatment().has_live_scope
             && agent.state != AgentState::Throttled
             && agent.state.can_transition_to(state)
         {
             self.change(agent, state, reason, None)?;
-            self.trust_hook(id);
+            self.trust_hook(&record.agent);
         }
         Ok(())
     }
@@ -717,7 +733,7 @@ pub(crate) fn repository(cwd: &Path) -> Result<PathBuf> {
 
 fn public_error(err: anyhow::Error) -> RpcError {
     // Return only our caller-facing context. Platform errors can contain private identities.
-    RpcError::domain(err.to_string())
+    work::work_error(&err)
 }
 
 #[cfg(test)]

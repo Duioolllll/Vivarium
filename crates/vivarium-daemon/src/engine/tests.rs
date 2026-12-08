@@ -25,6 +25,9 @@ struct FakeState {
     terminated: usize,
     limits: Vec<Limits>,
     snapshots: usize,
+    fail_snapshot: bool,
+    block_snapshot: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    block_verify: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     pressure_full: bool,
     available: Option<u64>,
     cgroup_limit: Option<CgroupMemoryLimit>,
@@ -132,10 +135,6 @@ impl Platform for FakePlatform {
     }
     fn freeze_children(&self, _: &AgentId, frozen: bool) -> Result<(), PlatformError> {
         let mut state = self.0.lock().unwrap();
-        assert!(
-            !frozen || !state.pressure_full,
-            "memory pressure must not freeze tasks"
-        );
         if !frozen && state.fail_thaw {
             return Err(PlatformError::Other("fixture could not thaw".into()));
         }
@@ -196,7 +195,14 @@ impl Backend for FakePlatform {
     fn verify(&self, _: &OwnershipRecord) -> Result<()> {
         let mut state = self.0.lock().unwrap();
         state.verified += 1;
-        if !state.owned {
+        let owned = state.owned;
+        let block = state.block_verify.take();
+        drop(state);
+        if let Some((started, release)) = block {
+            started.send(())?;
+            release.recv_timeout(Duration::from_secs(1))?;
+        }
+        if !owned {
             bail!("private-session private-pid");
         }
         Ok(())
@@ -232,7 +238,18 @@ impl Backend for FakePlatform {
         let mut state = self.0.lock().unwrap();
         assert!(state.owned);
         state.snapshots += 1;
-        Ok(state.snapshots as u64)
+        let (checkpoint, fail, block) = (
+            state.snapshots as u64,
+            state.fail_snapshot,
+            state.block_snapshot.take(),
+        );
+        drop(state);
+        if let Some((started, release)) = block {
+            started.send(())?;
+            release.recv_timeout(Duration::from_secs(1))?;
+        }
+        anyhow::ensure!(!fail, "fixture could not create a checkpoint");
+        Ok(checkpoint)
     }
     fn restore(
         &self,
@@ -271,7 +288,7 @@ fn state_reply(engine: &mut Engine<FakePlatform>, method: &str, id: &AgentId) ->
     serde_json::from_value(value["state"].clone()).unwrap()
 }
 
-fn paths(dir: &TempDir) -> Paths {
+pub(super) fn paths(dir: &TempDir) -> Paths {
     Paths {
         socket: dir.path().join("vivarium.sock"),
         state: dir.path().join("db"),
@@ -281,10 +298,27 @@ fn paths(dir: &TempDir) -> Paths {
 }
 
 fn call(engine: &mut Engine<FakePlatform>, client: u64, method: &str, params: Value) -> Value {
-    let Reply::Value(value) = engine.handle(client, method, params).unwrap() else {
+    let Reply::Value(value) = call_rpc(engine, client, method, params).unwrap() else {
         panic!("expected a gate response");
     };
     value
+}
+
+fn call_rpc(
+    engine: &mut Engine<FakePlatform>,
+    client: u64,
+    method: &str,
+    params: Value,
+) -> Result<Reply, RpcError> {
+    let (reply, result) = mpsc::channel();
+    engine.dispatch(client, method, params, reply);
+    loop {
+        match result.try_recv() {
+            Ok(response) => return response,
+            Err(mpsc::TryRecvError::Empty) => engine.await_completion(),
+            Err(mpsc::TryRecvError::Disconnected) => panic!("response was dropped"),
+        }
+    }
 }
 
 fn record(id: &str, worktree: &Path) -> OwnershipRecord {
@@ -300,7 +334,7 @@ fn record(id: &str, worktree: &Path) -> OwnershipRecord {
     }
 }
 
-fn row(dir: &Path) -> Agent {
+pub(super) fn row(dir: &Path) -> Agent {
     Agent {
         id: AgentId("a3f2".into()),
         provider: "codex".into(),
@@ -432,16 +466,15 @@ fn gate_timeout_preserves_order_and_never_grants_without_memory() {
     platform.0.lock().unwrap().available = Some(0);
     let mut engine = Engine::new(platform.clone(), paths).unwrap();
     let acquire = |engine: &mut Engine<FakePlatform>, client, argv: &[&str]| {
-        let Reply::Value(reply) = engine
-            .handle(
-                client,
-                "gate.acquire",
-                json!({
-                    "class":"build","argv":argv,"cwd":dir.path()
-                }),
-            )
-            .unwrap()
-        else {
+        let Reply::Value(reply) = call_rpc(
+            engine,
+            client,
+            "gate.acquire",
+            json!({
+                "class":"build","argv":argv,"cwd":dir.path()
+            }),
+        )
+        .unwrap() else {
             panic!()
         };
         reply
@@ -461,13 +494,13 @@ fn gate_timeout_preserves_order_and_never_grants_without_memory() {
         acquire(&mut engine, 3, &["cargo", "test"]),
         json!({"status":"granted"})
     );
-    assert!(engine
-        .handle(
-            2,
-            "gate.acquire",
-            json!({"class":"build","argv":["cargo","test"],"cwd":dir.path()})
-        )
-        .is_err());
+    assert!(call_rpc(
+        &mut engine,
+        2,
+        "gate.acquire",
+        json!({"class":"build","argv":["cargo","test"],"cwd":dir.path()})
+    )
+    .is_err());
     engine.disconnect(3);
     assert_eq!(
         acquire(&mut engine, 4, &["cargo", "test"]),
@@ -505,7 +538,7 @@ fn delegated_gate_returns_token_and_recovers_lingering_memory() {
     );
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        engine.drain_work();
+        engine.drain_work(engine.start.elapsed());
         let polled = call(&mut engine, 1, "gate.poll", json!({}));
         if polled["status"] == "granted" {
             assert_eq!(polled["build"]["inode"], 12);
@@ -541,6 +574,7 @@ fn delegated_gate_returns_token_and_recovers_lingering_memory() {
     engine.disconnect(3);
     backend.0.lock().unwrap().build_populated = Some(false);
     engine.update_gate_tracking();
+    engine.await_work();
     assert_eq!(engine.lingering_builds(&agent.id).0, 0);
     let events = engine.store.events(0).unwrap();
     assert!(events
@@ -718,6 +752,184 @@ fn memory_pressure_snapshots_evicts_and_restores_through_rpc() {
     assert!(engine.store.has_snapshot(&agent.id, 2).unwrap());
     request(&mut engine, "stop", json!({"id":agent.id})).unwrap();
     assert!(engine.admission.queue_position(&agent.id).is_none());
+}
+
+fn eviction_fixture(
+    dir: &TempDir,
+    allow_uncheckpointed: bool,
+) -> (Engine<FakePlatform>, FakePlatform, AgentId) {
+    let paths = paths(dir);
+    paths.prepare().unwrap();
+    if allow_uncheckpointed {
+        std::fs::write(&paths.config, "allow_eviction_without_checkpoint=true\n").unwrap();
+    }
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().owned = true;
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let agent = row(dir.path());
+    engine
+        .admission
+        .recover(job(&agent), Metric::Unavailable)
+        .unwrap();
+    engine.put(agent.clone(), None).unwrap();
+    (engine, backend, agent.id)
+}
+
+fn block_snapshot(backend: &FakePlatform) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (started, entered) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    backend.0.lock().unwrap().block_snapshot = Some((started, blocked));
+    (entered, release)
+}
+
+#[test]
+fn stop_preempts_a_blocked_eviction_and_ignores_its_late_checkpoint() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, backend, id) = eviction_fixture(&dir, false);
+    let (entered, release) = block_snapshot(&backend);
+    engine.start_eviction(&id).unwrap();
+    entered.recv_timeout(Duration::from_secs(1)).unwrap();
+    let (reply, stopped) = mpsc::channel();
+    engine.dispatch(1, "stop", json!({"id": id}), reply);
+    let requested_at = engine.start.elapsed();
+    engine.drain_work(work::STOP_PREEMPT - Duration::from_millis(1));
+    assert!(stopped.try_recv().is_err());
+    engine.drain_work(requested_at + work::STOP_PREEMPT);
+    while engine.flights.contains_key(&id) {
+        engine.await_completion();
+    }
+    assert!(matches!(stopped.try_recv(), Ok(Ok(Reply::Value(value))) if value["state"] == "Done"));
+    assert_eq!(backend.0.lock().unwrap().terminated, 1);
+    assert!(engine.detached_evictions.contains_key(&id));
+    release.send(()).unwrap();
+    engine.await_work();
+    assert_eq!(engine.get(&id).unwrap().state, AgentState::Done);
+    assert!(!engine.store.has_snapshot(&id, 1).unwrap());
+    assert!(!engine.detached_evictions.contains_key(&id));
+}
+
+#[test]
+fn eviction_checkpoint_failure_freezes_and_retries_by_default() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, backend, id) = eviction_fixture(&dir, false);
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.pressure_full = true;
+        state.fail_snapshot = true;
+    }
+    engine.start_monitor(engine.get(&id).unwrap()).unwrap();
+    engine.await_work();
+    for tick in [0, 2, 4] {
+        engine.start = Instant::now() - Duration::from_secs(tick);
+        engine.tick().unwrap();
+        engine.await_work();
+    }
+    let agent = engine.get(&id).unwrap();
+    assert_eq!(agent.state, AgentState::Throttled);
+    assert_eq!(agent.reason.as_deref(), Some("eviction_checkpoint_failed"));
+    assert!(agent.stop_intent.is_none());
+    assert!(engine.admission.is_blocked());
+    {
+        let mut state = backend.0.lock().unwrap();
+        assert!(state.frozen);
+        assert_eq!(state.terminated, 0);
+        assert_eq!(state.snapshots, 1);
+        state.fail_snapshot = false;
+    }
+    engine.start = Instant::now() - Duration::from_secs(8);
+    engine.tick().unwrap();
+    engine.await_work();
+    assert_eq!(engine.get(&id).unwrap().state, AgentState::Evicted);
+    assert!(engine.store.has_snapshot(&id, 2).unwrap());
+}
+
+#[test]
+fn eviction_snapshot_deadline_requires_critical_pressure_and_opt_in() {
+    for (critical, allow) in [(true, false), (false, true), (true, true)] {
+        let dir = TempDir::new().unwrap();
+        let (mut engine, backend, id) = eviction_fixture(&dir, allow);
+        backend.0.lock().unwrap().pressure_full = critical;
+        engine.tick().unwrap();
+        engine.await_work();
+        let (entered, release) = block_snapshot(&backend);
+        engine.start_eviction(&id).unwrap();
+        let submitted_at = engine.start.elapsed();
+        entered.recv_timeout(Duration::from_secs(1)).unwrap();
+        engine.drain_work(work::EVICT_SNAPSHOT_DEADLINE - Duration::from_millis(1));
+        assert!(!engine.detached_evictions.contains_key(&id));
+        engine.drain_work(submitted_at + work::EVICT_SNAPSHOT_DEADLINE);
+        while engine.flights.contains_key(&id) {
+            engine.await_completion();
+        }
+        let agent = engine.get(&id).unwrap();
+        if critical && allow {
+            assert_eq!(agent.state, AgentState::Evicted);
+            assert_eq!(
+                agent.reason.as_deref(),
+                Some("memory_emergency_no_checkpoint")
+            );
+            let events = engine.store.events(0).unwrap();
+            assert!(events.iter().any(|(_, event)| {
+                event.reason.as_deref() == Some("memory_emergency_no_checkpoint")
+                    && event.snapshot.is_none()
+            }));
+        } else {
+            assert!(agent.ownership.is_some());
+            assert!(agent.stop_intent.is_none());
+            assert_eq!(agent.state, AgentState::Throttled);
+            assert_eq!(agent.reason.as_deref(), Some("eviction_checkpoint_failed"));
+            assert!(backend.0.lock().unwrap().frozen);
+        }
+        release.send(()).unwrap();
+        engine.await_work();
+        assert!(!engine.store.has_snapshot(&id, 1).unwrap());
+    }
+}
+
+#[test]
+fn opted_in_critical_eviction_can_stop_after_a_snapshot_error() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, backend, id) = eviction_fixture(&dir, true);
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.pressure_full = true;
+        state.fail_snapshot = true;
+    }
+    engine.tick().unwrap();
+    engine.await_work();
+    engine.start_eviction(&id).unwrap();
+    engine.await_work();
+    let agent = engine.get(&id).unwrap();
+    assert_eq!(agent.state, AgentState::Evicted);
+    assert_eq!(
+        agent.reason.as_deref(),
+        Some("memory_emergency_no_checkpoint")
+    );
+    assert_eq!(backend.0.lock().unwrap().terminated, 1);
+    assert!(!engine.store.has_snapshot(&id, 1).unwrap());
+}
+
+#[test]
+fn doctor_responds_while_an_attach_ownership_check_is_blocked() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, backend, id) = eviction_fixture(&dir, false);
+    let (started, entered) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    backend.0.lock().unwrap().block_verify = Some((started, blocked));
+    let (reply, attach) = mpsc::channel();
+    engine.dispatch(
+        1,
+        "attach",
+        json!({"id":id,"tty":"/dev/pts/1","term":"xterm"}),
+        reply,
+    );
+    entered.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(matches!(attach.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    let doctor = call(&mut engine, 2, "doctor", json!({}));
+    assert_eq!(doctor["git"], engine.tools_available[1]);
+    release.send(()).unwrap();
+    engine.await_work();
+    assert!(matches!(attach.try_recv(), Ok(Ok(Reply::Attach(_, _)))));
 }
 
 #[test]
@@ -1017,6 +1229,8 @@ fn stopped_agents_remove_shims_and_can_resume() {
     );
     assert!(!owned.exists());
     assert!(other.is_dir());
+    let retired = paths.runtime.join(RETIRED_SHIMS);
+    assert!(std::fs::read_dir(retired).unwrap().next().is_none());
     assert_eq!(
         state_reply(&mut engine, "resume", &agent.id),
         AgentState::Running
@@ -1104,13 +1318,13 @@ fn gate_ignores_a_stopped_agents_worktree() {
     agent.ownership = None;
     agent.state = AgentState::Done;
     engine.put(agent, None).unwrap();
-    let reply = engine
-        .handle(
-            1,
-            "gate.acquire",
-            json!({"class":"build","argv":["cargo", "test"],"cwd":dir.path()}),
-        )
-        .unwrap();
+    let reply = call_rpc(
+        &mut engine,
+        1,
+        "gate.acquire",
+        json!({"class":"build","argv":["cargo", "test"],"cwd":dir.path()}),
+    )
+    .unwrap();
     assert!(matches!(reply, Reply::Value(value) if value["status"] == "granted"));
     assert!(engine.tickets[&1].agent.is_none());
 }

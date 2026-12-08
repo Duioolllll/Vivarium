@@ -26,6 +26,7 @@ vivarium top                           # who is running, how much they use, why 
 
 - **No agent changes.** No MCP server, no prompt instructions, no wrapper scripts to remember. Vivarium launches the agent and controls its whole process tree.
 - **Your desktop stays usable.** New agents and heavy builds wait for memory instead of piling on. Interactive sessions always go first.
+- **Everything that uses memory is counted.** Agents, their builds (including processes a build leaves behind) and Docker containers they start all go into the same memory budget, so nothing is counted twice or forgotten.
 - **Nothing is lost when something has to stop.** Before an agent is stopped for memory, its worktree is snapshotted. It goes back to the queue and resumes when there is room again.
 - **It only touches what it started.** A process is controlled only when three independent records agree it belongs to Vivarium. Everything else is left alone.
 - **Clean stops.** Stopping an agent leaves no stray processes behind, including ones that tried to detach.
@@ -142,7 +143,15 @@ History records cgroup peak memory and CPU time when available, together with th
 
 Memory pressure is never handled by pausing: a paused process keeps all its memory. Pausing is used only for CPU, and only on build and test processes, never on an agent that is streaming a model response.
 
-When eviction is needed, idle background agents go first, then the largest ones. Interactive sessions go last.
+When eviction is needed, idle background agents go first, then the largest ones. Interactive sessions go last. Docker memory is left out of this ranking, because stopping an agent does not stop its containers.
+
+Every control Vivarium applies is read back from the cgroup to confirm it took effect. A failed action is retried with backoff; if the target cgroup is gone the action is dropped, and if write access to the agent's cgroup is lost the agent is marked as degraded in `vivarium doctor`. When capping memory keeps failing, Vivarium moves on to eviction instead of retrying forever. Repeated failures are reported as one `enforcement_failed` event with a count.
+
+### Docker: counted, not controlled
+
+Containers belong to the Docker daemon, not to your agent, so Vivarium never limits or stops them. It does count them. Matched `docker run` and `docker compose run` commands are labelled with the agent and gate; for `docker compose up` and `start`, Vivarium picks up the containers that start in that project. The daemon follows Docker events, reconciled with `docker ps`, to track each container by ID, so detached runs and restart-policy restarts are covered. Each running container reserves its configured estimate minus its measured usage from `docker stats`, floored at zero, and the reservation is released when the container stops. Reservations survive a daemon restart.
+
+If Docker cannot be reached, a new Docker command keeps its gate reservation while it runs, and known container reservations are kept until Docker answers again.
 
 ### Snapshots: what comes back
 
@@ -180,6 +189,7 @@ Vivarium acts on a process only when its own database record, the tmux session m
 | State | Meaning |
 |---|---|
 | `Queued` | Waiting for memory |
+| `Starting` | Admitted; worktree and terminal are being prepared (memory is already reserved) |
 | `Running` | Working |
 | `Gated` | Waiting for a build slot |
 | `WaitingInput` | Needs you |
@@ -188,6 +198,8 @@ Vivarium acts on a process only when its own database record, the tmux session m
 | `Evicted` | Stopped for memory, snapshot saved, back in the queue |
 | `Error` | Exited with an error |
 | `Done` | Finished; worktree kept |
+
+A build that has exited but left processes running is shown next to its agent as a lingering build, with its measured memory, until those processes exit.
 
 ### Supported agents
 
@@ -253,15 +265,17 @@ vivarium events --follow
 {"ts":"2026-12-07T10:52:03+09:00","agent":"a3f2","type":"state","from":"Running","to":"Evicted","reason":"memory_psi_full","mem_mb":2140,"snapshot":"cp-1"}
 ```
 
+Event types include `state`, `build_lingering` and `enforcement_failed`.
+
+The socket only accepts connections from your own user. Ordinary requests and long-lived sessions (gate waits, `events --follow`, `attach`) have separate pools of 32 connections each, so a pile of waiting builds can never lock out `vivarium ls`. A client must send its first request within 5 seconds, ordinary connections close after 30 seconds idle, and request lines are capped at 128 KiB. When a pool is full the daemon answers `vivarium daemon is busy, retry`; the gate retries automatically within its wait limit.
+
 ## FAQ
 
 **Does it work on macOS or Windows?**
 Not yet. Linux and WSL2 today. macOS is planned with weaker enforcement, since it has no cgroups.
 
 **Does it control Docker containers?**
-Vivarium accounts for Docker in admission and leaves container management to Docker. Matched `docker run` and Compose `run` receive gate and agent labels when applicable. For matched Compose `up` and `start`, Vivarium looks for containers that began running in the project. The daemon observes Docker events and reconciles them with the container inventory. Per-container reservations survive daemon restart and contribute the configured estimate minus observed memory, floored at zero. Stopping a container releases its reservation, and a Docker restart policy can activate it again.
-
-When Docker discovery is unavailable, a new command keeps its gate reservation while it runs. Known container reservations are retained until Docker can be queried. If only the usage sample is unavailable, admission uses the container's configured estimate.
+No. It counts their memory in admission and leaves them to Docker. See [Docker: counted, not controlled](#docker-counted-not-controlled).
 
 **Will an agent fail when a build is told to wait?**
 The gate exits with 75 (`EX_TEMPFAIL`) and a message telling the agent to retry. Retrying keeps its place in line.
@@ -277,7 +291,7 @@ Yes. `vivarium top` and `vivarium ls` show the reason, and every state change is
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p vivarium-sys --test platform -- --ignored   # real cgroups; needs a systemd user session
+cargo test --workspace -- --ignored   # real cgroups, gate and Docker; needs a systemd user session
 ```
 
 The workspace has four crates: `vivarium-core` (scheduling logic, no I/O), `vivarium-sys` (Linux platform layer), `vivarium-daemon` (socket API, SQLite, scheduler loop) and `vivarium-cli` (the `vivarium` binary). The design document is in [`docs/design`](docs/design/vivarium-resource-scheduler.md) (Korean).
@@ -289,5 +303,7 @@ The workspace has four crates: `vivarium-core` (scheduling logic, no I/O), `viva
 - **Pre-release.** Vivarium is at v0.1 pre-release. Commands, configuration and the socket API may change before 1.0. Do not rely on it as the only safeguard for work you cannot afford to lose; commit your work as usual.
 - **Platform coverage.** Tested on WSL2 (kernel 6.18, tmux 3.6, systemd user session). Other Linux distributions are expected to work but have not been tested yet. On WSL2 the I/O controller is not delegated, so disk pressure is handled with fewer build slots only, and memory pressure on the Windows host side is not visible.
 - **Benchmarks pending.** Each control mechanism was measured on its own ([results](docs/spike-results/003-ownership-resource.md)), but the end-to-end benchmark (six agents on a 16GB machine, compared with other schedulers) has not been published yet. Treat performance claims as design goals until then.
-- **Known gaps.** Desktop notifications for `WaitingInput` are not implemented yet. Idle dev server detection is not implemented, so memory response goes from throttling straight to eviction.
+- **Known gaps.** Desktop notifications for `WaitingInput` are not implemented yet. Idle dev server detection is not implemented, so memory response goes from throttling straight to eviction. Docker tracking was tested with native Docker on WSL2 only; Docker Desktop and remote Docker endpoints are untested.
+- **Optional tuning is unvalidated.** Dynamic headroom (`dynamic_headroom`, `pressure_beta`) and estimate inflation (`estimate_quantile`, `estimate_gamma`) are off by default. Their coefficients have not been validated against real workloads yet.
+- **Reliability testing in progress.** Fault-injection and long-running stress tests are the next milestone before a v0.1 release.
 - **License.** The project is intended to be released under Apache-2.0. The final license has not been confirmed yet; until a `LICENSE` file is added, no license is granted.

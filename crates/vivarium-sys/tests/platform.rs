@@ -685,15 +685,21 @@ fn retries_incomplete_slot_and_keeps_proof_of_failed_spawn_in_fallback() {
 
 #[test]
 #[ignore = "requires a delegated memory cgroup, tmux and python3"]
-fn hard_limit_contains_oom() {
+fn hard_limit_kills_whole_workload_and_preserves_oom_evidence() {
     let fixture = Fixture::new();
     let platform = fixture.platform();
     assert!(platform.capabilities().delegated_memory);
     let root = fixture.root.display().to_string();
     let payload = r#"
 from pathlib import Path
-import sys, time
+import os, sys, time
 root = Path(sys.argv[1])
+for name in ('detached', 'build'):
+    if os.fork() == 0:
+        (root / name).write_text(str(os.getpid()))
+        time.sleep(30)
+        os._exit(0)
+(root / 'main').write_text(str(os.getpid()))
 (root / 'ready').touch()
 while not (root / 'allocate').exists():
     time.sleep(0.01)
@@ -711,29 +717,67 @@ payload[::4096] = b'x' * (len(payload) // 4096)
         .launch_agent(&fixture.agent, &fixture.root, &argv, None, &limits)
         .unwrap();
     let pane = Path::new(cgroup::MOUNT).join(record.cgroup.trim_start_matches('/'));
-    let group = pane.parent().unwrap().parent().unwrap();
+    let agent = pane.parent().unwrap();
+    let group = agent.parent().unwrap();
     let scope = group.parent().unwrap();
     let events = group.join("memory.events");
     eventually(|| fixture.root.join("ready").exists().then_some(()));
-    let baseline = fs::read_to_string(&events).unwrap();
-    assert!(baseline.lines().any(|line| line == "oom_kill 0"));
+    let main = eventually(|| proc_from_file(&fixture.root.join("main")));
+    let child = eventually(|| proc_from_file(&fixture.root.join("detached")));
+    let build = eventually(|| proc_from_file(&fixture.root.join("build")));
+    let supervisor = procfs::process(record.root_pid).unwrap().unwrap();
+    platform.register_ownership(record.clone()).unwrap();
+    let build_group = platform.prepare_build(&record, main.pid).unwrap().unwrap();
+    assert!(build_group.path.starts_with(group.join("builds")));
+    fs::write(
+        agent.join("tasks/children/cgroup.procs"),
+        child.pid.to_string(),
+    )
+    .unwrap();
+    fs::write(build_group.path.join("cgroup.procs"), build.pid.to_string()).unwrap();
+    let baseline = platform.memory_events(&record).unwrap();
+    assert_eq!(baseline.memory_max, Some(64 * MIB));
+    assert_eq!(baseline.oom_kill, 0);
+    assert_eq!(
+        fs::read_to_string(group.join("memory.oom.group"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    drop(platform);
+
     fs::write(fixture.root.join("allocate"), "").unwrap();
-    let started = Instant::now();
-    let mut oom_kills = 0;
     eventually(|| {
-        if let Ok(content) = fs::read_to_string(&events) {
-            oom_kills = content
-                .lines()
-                .find_map(|line| line.strip_prefix("oom_kill ")?.parse().ok())
-                .unwrap_or(oom_kills);
-        }
-        platform.agent_exited(&record).unwrap().then_some(())
+        [&main, &child, &build, &supervisor]
+            .into_iter()
+            .all(|process| !alive(process))
+            .then_some(())
     });
     assert!(!fixture.root.join("allocated").exists());
-    println!(
-        "64 MiB memory.max contained 128 MiB allocator within {:?}; observed oom_kill={oom_kills}",
-        started.elapsed()
+    assert!(
+        events.is_file(),
+        "tmux must retain the scope after group OOM"
     );
-    platform.release_exited(&record).unwrap();
+    eventually(|| {
+        let output = Command::new("tmux")
+            .args([
+                "-S",
+                &record.tmux_socket,
+                "list-panes",
+                "-F",
+                "#{pane_dead}",
+            ])
+            .output()
+            .unwrap();
+        (output.status.success() && output.stdout == b"1\n").then_some(())
+    });
+
+    let recovered = fixture.platform();
+    assert!(recovered.agent_exited(&record).unwrap());
+    recovered.release_exited(&record).unwrap();
     eventually(|| (!scope.exists() && !Path::new(&record.tmux_socket).exists()).then_some(()));
+    let end = recovered.memory_events(&record).unwrap();
+    assert_eq!(end.memory_max, baseline.memory_max);
+    assert!(end.oom_kill > baseline.oom_kill, "{end:?}");
+    assert!(end.oom_group_kill > baseline.oom_group_kill, "{end:?}");
 }

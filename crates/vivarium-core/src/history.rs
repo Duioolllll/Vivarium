@@ -55,7 +55,9 @@ pub enum SampleOutcome {
     Clean,
     Limited,
     Evicted,
+    OomKilled,
     #[default]
+    #[serde(other)]
     Unknown,
 }
 
@@ -68,11 +70,17 @@ impl SampleOutcome {
         end: Option<MemoryEvents>,
         peak: Option<u64>,
     ) -> Self {
+        if evicted {
+            return Self::Evicted;
+        }
         if !scoped {
             return Self::Unknown;
         }
-        if evicted {
-            return Self::Evicted;
+        let delta = start.zip(end);
+        if delta.is_some_and(|(start, end)| {
+            end.oom_kill > start.oom_kill || end.oom_group_kill > start.oom_group_kill
+        }) {
+            return Self::OomKilled;
         }
         let limit = end
             .and_then(|events| events.memory_max)
@@ -80,14 +88,15 @@ impl SampleOutcome {
         if peak.zip(limit).is_some_and(|(peak, limit)| peak >= limit) {
             return Self::Limited;
         }
-        if let Some((start, end)) = start.zip(end) {
-            if end.max > start.max || end.oom > start.oom || end.oom_kill > start.oom_kill {
+        if let Some((start, end)) = delta {
+            if end.max > start.max || end.oom > start.oom {
                 return Self::Limited;
             }
             if normal_exit
                 && end.max == start.max
                 && end.oom == start.oom
                 && end.oom_kill == start.oom_kill
+                && end.oom_group_kill == start.oom_group_kill
             {
                 return Self::Clean;
             }
@@ -100,6 +109,7 @@ impl SampleOutcome {
             Self::Clean => "clean",
             Self::Limited => "limited",
             Self::Evicted => "evicted",
+            Self::OomKilled => "oom_killed",
             Self::Unknown => "unknown",
         }
     }
@@ -109,6 +119,7 @@ impl SampleOutcome {
             "clean" => Self::Clean,
             "limited" => Self::Limited,
             "evicted" => Self::Evicted,
+            "oom_killed" => Self::OomKilled,
             _ => Self::Unknown,
         }
     }
@@ -146,7 +157,12 @@ pub fn active_bound(
     let mut clean_runs = 0;
     let mut clean_peak = 0;
     for sample in samples {
-        if sample.outcome == SampleOutcome::Limited {
+        // A limited or OOM-killed run gives only a lower bound on its true
+        // memory demand. Use the configured limit to grow the next estimate.
+        if matches!(
+            sample.outcome,
+            SampleOutcome::Limited | SampleOutcome::OomKilled
+        ) {
             clean_runs = 0;
             clean_peak = 0;
             if sample.later_launches >= config.limited_ttl_runs
@@ -272,6 +288,7 @@ mod tests {
             max: 2,
             oom: 3,
             oom_kill: 4,
+            oom_group_kill: 1,
             memory_max: Some(100),
         };
         for (scoped, evicted, normal, end, peak, expected) in [
@@ -298,17 +315,34 @@ mod tests {
                 false,
                 false,
                 Some(MemoryEvents {
+                    max: 3,
                     oom_kill: 5,
                     ..start
                 }),
+                Some(100),
+                OomKilled,
+            ),
+            (
+                true,
+                false,
+                true,
+                Some(MemoryEvents {
+                    oom_group_kill: 2,
+                    ..start
+                }),
                 None,
-                Limited,
+                OomKilled,
             ),
             (
                 true,
                 true,
                 false,
-                Some(MemoryEvents { max: 3, ..start }),
+                Some(MemoryEvents {
+                    max: 3,
+                    oom_kill: 5,
+                    oom_group_kill: 2,
+                    ..start
+                }),
                 Some(100),
                 Evicted,
             ),
@@ -322,7 +356,7 @@ mod tests {
                 Some(99),
                 Unknown,
             ),
-            (false, true, false, None, None, Unknown),
+            (false, true, false, None, None, Evicted),
         ] {
             assert_eq!(
                 SampleOutcome::classify(scoped, evicted, normal, Some(start), end, peak),

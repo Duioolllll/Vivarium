@@ -455,6 +455,7 @@ pub(super) fn row(dir: &Path) -> Agent {
         resource_sources: ResourceSources::default(),
         command: None,
         launch: None,
+        outcome: None,
         reason: None,
         throttle: Throttle::default(),
         stop_intent: None,
@@ -2056,6 +2057,7 @@ fn history_records_launch_and_exit_events_and_bounds_only_the_same_binary_and_ag
         SampleOutcome::Clean,
         SampleOutcome::Limited,
         SampleOutcome::Evicted,
+        SampleOutcome::OomKilled,
         SampleOutcome::Unknown,
     ] {
         let dir = TempDir::new().unwrap();
@@ -2076,6 +2078,7 @@ fn history_records_launch_and_exit_events_and_bounds_only_the_same_binary_and_ag
             max: 4,
             oom: 3,
             oom_kill: 2,
+            oom_group_kill: 1,
             memory_max: Some(limit),
         };
         let backend = FakePlatform::default();
@@ -2123,10 +2126,16 @@ fn history_records_launch_and_exit_events_and_bounds_only_the_same_binary_and_ag
                 let mut state = backend.0.lock().unwrap();
                 state.exited = true;
                 state.owned = false;
-                state.normal_exit = Some(expected != SampleOutcome::Limited);
+                state.normal_exit = Some(expected == SampleOutcome::Clean);
                 if expected == SampleOutcome::Limited {
                     state.memory_events = Some(MemoryEvents {
                         max: initial.max + 1,
+                        ..initial
+                    });
+                }
+                if expected == SampleOutcome::OomKilled {
+                    state.memory_events = Some(MemoryEvents {
+                        oom_group_kill: initial.oom_group_kill + 1,
                         ..initial
                     });
                 }
@@ -2144,6 +2153,11 @@ fn history_records_launch_and_exit_events_and_bounds_only_the_same_binary_and_ag
             .unwrap();
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].outcome, expected);
+        let finished = engine.store.agent(&launched.id).unwrap();
+        assert_eq!(engine.view(&finished).outcome, Some(expected));
+        if expected == SampleOutcome::OomKilled {
+            assert_eq!(finished.state, AgentState::Error);
+        }
         assert_eq!(
             engine.store.agent_peaks(&signature, &legacy).unwrap(),
             match expected {
@@ -2152,7 +2166,7 @@ fn history_records_launch_and_exit_events_and_bounds_only_the_same_binary_and_ag
             }
         );
 
-        if expected == SampleOutcome::Limited {
+        if matches!(expected, SampleOutcome::Limited | SampleOutcome::OomKilled) {
             let mut raised_max = run("codex");
             raised_max.memory_max_bytes = Some(6_000 * MB);
             let next = |run: &Run| {

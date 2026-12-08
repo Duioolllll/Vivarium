@@ -206,8 +206,8 @@ fn execute(action: Action) -> Result<i32> {
         Action::Ls => {
             let entries: Vec<AgentView> = client.call("ls", json!({}))?;
             println!(
-                "{:<12}  {:<12}  {:<12}  {:<12}  REASON",
-                "ID", "AGENT", "STATE", "PRIORITY"
+                "{:<12}  {:<12}  {:<12}  {:<12}  {:<12}  REASON",
+                "ID", "AGENT", "STATE", "PRIORITY", "OUTCOME"
             );
             for entry in &entries {
                 print_agent(entry);
@@ -308,12 +308,13 @@ fn lifecycle_call<T: serde::de::DeserializeOwned>(
 fn print_agent(agent: &AgentView) {
     let reason = agent_status(agent, agent.reason.as_deref().unwrap_or("—"));
     println!(
-        "{:<12}  {:<12}  {:<12}  {:<12}  {}",
+        "{:<12}  {:<12}  {:<12}  {:<12}  {:<12}  {}",
         agent.id.0,
         agent.agent,
         // Derived Debug ignores width, so format first and pad the string.
         format!("{:?}", agent.state),
         format!("{:?}", agent.priority),
+        agent.outcome.map_or("—", |outcome| outcome.as_str()),
         reason
     );
 }

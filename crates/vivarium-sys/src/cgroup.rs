@@ -18,6 +18,7 @@ use crate::{io_error, other, unavailable};
 
 pub const MOUNT: &str = "/sys/fs/cgroup";
 pub(crate) const VIVARIUM_SLICE: &str = "vivarium.slice";
+pub(crate) const MANAGER: &str = "manager";
 pub(crate) const WORKLOAD: &str = "workload";
 pub(crate) const AGENT: &str = "agent";
 pub(crate) const PANE: &str = "pane";
@@ -177,7 +178,7 @@ pub(crate) fn create_layout(
             "unexpected cgroup members before delegation: {members:?}"
         )));
     }
-    let manager = scope.join("manager");
+    let manager = scope.join(MANAGER);
     mkdir(&manager)?;
     move_process(&manager, server)?;
     move_process(&manager, pane)?;
@@ -215,6 +216,8 @@ pub(crate) fn create_layout(
         write(&group.join("cgroup.subtree_control"), "+pids", false)?;
     }
     write(&builds.join("cgroup.subtree_control"), "+memory", false)?;
+    // Keep the pane, both task branches and builds under one OOM kill group.
+    // The tmux server in the sibling manager cgroup retains the evidence.
     write(&group.join("memory.oom.group"), "1", false)?;
     if read(&group.join("memory.oom.group"))?.trim() != "1" {
         return Err(other("memory.oom.group read-back failed"));

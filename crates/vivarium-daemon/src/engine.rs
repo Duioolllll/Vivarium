@@ -148,6 +148,8 @@ pub struct AgentView {
     pub cpu_percent: Metric<f64>,
     pub processes: Metric<u64>,
     pub pressure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<SampleOutcome>,
     pub reason: Option<String>,
     pub gate_position: Option<usize>,
     #[serde(default)]
@@ -538,6 +540,7 @@ impl<B: Backend> Engine<B> {
         };
         agent.state = state;
         agent.reason = Some(reason.into());
+        agent.outcome = history.as_ref().map(|sample| sample.outcome);
         let ended = agent.ownership.is_none()
             && matches!(
                 state,
@@ -752,6 +755,7 @@ impl<B: Backend> Engine<B> {
             resource_sources: sources,
             command: Some(provider.clone()),
             launch: None,
+            outcome: None,
             reason: None,
             throttle: Throttle::default(),
             stop_intent: None,
@@ -881,7 +885,16 @@ impl<B: Backend> Engine<B> {
                 return self.complete_stop_with_usage(agent, end);
             }
             let id = agent.id.clone();
-            let (state, reason) = if matches!(exit_code, Metric::Value(code) if code != 0) {
+            let normal_exit = end
+                .normal_exit
+                .unwrap_or(matches!(exit_code, Metric::Value(0..=127)));
+            let history = self.finished_sample(&agent, end, normal_exit, false);
+            let (state, reason) = if history
+                .as_ref()
+                .is_some_and(|sample| sample.outcome == SampleOutcome::OomKilled)
+            {
+                (AgentState::Error, "memory_oom")
+            } else if matches!(exit_code, Metric::Value(code) if code != 0) {
                 (AgentState::Error, "session_exit_nonzero")
             } else if matches!(exit_code, Metric::Unavailable)
                 && (agent.state == AgentState::Error
@@ -894,10 +907,6 @@ impl<B: Backend> Engine<B> {
             } else {
                 (AgentState::Done, "session_ended")
             };
-            let normal_exit = end
-                .normal_exit
-                .unwrap_or(matches!(exit_code, Metric::Value(0..=127)));
-            let history = self.finished_sample(&agent, end, normal_exit, false);
             agent.ownership = None;
             self.change_with_history(agent, state, reason, None, history)?;
             self.admission.finish(&id);
@@ -1010,6 +1019,7 @@ impl<B: Backend> Engine<B> {
             cpu_percent: sample.map_or(Metric::Unavailable, |m| m.cpu_percent),
             processes: sample.map_or(Metric::Unavailable, |m| m.sample.pids),
             pressure: self.pressure_label.clone(),
+            outcome: agent.outcome,
             reason: agent.reason.clone(),
             lingering_build_count,
             lingering_build_memory_mb,

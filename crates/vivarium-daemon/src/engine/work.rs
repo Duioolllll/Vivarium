@@ -1988,7 +1988,7 @@ mod tests {
         assert!(engine.pending_history_ids.is_empty());
 
         let duplicate = FinishedSample {
-            outcome: SampleOutcome::Evicted,
+            outcome: SampleOutcome::OomKilled,
             peak: Some(900),
             ..sample
         };

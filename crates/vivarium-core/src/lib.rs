@@ -136,6 +136,8 @@ pub struct MemoryEvents {
     pub max: u64,
     pub oom: u64,
     pub oom_kill: u64,
+    #[serde(default)]
+    pub oom_group_kill: u64,
     pub memory_max: Option<u64>,
 }
 

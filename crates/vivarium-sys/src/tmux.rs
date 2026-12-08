@@ -28,9 +28,7 @@ pub(crate) const ENTRYPOINT: &str = "--vivarium-pane";
 pub(crate) const GO: &str = "launch.json";
 pub(crate) const STARTED: &str = "started.json";
 pub(crate) const EXITED: &str = "exited";
-/// Memory events of the workload cgroup, captured by the pane before it exits.
-/// systemd collects the empty scope right after, so a fast OOM kill would
-/// otherwise leave the daemon without evidence.
+/// Memory events captured before systemd collects the workload cgroup.
 pub(crate) const EXIT_MEMORY: &str = "exit-memory.json";
 pub(crate) const BOOTSTRAP_ERROR: &str = "bootstrap-error";
 pub(crate) const SPAWN_FAILED: &str = "spawn-failed";
@@ -219,6 +217,23 @@ pub(crate) fn configure_session(dir: &Path, session: &str) -> Result<(), Platfor
     Ok(())
 }
 
+pub(crate) fn retain_failed_pane(dir: &Path, session: &str) -> Result<(), PlatformError> {
+    // The server lives outside the OOM group. Keep it in the scope until the
+    // daemon can snapshot the counters, even if the daemon is restarted.
+    checked(
+        command(dir).args([
+            "set-option",
+            "-w",
+            "-t",
+            &format!("{session}:"),
+            "remain-on-exit",
+            "failed",
+        ]),
+        TMUX_TIMEOUT,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn set_path(dir: &Path, session: &str, path: &Path) -> Result<(), PlatformError> {
     checked(
         command(dir)
@@ -270,7 +285,7 @@ pub(crate) struct Launch {
     pub(crate) ticks: u64,
     pub(crate) group: String,
     pub(crate) workload: Option<(PathBuf, u64)>,
-    /// The cgroup that carries memory.max (parent of `workload`).
+    /// The cgroup that carries memory.max (parent of the agent branch).
     #[serde(default)]
     pub(crate) limit_group: Option<(PathBuf, u64)>,
     pub(crate) worktree: PathBuf,
@@ -340,18 +355,24 @@ fn supervise(dir: &Path) -> Result<(), PlatformError> {
     let status = reap(dir, child_pid)?;
     publish?;
     // Best effort and before EXITED: the daemon reads EXITED first.
-    let _ = record_exit_memory(dir);
+    if let Ok(Launch {
+        limit_group: Some((group, inode)),
+        ..
+    }) = crate::read_json(&dir.join(GO))
+    {
+        let _ = record_exit_memory(dir, &group, inode);
+    }
     crate::atomic_write(&dir.join(EXITED), status.to_string().as_bytes())?;
     Ok(())
 }
 
-fn record_exit_memory(dir: &Path) -> Result<(), PlatformError> {
-    let launch = crate::read_json::<Launch>(&dir.join(GO))?;
-    let Some((group, inode)) = &launch.limit_group else {
-        return Ok(());
-    };
+pub(crate) fn record_exit_memory(
+    dir: &Path,
+    group: &Path,
+    inode: u64,
+) -> Result<(), PlatformError> {
     // Keep the directory fd open while reading through its /proc path.
-    let group = cgroup::Dir::open(group, *inode)?;
+    let group = cgroup::Dir::open(group, inode)?;
     let path = group.path();
     crate::write_json(
         &dir.join(EXIT_MEMORY),

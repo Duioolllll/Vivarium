@@ -40,6 +40,8 @@ pub(crate) struct Agent {
     pub command: Option<AgentConfig>,
     #[serde(default)]
     pub launch: Option<AgentLaunch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<SampleOutcome>,
     pub reason: Option<String>,
     #[serde(default)]
     pub throttle: Throttle,
@@ -258,6 +260,11 @@ impl Store {
             "CREATE UNIQUE INDEX IF NOT EXISTS history_sample_id
              ON history (sample_id) WHERE sample_id IS NOT NULL;",
         )?;
+        // Version 1 adds oom_killed to the existing open TEXT domain and
+        // exposes the outcome in the agent JSON. Older records need no rewrite.
+        if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
+            db.pragma_update(None, "user_version", 1)?;
+        }
         Ok(Self(db))
     }
 
@@ -870,5 +877,109 @@ mod tests {
         let records = store.samples("agent").unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].peak_bytes, 600);
+    }
+
+    #[test]
+    fn outcome_migration_preserves_old_rows_and_reads_new_and_future_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        let previous = Store::open(&path).unwrap().0;
+        previous.pragma_update(None, "user_version", 0).unwrap();
+        let binary = BinaryIdentity {
+            path: "/bin/test-agent".into(),
+            size: 12,
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            fingerprint: None,
+        };
+        let identity = serde_json::to_string(&binary).unwrap();
+        for outcome in ["clean", "limited", "evicted", "unknown"] {
+            previous
+                .execute(
+                    "INSERT INTO agent_launches (signature, binary) VALUES ('target', ?1)",
+                    [&identity],
+                )
+                .unwrap();
+            previous
+                .execute(
+                    "INSERT INTO history (signature, peak_bytes, cpu_usec, outcome, launch_seq, finished_at)
+                     VALUES ('target', 100, 10, ?1, ?2, 1)",
+                    params![outcome, previous.last_insert_rowid()],
+                )
+                .unwrap();
+        }
+        drop(previous);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            store
+                .0
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": "test", "provider": "test-agent", "repo": "/repo",
+            "state": "Error", "priority": "interactive", "estimate": 100, "memory_max": 100
+        }))
+        .unwrap();
+        for outcome in [SampleOutcome::OomKilled, SampleOutcome::Unknown] {
+            store
+                .0
+                .execute(
+                    "INSERT INTO agent_launches (signature, binary) VALUES ('target', ?1)",
+                    [&identity],
+                )
+                .unwrap();
+            let launch = store.0.last_insert_rowid();
+            store
+                .save_with_history(
+                    &agent,
+                    None,
+                    Some((
+                        launch,
+                        FinishedSample {
+                            outcome,
+                            peak: Some(100),
+                            cpu: None,
+                            limit: Some(100),
+                            finished_at: 2,
+                        },
+                    )),
+                )
+                .unwrap();
+        }
+        store
+            .0
+            .execute(
+                "UPDATE history SET outcome = 'future' WHERE launch_seq = 6",
+                [],
+            )
+            .unwrap();
+        store.0.pragma_update(None, "user_version", 2).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store
+                .bound_samples("target", &binary, 6)
+                .unwrap()
+                .into_iter()
+                .map(|sample| sample.outcome)
+                .collect::<Vec<_>>(),
+            [
+                SampleOutcome::Clean,
+                SampleOutcome::Limited,
+                SampleOutcome::Evicted,
+                SampleOutcome::Unknown,
+                SampleOutcome::OomKilled,
+                SampleOutcome::Unknown,
+            ]
+        );
+        assert_eq!(
+            store
+                .0
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            2
+        );
     }
 }

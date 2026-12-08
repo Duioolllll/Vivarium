@@ -130,7 +130,11 @@ impl LinuxPlatform {
             return self.exited_without_slot(&dir, record);
         }
         let slot = load_owned(&dir, &record.agent)?;
-        ownership::agent_exited(&dir, &slot, record)
+        let exited = ownership::agent_exited(&dir, &slot, record)?;
+        if exited {
+            finish_failed_pane(&dir, &slot)?;
+        }
+        Ok(exited)
     }
 
     fn exited_without_slot(
@@ -329,6 +333,13 @@ impl LinuxPlatform {
                 // Return the checked identity for supervision if exec is still
                 // in progress. A slow exec must remain visible to the daemon.
                 if ownership::root_live(&slot.record)? {
+                    return Ok(slot.record);
+                }
+                // A workload can hit its limit before the pane writes STARTED.
+                if self
+                    .memory_events(&slot.record)
+                    .is_some_and(|events| events.oom_kill > 0 || events.oom_group_kill > 0)
+                {
                     return Ok(slot.record);
                 }
                 return Err(other("pane exited before the workload started"));
@@ -685,6 +696,9 @@ impl LinuxPlatform {
         };
         ownership::verify(dir, &slot, &slot.record)?;
         tmux::configure_session(dir, &slot.record.tmux_session)?;
+        if scoped {
+            tmux::retain_failed_pane(dir, &slot.record.tmux_session)?;
+        }
         write_json(&dir.join(ownership::METADATA), &slot)?;
         Ok(slot)
     }
@@ -902,7 +916,7 @@ impl Platform for LinuxPlatform {
                     cgroup::read(&path.join("memory.max")).ok()?,
                 ))
             });
-        // Once the scope is collected, fall back to the pane's exit snapshot.
+        // Once the scope is collected, fall back to the saved exit snapshot.
         let (text, max) = match live {
             Some(read) => read,
             None => {
@@ -915,6 +929,7 @@ impl Platform for LinuxPlatform {
             max: procfs::keyed_u64(&text, "max")?,
             oom: procfs::keyed_u64(&text, "oom")?,
             oom_kill: procfs::keyed_u64(&text, "oom_kill")?,
+            oom_group_kill: procfs::keyed_u64(&text, "oom_group_kill").unwrap_or(0),
             memory_max: if max.trim() == "max" {
                 None
             } else {
@@ -1229,6 +1244,12 @@ fn recheck(dir: &Path, slot: &Slot) -> Result<Option<Members>, PlatformError> {
 }
 
 fn wait_runtime(dir: &Path, slot: &Slot) -> Result<(), PlatformError> {
+    if slot.scope.is_some()
+        && !dir.join(tmux::EXITED).is_file()
+        && ownership::agent_exited(dir, slot, &slot.record)?
+    {
+        finish_failed_pane(dir, slot)?;
+    }
     let started = Instant::now();
     loop {
         let server_alive = procfs::process(slot.server_pid)?
@@ -1246,6 +1267,30 @@ fn wait_runtime(dir: &Path, slot: &Slot) -> Result<(), PlatformError> {
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Called under the slot lock after the workload has no live members.
+fn finish_failed_pane(dir: &Path, slot: &Slot) -> Result<(), PlatformError> {
+    let Some(scope) = &slot.scope else {
+        return Ok(());
+    };
+    if dir.join(tmux::EXITED).is_file() || slot.boot_id != ownership::boot_id()? {
+        return Ok(());
+    }
+    let manager = cgroup::relative(&scope.group.with_file_name(cgroup::MANAGER))?;
+    let Some(server) = procfs::evidence(slot.server_pid)?.filter(|server| {
+        server.process.start_ticks == slot.server_ticks
+            && server.cgroup.as_deref() == Some(&manager)
+    }) else {
+        return Ok(());
+    };
+
+    // Without the pane's receipt, publish the counters before releasing the
+    // remaining scope member. A restarted daemon can retry either step.
+    if !dir.join(tmux::EXIT_MEMORY).is_file() {
+        tmux::record_exit_memory(dir, &scope.group, scope.inode)?;
+    }
+    ownership::signal(&server, libc::SIGTERM)
 }
 
 fn observe(seen: &mut BTreeMap<(u32, u64), Process>, members: &Members) {

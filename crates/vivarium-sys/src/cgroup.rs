@@ -11,7 +11,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use vivarium_core::admission::{CgroupMemoryLimit, MemoryControl};
 use vivarium_core::gate::{BuildCgroup, BuildUsage};
-use vivarium_core::{CgroupUsage, Limits, PlatformError, Psi};
+use vivarium_core::{CgroupUsage, Limits, PlatformError, Psi, MIB};
 
 use crate::procfs::{self, keyed_u64, metric};
 use crate::{io_error, other, unavailable};
@@ -26,6 +26,7 @@ pub(crate) const MAIN: &str = "tasks/main";
 pub(crate) const CHILDREN: &str = "tasks/children";
 pub(crate) const BUILDS: &str = "builds";
 pub(crate) const CONTROLLERS: [&str; 4] = ["memory", "pids", "cpu", "io"];
+const MANAGER_MEMORY_MAX: u64 = 64 * MIB;
 
 pub fn unified() -> bool {
     fs::read_to_string("/proc/self/mounts").is_ok_and(|mounts| {
@@ -190,15 +191,20 @@ pub(crate) fn create_layout(
             "unexpected cgroup members before delegation: {members:?}"
         )));
     }
+    let available = controllers(scope);
+    if !available.contains("memory") {
+        return Err(unavailable("delegated memory controller"));
+    }
+    if !available.contains("pids") {
+        return Err(unavailable(
+            "delegated pids controller for the tmux manager",
+        ));
+    }
     let manager = scope.join(MANAGER);
     mkdir(&manager)?;
     move_process(&manager, server)?;
     move_process(&manager, pane)?;
 
-    let available = controllers(scope);
-    if !available.contains("memory") {
-        return Err(unavailable("delegated memory controller"));
-    }
     for name in CONTROLLERS
         .into_iter()
         .filter(|name| available.contains(*name))
@@ -209,6 +215,18 @@ pub(crate) fn create_layout(
             false,
         )?;
     }
+    // The existing pane can migrate out even while the manager is over its
+    // PID limit. Once alone, the tmux server cannot fork additional panes,
+    // windows or jobs, including commands received directly over its socket.
+    apply_limits(
+        &manager,
+        &Limits {
+            memory_max: Some(MANAGER_MEMORY_MAX),
+            memory_swap_max: Some(0),
+            pids_max: Some(1),
+            ..Limits::default()
+        },
+    )?;
     let group = scope.join(WORKLOAD);
     let agent = group.join(AGENT);
     let builds = group.join(BUILDS);
@@ -224,9 +242,7 @@ pub(crate) fn create_layout(
         mkdir(path)?;
     }
     write(&group.join("cgroup.subtree_control"), "+memory", false)?;
-    if available.contains("pids") {
-        write(&group.join("cgroup.subtree_control"), "+pids", false)?;
-    }
+    write(&group.join("cgroup.subtree_control"), "+pids", false)?;
     write(&builds.join("cgroup.subtree_control"), "+memory", false)?;
     // Keep the pane, both task branches and builds under one OOM kill group.
     // The tmux server in the sibling manager cgroup retains the evidence.
@@ -236,6 +252,11 @@ pub(crate) fn create_layout(
     }
     apply_limits(&group, limits)?;
     move_process(&agent.join(PANE), pane)?;
+    if number_required(&manager.join("pids.current"))? != 1
+        || direct_pids(&manager)? != BTreeSet::from([server])
+    {
+        return Err(other("expected only the tmux server in the manager cgroup"));
+    }
     Ok(group)
 }
 

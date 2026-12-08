@@ -722,6 +722,42 @@ payload[::4096] = b'x' * (len(payload) // 4096)
     let scope = group.parent().unwrap();
     let events = group.join("memory.events");
     eventually(|| fixture.root.join("ready").exists().then_some(()));
+    let manager = scope.join("manager");
+    assert_eq!(
+        fs::read_to_string(manager.join("memory.max"))
+            .unwrap()
+            .trim(),
+        (64 * MIB).to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(manager.join("pids.max")).unwrap().trim(),
+        "1"
+    );
+    let swap_max = manager.join("memory.swap.max");
+    if swap_max.exists() {
+        assert_eq!(fs::read_to_string(swap_max).unwrap().trim(), "0");
+    }
+    for action in ["new-window", "split-window"] {
+        let output = vivarium_sys::run_bounded(
+            Command::new("tmux").args([
+                "-S",
+                &record.tmux_socket,
+                action,
+                "-d",
+                "/bin/sleep",
+                "30",
+            ]),
+            vivarium_sys::TMUX_TIMEOUT,
+        )
+        .unwrap();
+        assert!(!output.status.success(), "tmux allowed {action}");
+    }
+    assert_eq!(
+        fs::read_to_string(manager.join("pids.current"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
     let main = eventually(|| proc_from_file(&fixture.root.join("main")));
     let child = eventually(|| proc_from_file(&fixture.root.join("detached")));
     let build = eventually(|| proc_from_file(&fixture.root.join("build")));

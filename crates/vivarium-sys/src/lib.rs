@@ -20,7 +20,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use vivarium_core::{AgentId, PlatformError};
 
@@ -30,6 +31,8 @@ pub(crate) const GIT_WORKTREE_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const SYSTEMD_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_COMMAND_OUTPUT: usize = 16 * 1024 * 1024;
 const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const COMMAND_REAP_TIMEOUT: Duration = Duration::from_millis(250);
+static UNREAPED_COMMANDS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 
 pub(crate) fn io_error(path: &Path, source: io::Error) -> PlatformError {
     PlatformError::Io {
@@ -86,6 +89,14 @@ fn command_output(
     input: &[u8],
     capture: bool,
 ) -> Result<Output, PlatformError> {
+    UNREAPED_COMMANDS
+        .lock()
+        .unwrap()
+        .retain_mut(|child| match child.try_wait() {
+            Ok(None) => true,
+            Err(err) => err.raw_os_error() != Some(libc::ECHILD),
+            Ok(Some(_)) => false,
+        });
     let program = PathBuf::from(cmd.get_program());
     let started = Instant::now();
     let mut child = cmd
@@ -189,7 +200,23 @@ fn command_output(
         Err(PlatformError::Io { source, .. }) if source.raw_os_error() == Some(libc::ECHILD) => {}
         _ => terminate_command(&mut child),
     }
-    let status = child.wait().map_err(|err| io_error(&program, err));
+    let status = match reap_child(&mut child, COMMAND_REAP_TIMEOUT) {
+        Ok(Some(status)) => Ok(status),
+        Err(err) => Err(io_error(&program, err)),
+        Ok(None) => {
+            let pid = child.id();
+            // A later invocation can reap it after a pending kernel operation
+            // finishes. The capture descriptors have already been closed.
+            UNREAPED_COMMANDS.lock().unwrap().push(child);
+            let detail = result
+                .err()
+                .map_or_else(String::new, |err| format!("{err}. "));
+            return Err(other(format!(
+                "{detail}{} PID {pid} could not be reaped within {COMMAND_REAP_TIMEOUT:?}",
+                program.display()
+            )));
+        }
+    };
     let (_, stdout, stderr) = result?;
     Ok(Output {
         status: status?,
@@ -198,9 +225,25 @@ fn command_output(
     })
 }
 
+fn reap_child(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(None) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(COMMAND_POLL_INTERVAL.min(remaining));
+    }
+}
+
 fn command_exited(child: &Child) -> io::Result<Option<bool>> {
     // SAFETY: info is writable and waitid observes only this child. WNOWAIT
-    // leaves its exit status to be collected by Child::wait.
+    // leaves its exit status to be collected by Child::try_wait.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         if libc::waitid(
@@ -426,7 +469,7 @@ mod command_tests {
             Command::new("sh")
                 .args([
                     "-c",
-                    r#"sleep 30 & printf '%s\n' "$$" "$!" > "$1"; wait"#,
+                    r#"trap '' TERM; sleep 30 & printf '%s\n' "$$" "$!" > "$1"; wait"#,
                     "sh",
                 ])
                 .arg(&pids),
@@ -446,6 +489,19 @@ mod command_tests {
             .collect();
         assert_eq!(pids.len(), 2);
         assert_group_stopped(&pids);
+    }
+
+    #[test]
+    fn reaping_a_still_live_child_has_a_deadline() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let started = Instant::now();
+        let result = reap_child(&mut child, Duration::from_millis(30));
+        let elapsed = started.elapsed();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(result.unwrap().is_none());
+        assert!(elapsed >= Duration::from_millis(30));
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 
     fn assert_group_stopped(pids: &[u32]) {

@@ -1,0 +1,1122 @@
+{
+  "generated": "2026-12-07T11:28:10+09:00",
+  "kernel": "6.18.33.2-microsoft-standard-WSL2",
+  "memory": {
+    "MemTotal": 8130285568,
+    "MemFree": 1877217280,
+    "MemAvailable": 5175902208,
+    "Buffers": 136105984,
+    "Cached": 3287543808,
+    "SwapCached": 0,
+    "Active": 960974848,
+    "Inactive": 4628459520,
+    "Active(anon)": 6430720,
+    "Inactive(anon)": 2188394496,
+    "Active(file)": 954544128,
+    "Inactive(file)": 2440065024,
+    "Unevictable": 0,
+    "Mlocked": 0,
+    "SwapTotal": 2147483648,
+    "SwapFree": 2147483648,
+    "Dirty": 300892160,
+    "Writeback": 0,
+    "AnonPages": 2166128640,
+    "Mapped": 847355904,
+    "Shmem": 29114368,
+    "KReclaimable": 94019584,
+    "Slab": 208515072,
+    "SReclaimable": 94019584,
+    "SUnreclaim": 114495488,
+    "KernelStack": 12189696,
+    "PageTables": 30474240,
+    "SecPageTables": 0,
+    "NFS_Unstable": 0,
+    "Bounce": 0,
+    "WritebackTmp": 0,
+    "CommitLimit": 6212624384,
+    "Committed_AS": 5097787392,
+    "VmallocTotal": 35184372087808,
+    "VmallocUsed": 41852928,
+    "VmallocChunk": 0,
+    "Percpu": 9568256,
+    "HardwareCorrupted": 0,
+    "AnonHugePages": 0,
+    "ShmemHugePages": 0,
+    "ShmemPmdMapped": 0,
+    "FileHugePages": 29360128,
+    "FilePmdMapped": 0,
+    "Unaccepted": 0,
+    "Balloon": 0,
+    "Hugepagesize": 2097152,
+    "Hugetlb": 0,
+    "DirectMap4k": 76546048,
+    "DirectMap2M": 6167724032,
+    "DirectMap1G": 10737418240
+  },
+  "cpu_count": 16,
+  "tmux": "tmux 3.6",
+  "scope": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope",
+  "responsiveness": [
+    {
+      "phase": "baseline",
+      "true_ms": [
+        1.53823,
+        1.381851,
+        1.55636,
+        1.365377,
+        1.462538
+      ],
+      "errors": [],
+      "memory": {
+        "some": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 190758
+        },
+        "full": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 185717
+        }
+      },
+      "cpu": {
+        "some": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 2302952
+        },
+        "full": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 0
+        }
+      }
+    },
+    {
+      "phase": "agent_running",
+      "true_ms": [
+        1.827878,
+        1.514475,
+        1.512883,
+        1.712989,
+        1.782942
+      ],
+      "errors": [],
+      "memory": {
+        "some": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 190758
+        },
+        "full": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 185717
+        }
+      },
+      "cpu": {
+        "some": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 2308363
+        },
+        "full": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 0
+        }
+      }
+    },
+    {
+      "phase": "daemon_killed",
+      "true_ms": [
+        1.963271,
+        2.167053,
+        4.186709,
+        1.853406,
+        4.375129
+      ],
+      "errors": [],
+      "memory": {
+        "some": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 190758
+        },
+        "full": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 185717
+        }
+      },
+      "cpu": {
+        "some": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 2308446
+        },
+        "full": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 0
+        }
+      }
+    },
+    {
+      "phase": "daemon_restarted",
+      "true_ms": [
+        4.415198,
+        4.368837,
+        2.180946,
+        4.178558,
+        4.225827
+      ],
+      "errors": [],
+      "memory": {
+        "some": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 190758
+        },
+        "full": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 185717
+        }
+      },
+      "cpu": {
+        "some": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 2310262
+        },
+        "full": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 0
+        }
+      }
+    },
+    {
+      "phase": "after_stop",
+      "true_ms": [
+        1.442246,
+        1.411181,
+        1.45232,
+        1.387796,
+        1.417564
+      ],
+      "errors": [],
+      "memory": {
+        "some": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 190758
+        },
+        "full": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 185717
+        }
+      },
+      "cpu": {
+        "some": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 2311502
+        },
+        "full": {
+          "avg10": 0.0,
+          "avg60": 0.0,
+          "avg300": 0.0,
+          "total": 0
+        }
+      }
+    }
+  ],
+  "checks": {
+    "isolated_launch": true,
+    "mismatches_measure_only": true,
+    "orphan_processes": true,
+    "normal_stop": true,
+    "orphan_db_row": true,
+    "crash_reidentified": true,
+    "recovered_tree_stopped": true,
+    "no_orphans_after_stop": true,
+    "responsiveness_samples": true
+  },
+  "tmux_socket": "/tmp/vs3-_vprrcwv/tmux-1000/91658678becee319",
+  "initial_daemon": {
+    "pid": 54561,
+    "startup": {
+      "recovered": [],
+      "checks": {},
+      "rows_without_process": [],
+      "cgroup_orphans": {},
+      "token_orphans": []
+    }
+  },
+  "launch": {
+    "checks": {
+      "sqlite": true,
+      "tmux": true,
+      "proc_identity": true,
+      "proc_cgroup": true,
+      "proc_ancestry": true
+    },
+    "members": [
+      {
+        "pid": 54565,
+        "comm": "sh",
+        "state": "S",
+        "ppid": 54564,
+        "pgid": 54565,
+        "sid": 54565,
+        "start_ticks": 145898,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+      },
+      {
+        "pid": 54570,
+        "comm": "sleep",
+        "state": "S",
+        "ppid": 54565,
+        "pgid": 54565,
+        "sid": 54565,
+        "start_ticks": 145906,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+      },
+      {
+        "pid": 54571,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54565,
+        "pgid": 54565,
+        "sid": 54565,
+        "start_ticks": 145906,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+      },
+      {
+        "pid": 54573,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54565,
+        "pgid": 54572,
+        "sid": 54572,
+        "start_ticks": 145908,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+      }
+    ],
+    "detached_pid": 54573
+  },
+  "mismatches": [
+    {
+      "case": "proc_identity",
+      "decision": {
+        "controlled": false,
+        "checks": {
+          "sqlite": true,
+          "tmux": true,
+          "proc_identity": false,
+          "proc_cgroup": true,
+          "proc_ancestry": true
+        },
+        "stages": [],
+        "measured": [
+          {
+            "pid": 54565,
+            "comm": "sh",
+            "state": "S",
+            "ppid": 54564,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145898,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54570,
+            "comm": "sleep",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145906,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54571,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145906,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54573,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54572,
+            "sid": 54572,
+            "start_ticks": 145908,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          }
+        ]
+      },
+      "surviving_pids": [
+        54565,
+        54570,
+        54571,
+        54573
+      ],
+      "markers": {
+        "graceful": false,
+        "term": false
+      },
+      "pass": true
+    },
+    {
+      "case": "tmux",
+      "decision": {
+        "controlled": false,
+        "checks": {
+          "sqlite": true,
+          "tmux": false,
+          "proc_identity": true,
+          "proc_cgroup": true,
+          "proc_ancestry": true
+        },
+        "stages": [],
+        "measured": [
+          {
+            "pid": 54565,
+            "comm": "sh",
+            "state": "S",
+            "ppid": 54564,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145898,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54570,
+            "comm": "sleep",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145906,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54571,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145906,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54573,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54572,
+            "sid": 54572,
+            "start_ticks": 145908,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          }
+        ]
+      },
+      "surviving_pids": [
+        54565,
+        54570,
+        54571,
+        54573
+      ],
+      "markers": {
+        "graceful": false,
+        "term": false
+      },
+      "pass": true
+    },
+    {
+      "case": "proc_cgroup",
+      "decision": {
+        "controlled": false,
+        "checks": {
+          "sqlite": true,
+          "tmux": true,
+          "proc_identity": true,
+          "proc_cgroup": false,
+          "proc_ancestry": false
+        },
+        "stages": [],
+        "measured": [
+          {
+            "pid": 54570,
+            "comm": "sleep",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145906,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54571,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145906,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54573,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54572,
+            "sid": 54572,
+            "start_ticks": 145908,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          }
+        ]
+      },
+      "surviving_pids": [
+        54565,
+        54570,
+        54571,
+        54573
+      ],
+      "markers": {
+        "graceful": false,
+        "term": false
+      },
+      "pass": true,
+      "pane_cgroup_during_refusal": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/manager"
+    }
+  ],
+  "orphan_probe": {
+    "recovered": [],
+    "checks": {},
+    "rows_without_process": [],
+    "cgroup_orphans": {
+      "agent-normal": [
+        54565,
+        54570,
+        54571,
+        54573
+      ]
+    },
+    "token_orphans": [
+      54565,
+      54570,
+      54571,
+      54573,
+      54580
+    ],
+    "token_only_pid": 54580,
+    "refusal": {
+      "controlled": false,
+      "checks": {
+        "sqlite": false
+      },
+      "stages": []
+    },
+    "token_only_cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/manager",
+    "token_only_survived": true
+  },
+  "normal_stop": {
+    "controlled": true,
+    "checks": {
+      "sqlite": true,
+      "tmux": true,
+      "proc_identity": true,
+      "proc_cgroup": true,
+      "proc_ancestry": true
+    },
+    "stages": [
+      {
+        "stage": "graceful",
+        "signal": "SIGUSR1",
+        "sent": true
+      },
+      {
+        "stage": "grace",
+        "seconds": 0.3060906419998446
+      },
+      {
+        "stage": "before_sigterm",
+        "checks": {
+          "sqlite": true,
+          "tmux": true,
+          "proc_identity": true,
+          "proc_cgroup": true,
+          "proc_ancestry": true
+        },
+        "members": [
+          {
+            "pid": 54565,
+            "comm": "sh",
+            "state": "S",
+            "ppid": 54564,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145898,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54570,
+            "comm": "sleep",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145906,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54571,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145906,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54573,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54572,
+            "sid": 54572,
+            "start_ticks": 145908,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          }
+        ]
+      },
+      {
+        "stage": "sigterm",
+        "sent_pids": [
+          54573,
+          54571,
+          54570,
+          54565
+        ]
+      },
+      {
+        "stage": "term_wait",
+        "seconds": 0.20567963199982842
+      },
+      {
+        "stage": "after_sigterm",
+        "checks": {
+          "sqlite": true,
+          "tmux": true,
+          "proc_identity": true,
+          "proc_cgroup": true,
+          "proc_ancestry": true
+        },
+        "members": [
+          {
+            "pid": 54565,
+            "comm": "sh",
+            "state": "S",
+            "ppid": 54564,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145898,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54571,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54565,
+            "sid": 54565,
+            "start_ticks": 145906,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          },
+          {
+            "pid": 54573,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54565,
+            "pgid": 54572,
+            "sid": 54572,
+            "start_ticks": 145908,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+          }
+        ]
+      },
+      {
+        "stage": "cgroup.kill",
+        "pids": [
+          54565,
+          54571,
+          54573
+        ]
+      },
+      {
+        "stage": "final_recheck",
+        "members": [],
+        "live_seen": []
+      }
+    ],
+    "initial": [
+      {
+        "pid": 54565,
+        "comm": "sh",
+        "state": "S",
+        "ppid": 54564,
+        "pgid": 54565,
+        "sid": 54565,
+        "start_ticks": 145898,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+      },
+      {
+        "pid": 54570,
+        "comm": "sleep",
+        "state": "S",
+        "ppid": 54565,
+        "pgid": 54565,
+        "sid": 54565,
+        "start_ticks": 145906,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+      },
+      {
+        "pid": 54571,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54565,
+        "pgid": 54565,
+        "sid": 54565,
+        "start_ticks": 145906,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+      },
+      {
+        "pid": 54573,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54565,
+        "pgid": 54572,
+        "sid": 54572,
+        "start_ticks": 145908,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-normal"
+      }
+    ],
+    "observed": [
+      {
+        "pid": 54570,
+        "comm": "sleep",
+        "state": "S",
+        "ppid": 54565,
+        "pgid": 54565,
+        "sid": 54565,
+        "start_ticks": 145906
+      },
+      {
+        "pid": 54571,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54565,
+        "pgid": 54565,
+        "sid": 54565,
+        "start_ticks": 145906
+      },
+      {
+        "pid": 54573,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54565,
+        "pgid": 54572,
+        "sid": 54572,
+        "start_ticks": 145908
+      },
+      {
+        "pid": 54565,
+        "comm": "sh",
+        "state": "S",
+        "ppid": 54564,
+        "pgid": 54565,
+        "sid": 54565,
+        "start_ticks": 145898
+      }
+    ],
+    "remaining_proc_pids": [],
+    "marker_acknowledgments": {
+      "graceful": true,
+      "term": true
+    }
+  },
+  "stale_row_probe": {
+    "recovered": [],
+    "checks": {
+      "normal": {
+        "sqlite": true,
+        "tmux": false,
+        "proc_identity": false,
+        "proc_cgroup": false,
+        "proc_ancestry": false
+      }
+    },
+    "rows_without_process": [
+      "normal"
+    ],
+    "cgroup_orphans": {},
+    "token_orphans": []
+  },
+  "recovery_launch": {
+    "checks": {
+      "sqlite": true,
+      "tmux": true,
+      "proc_identity": true,
+      "proc_cgroup": true,
+      "proc_ancestry": true
+    },
+    "members": [
+      {
+        "pid": 54693,
+        "comm": "sh",
+        "state": "S",
+        "ppid": 54692,
+        "pgid": 54693,
+        "sid": 54693,
+        "start_ticks": 145976,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+      },
+      {
+        "pid": 54704,
+        "comm": "sleep",
+        "state": "S",
+        "ppid": 54693,
+        "pgid": 54693,
+        "sid": 54693,
+        "start_ticks": 145988,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+      },
+      {
+        "pid": 54705,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54693,
+        "pgid": 54693,
+        "sid": 54693,
+        "start_ticks": 145988,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+      },
+      {
+        "pid": 54710,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54693,
+        "pgid": 54709,
+        "sid": 54709,
+        "start_ticks": 145991,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+      }
+    ],
+    "detached_pid": 54710
+  },
+  "killed_daemon_exit": -9,
+  "after_crash_members": [
+    {
+      "pid": 54693,
+      "start_ticks": 145976
+    },
+    {
+      "pid": 54704,
+      "start_ticks": 145988
+    },
+    {
+      "pid": 54705,
+      "start_ticks": 145988
+    },
+    {
+      "pid": 54710,
+      "start_ticks": 145991
+    }
+  ],
+  "restarted_daemon": {
+    "pid": 54723,
+    "startup": {
+      "recovered": [
+        "recovery"
+      ],
+      "checks": {
+        "recovery": {
+          "sqlite": true,
+          "tmux": true,
+          "proc_identity": true,
+          "proc_cgroup": true,
+          "proc_ancestry": true
+        }
+      },
+      "rows_without_process": [],
+      "cgroup_orphans": {},
+      "token_orphans": []
+    }
+  },
+  "recovery_stop": {
+    "controlled": true,
+    "checks": {
+      "sqlite": true,
+      "tmux": true,
+      "proc_identity": true,
+      "proc_cgroup": true,
+      "proc_ancestry": true
+    },
+    "stages": [
+      {
+        "stage": "graceful",
+        "signal": "SIGUSR1",
+        "sent": true
+      },
+      {
+        "stage": "grace",
+        "seconds": 0.30886064900005294
+      },
+      {
+        "stage": "before_sigterm",
+        "checks": {
+          "sqlite": true,
+          "tmux": true,
+          "proc_identity": true,
+          "proc_cgroup": true,
+          "proc_ancestry": true
+        },
+        "members": [
+          {
+            "pid": 54693,
+            "comm": "sh",
+            "state": "S",
+            "ppid": 54692,
+            "pgid": 54693,
+            "sid": 54693,
+            "start_ticks": 145976,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+          },
+          {
+            "pid": 54704,
+            "comm": "sleep",
+            "state": "S",
+            "ppid": 54693,
+            "pgid": 54693,
+            "sid": 54693,
+            "start_ticks": 145988,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+          },
+          {
+            "pid": 54705,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54693,
+            "pgid": 54693,
+            "sid": 54693,
+            "start_ticks": 145988,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+          },
+          {
+            "pid": 54710,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54693,
+            "pgid": 54709,
+            "sid": 54709,
+            "start_ticks": 145991,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+          }
+        ]
+      },
+      {
+        "stage": "sigterm",
+        "sent_pids": [
+          54710,
+          54705,
+          54704,
+          54693
+        ]
+      },
+      {
+        "stage": "term_wait",
+        "seconds": 0.20349680100002843
+      },
+      {
+        "stage": "after_sigterm",
+        "checks": {
+          "sqlite": true,
+          "tmux": true,
+          "proc_identity": true,
+          "proc_cgroup": true,
+          "proc_ancestry": true
+        },
+        "members": [
+          {
+            "pid": 54693,
+            "comm": "sh",
+            "state": "S",
+            "ppid": 54692,
+            "pgid": 54693,
+            "sid": 54693,
+            "start_ticks": 145976,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+          },
+          {
+            "pid": 54705,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54693,
+            "pgid": 54693,
+            "sid": 54693,
+            "start_ticks": 145988,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+          },
+          {
+            "pid": 54710,
+            "comm": "python3",
+            "state": "S",
+            "ppid": 54693,
+            "pgid": 54709,
+            "sid": 54709,
+            "start_ticks": 145991,
+            "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+          }
+        ]
+      },
+      {
+        "stage": "cgroup.kill",
+        "pids": [
+          54693,
+          54705,
+          54710
+        ]
+      },
+      {
+        "stage": "final_recheck",
+        "members": [],
+        "live_seen": []
+      }
+    ],
+    "initial": [
+      {
+        "pid": 54693,
+        "comm": "sh",
+        "state": "S",
+        "ppid": 54692,
+        "pgid": 54693,
+        "sid": 54693,
+        "start_ticks": 145976,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+      },
+      {
+        "pid": 54704,
+        "comm": "sleep",
+        "state": "S",
+        "ppid": 54693,
+        "pgid": 54693,
+        "sid": 54693,
+        "start_ticks": 145988,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+      },
+      {
+        "pid": 54705,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54693,
+        "pgid": 54693,
+        "sid": 54693,
+        "start_ticks": 145988,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+      },
+      {
+        "pid": 54710,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54693,
+        "pgid": 54709,
+        "sid": 54709,
+        "start_ticks": 145991,
+        "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-own-54540.scope/agent-recovery"
+      }
+    ],
+    "observed": [
+      {
+        "pid": 54693,
+        "comm": "sh",
+        "state": "S",
+        "ppid": 54692,
+        "pgid": 54693,
+        "sid": 54693,
+        "start_ticks": 145976
+      },
+      {
+        "pid": 54704,
+        "comm": "sleep",
+        "state": "S",
+        "ppid": 54693,
+        "pgid": 54693,
+        "sid": 54693,
+        "start_ticks": 145988
+      },
+      {
+        "pid": 54705,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54693,
+        "pgid": 54693,
+        "sid": 54693,
+        "start_ticks": 145988
+      },
+      {
+        "pid": 54710,
+        "comm": "python3",
+        "state": "S",
+        "ppid": 54693,
+        "pgid": 54709,
+        "sid": 54709,
+        "start_ticks": 145991
+      }
+    ],
+    "remaining_proc_pids": [],
+    "marker_acknowledgments": {
+      "graceful": true,
+      "term": true
+    }
+  },
+  "final_audit": {
+    "recovered": [],
+    "checks": {},
+    "rows_without_process": [],
+    "cgroup_orphans": {},
+    "token_orphans": []
+  },
+  "status": "PASS"
+}

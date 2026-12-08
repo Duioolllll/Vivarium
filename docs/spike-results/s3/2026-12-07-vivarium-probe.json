@@ -1,0 +1,230 @@
+{
+  "generated": "2026-12-07T11:17:21+09:00",
+  "kernel": "6.18.33.2-microsoft-standard-WSL2",
+  "wsl2": true,
+  "requiredFailed": [],
+  "checks": [
+    {
+      "check": "kernel",
+      "status": "INFO",
+      "detail": "6.18.33.2-microsoft-standard-WSL2 (WSL2=True)",
+      "required": false
+    },
+    {
+      "check": "memory.total",
+      "status": "INFO",
+      "detail": "7939732 kB",
+      "required": false
+    },
+    {
+      "check": "meminfo.MemAvailable",
+      "status": "PASS",
+      "detail": "5307768 kB",
+      "required": true
+    },
+    {
+      "check": "swap.total",
+      "status": "INFO",
+      "detail": "2097152 kB (anon memory.reclaim needs swap)",
+      "required": false
+    },
+    {
+      "check": "wsl.host_pressure",
+      "status": "UNAVAILABLE",
+      "detail": "Windows host memory pressure is not visible from the VM; .wslconfig limits apply",
+      "required": false
+    },
+    {
+      "check": "cgroup2.unified",
+      "status": "PASS",
+      "detail": "/sys/fs/cgroup is cgroup2",
+      "required": true
+    },
+    {
+      "check": "psi.memory",
+      "status": "PASS",
+      "detail": "some avg10=0.0 full avg10=0.0",
+      "required": true
+    },
+    {
+      "check": "psi.cpu",
+      "status": "PASS",
+      "detail": "some avg10=0.0 full avg10=0.0",
+      "required": false
+    },
+    {
+      "check": "psi.io",
+      "status": "PASS",
+      "detail": "some avg10=0.0 full avg10=0.0",
+      "required": false
+    },
+    {
+      "check": "systemd.pid1",
+      "status": "PASS",
+      "detail": "systemd",
+      "required": true
+    },
+    {
+      "check": "systemd.user_manager",
+      "status": "PASS",
+      "detail": "running",
+      "required": true
+    },
+    {
+      "check": "cgroup.current",
+      "status": "INFO",
+      "detail": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-probe-30691.scope",
+      "required": false
+    },
+    {
+      "check": "delegation.memory",
+      "status": "PASS",
+      "detail": "available at ework-s3-probe-30691.scope",
+      "required": true
+    },
+    {
+      "check": "delegation.pids",
+      "status": "PASS",
+      "detail": "available at ework-s3-probe-30691.scope",
+      "required": true
+    },
+    {
+      "check": "delegation.cpu",
+      "status": "PASS",
+      "detail": "available at ework-s3-probe-30691.scope",
+      "required": false
+    },
+    {
+      "check": "delegation.io",
+      "status": "UNAVAILABLE",
+      "detail": "not delegated to ework-s3-probe-30691.scope",
+      "required": false
+    },
+    {
+      "check": "functional.subtree_control",
+      "status": "PASS",
+      "detail": "enabled: memory pids cpu",
+      "required": true
+    },
+    {
+      "check": "knob.memory.high",
+      "status": "PASS",
+      "detail": "read back '67108864'",
+      "required": true
+    },
+    {
+      "check": "knob.memory.max",
+      "status": "PASS",
+      "detail": "read back '134217728'",
+      "required": true
+    },
+    {
+      "check": "knob.memory.oom.group",
+      "status": "PASS",
+      "detail": "read back '1'",
+      "required": true
+    },
+    {
+      "check": "knob.memory.swap.max",
+      "status": "PASS",
+      "detail": "read back '0'",
+      "required": false
+    },
+    {
+      "check": "knob.pids.max",
+      "status": "PASS",
+      "detail": "read back '32'",
+      "required": true
+    },
+    {
+      "check": "knob.cpu.weight",
+      "status": "PASS",
+      "detail": "read back '50'",
+      "required": false
+    },
+    {
+      "check": "knob.cpu.max",
+      "status": "PASS",
+      "detail": "read back '50000 100000'",
+      "required": false
+    },
+    {
+      "check": "knob.io.weight",
+      "status": "UNAVAILABLE",
+      "detail": "file missing",
+      "required": false
+    },
+    {
+      "check": "file.cgroup.kill",
+      "status": "PASS",
+      "detail": "present",
+      "required": true
+    },
+    {
+      "check": "file.cgroup.freeze",
+      "status": "PASS",
+      "detail": "present",
+      "required": true
+    },
+    {
+      "check": "file.memory.events",
+      "status": "PASS",
+      "detail": "present",
+      "required": true
+    },
+    {
+      "check": "file.memory.peak",
+      "status": "PASS",
+      "detail": "present",
+      "required": false
+    },
+    {
+      "check": "file.memory.reclaim",
+      "status": "PASS",
+      "detail": "present",
+      "required": false
+    },
+    {
+      "check": "file.memory.pressure",
+      "status": "PASS",
+      "detail": "present",
+      "required": false
+    },
+    {
+      "check": "file.cpu.pressure",
+      "status": "PASS",
+      "detail": "present",
+      "required": false
+    },
+    {
+      "check": "file.io.pressure",
+      "status": "PASS",
+      "detail": "present",
+      "required": false
+    },
+    {
+      "check": "behavior.freeze_keeps_memory",
+      "status": "PASS",
+      "detail": "frozen=True memory.current 99MiB -> 99MiB (design expects no release)",
+      "required": false
+    },
+    {
+      "check": "behavior.memory_reclaim",
+      "status": "INFO",
+      "detail": "accepted; memory.current 96MiB -> 64MiB (freed 32MiB), memory.swap.max=max memory.swap.current=34910208 (EAGAIN or ~0 means reclaim cannot help without swap)",
+      "required": false
+    },
+    {
+      "check": "behavior.cgroup_kill",
+      "status": "PASS",
+      "detail": "7 processes before, none left",
+      "required": true
+    },
+    {
+      "check": "behavior.oom_contained",
+      "status": "PASS",
+      "detail": "oom_kill=2, allocator exit=-9, probe still running",
+      "required": true
+    }
+  ]
+}

@@ -1,0 +1,1249 @@
+{
+  "generated": "2026-12-07T11:26:04+09:00",
+  "kernel": "6.18.33.2-microsoft-standard-WSL2",
+  "meminfo_start_bytes": {
+    "MemTotal": 8130285568,
+    "MemAvailable": 5451173888,
+    "SwapTotal": 2147483648
+  },
+  "events": [
+    {
+      "seconds": 0.000252,
+      "kind": "decision",
+      "trigger": "submit",
+      "admitted": true,
+      "job_id": "background-1",
+      "priority": "background",
+      "a_bytes": 5451964416,
+      "h_bytes": "1219542835.20",
+      "running": [],
+      "sum_bytes": 0,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "4232421580.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "admitted"
+    },
+    {
+      "seconds": 0.00042,
+      "kind": "decision",
+      "trigger": "submit",
+      "admitted": true,
+      "job_id": "background-2",
+      "priority": "background",
+      "a_bytes": 5451964416,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 0,
+          "remaining_bytes": 1500000000,
+          "reserved": true
+        }
+      ],
+      "sum_bytes": 1500000000,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "2732421580.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "admitted"
+    },
+    {
+      "seconds": 0.000581,
+      "kind": "decision",
+      "trigger": "submit",
+      "admitted": false,
+      "job_id": "background-3",
+      "priority": "background",
+      "a_bytes": 5451964416,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 0,
+          "remaining_bytes": 1500000000,
+          "reserved": true
+        },
+        {
+          "job_id": "background-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 0,
+          "remaining_bytes": 1500000000,
+          "reserved": true
+        }
+      ],
+      "sum_bytes": 3000000000,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1232421580.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 0.0007,
+      "kind": "decision",
+      "trigger": "submit",
+      "admitted": false,
+      "job_id": "background-4",
+      "priority": "background",
+      "a_bytes": 5451964416,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 0,
+          "remaining_bytes": 1500000000,
+          "reserved": true
+        },
+        {
+          "job_id": "background-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 0,
+          "remaining_bytes": 1500000000,
+          "reserved": true
+        }
+      ],
+      "sum_bytes": 3000000000,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1232421580.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "queue_order"
+    },
+    {
+      "seconds": 0.000818,
+      "kind": "decision",
+      "trigger": "submit",
+      "admitted": false,
+      "job_id": "interactive-1",
+      "priority": "interactive",
+      "a_bytes": 5451964416,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 0,
+          "remaining_bytes": 1500000000,
+          "reserved": true
+        },
+        {
+          "job_id": "background-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 0,
+          "remaining_bytes": 1500000000,
+          "reserved": true
+        }
+      ],
+      "sum_bytes": 3000000000,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1232421580.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 0.00092,
+      "kind": "decision",
+      "trigger": "submit",
+      "admitted": false,
+      "job_id": "interactive-2",
+      "priority": "interactive",
+      "a_bytes": 5451964416,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 0,
+          "remaining_bytes": 1500000000,
+          "reserved": true
+        },
+        {
+          "job_id": "background-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 0,
+          "remaining_bytes": 1500000000,
+          "reserved": true
+        }
+      ],
+      "sum_bytes": 3000000000,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1232421580.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "queue_order"
+    },
+    {
+      "seconds": 0.001713,
+      "kind": "start",
+      "job_id": "background-1",
+      "pid": 49503,
+      "cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-adm-49496.scope/background-1",
+      "requested_memory_max_bytes": 3000000000,
+      "memory_max_bytes": 2999996416,
+      "memory_current_bytes": 262144
+    },
+    {
+      "seconds": 0.002479,
+      "kind": "start",
+      "job_id": "background-2",
+      "pid": 49504,
+      "cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-adm-49496.scope/background-2",
+      "requested_memory_max_bytes": 3000000000,
+      "memory_max_bytes": 2999996416,
+      "memory_current_bytes": 262144
+    },
+    {
+      "seconds": 0.0026,
+      "kind": "sample",
+      "a_bytes": 5451714560,
+      "memory_current_bytes": {
+        "background-1": 786432,
+        "background-2": 299008
+      }
+    },
+    {
+      "seconds": 0.002744,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "interactive-1",
+      "priority": "interactive",
+      "a_bytes": 5451714560,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 786432,
+          "remaining_bytes": 1499213568,
+          "reserved": false
+        },
+        {
+          "job_id": "background-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 299008,
+          "remaining_bytes": 1499700992,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2998914560,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1233257164.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 0.253407,
+      "kind": "sample",
+      "a_bytes": 4970930176,
+      "memory_current_bytes": {
+        "background-1": 238809088,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 0.503825,
+      "kind": "sample",
+      "a_bytes": 4972199936,
+      "memory_current_bytes": {
+        "background-1": 238809088,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 0.503968,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "interactive-1",
+      "priority": "interactive",
+      "a_bytes": 4972199936,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238809088,
+          "remaining_bytes": 1261190912,
+          "reserved": false
+        },
+        {
+          "job_id": "background-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238845952,
+          "remaining_bytes": 1261154048,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522344960,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1230312140.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 0.75449,
+      "kind": "sample",
+      "a_bytes": 4972199936,
+      "memory_current_bytes": {
+        "background-1": 238809088,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 1.005014,
+      "kind": "sample",
+      "a_bytes": 4971941888,
+      "memory_current_bytes": {
+        "background-1": 238809088,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 1.005151,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "interactive-1",
+      "priority": "interactive",
+      "a_bytes": 4971941888,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238809088,
+          "remaining_bytes": 1261190912,
+          "reserved": false
+        },
+        {
+          "job_id": "background-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238845952,
+          "remaining_bytes": 1261154048,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522344960,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1230054092.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 1.255616,
+      "kind": "sample",
+      "a_bytes": 4965695488,
+      "memory_current_bytes": {
+        "background-1": 238809088,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 1.506075,
+      "kind": "sample",
+      "a_bytes": 4959948800,
+      "memory_current_bytes": {
+        "background-1": 238809088,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 1.506227,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "interactive-1",
+      "priority": "interactive",
+      "a_bytes": 4959948800,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238809088,
+          "remaining_bytes": 1261190912,
+          "reserved": false
+        },
+        {
+          "job_id": "background-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238845952,
+          "remaining_bytes": 1261154048,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522344960,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1218061004.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 1.756829,
+      "kind": "sample",
+      "a_bytes": 4941959168,
+      "memory_current_bytes": {
+        "background-1": 238809088,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 2.007411,
+      "kind": "sample",
+      "a_bytes": 4952236032,
+      "memory_current_bytes": {
+        "background-1": 238809088,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 2.007695,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "interactive-1",
+      "priority": "interactive",
+      "a_bytes": 4952236032,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238809088,
+          "remaining_bytes": 1261190912,
+          "reserved": false
+        },
+        {
+          "job_id": "background-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238845952,
+          "remaining_bytes": 1261154048,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522344960,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1210348236.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 2.258317,
+      "kind": "sample",
+      "a_bytes": 4954312704,
+      "memory_current_bytes": {
+        "background-1": 238809088,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 2.509111,
+      "kind": "sample",
+      "a_bytes": 4936511488,
+      "memory_current_bytes": {
+        "background-1": 238624768,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 2.509415,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "interactive-1",
+      "priority": "interactive",
+      "a_bytes": 4936511488,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238624768,
+          "remaining_bytes": 1261375232,
+          "reserved": false
+        },
+        {
+          "job_id": "background-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238845952,
+          "remaining_bytes": 1261154048,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522529280,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1194439372.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 2.759889,
+      "kind": "sample",
+      "a_bytes": 4931878912,
+      "memory_current_bytes": {
+        "background-1": 238624768,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 3.010456,
+      "kind": "sample",
+      "a_bytes": 4931874816,
+      "memory_current_bytes": {
+        "background-1": 238624768,
+        "background-2": 238845952
+      }
+    },
+    {
+      "seconds": 3.010694,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "interactive-1",
+      "priority": "interactive",
+      "a_bytes": 4931874816,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238624768,
+          "remaining_bytes": 1261375232,
+          "reserved": false
+        },
+        {
+          "job_id": "background-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238845952,
+          "remaining_bytes": 1261154048,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522529280,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1189802700.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 3.261143,
+      "kind": "sample",
+      "a_bytes": 5406130176,
+      "memory_current_bytes": {
+        "background-1": 229376,
+        "background-2": 176128
+      }
+    },
+    {
+      "seconds": 3.261374,
+      "kind": "finish",
+      "job_id": "background-1",
+      "returncode": 0,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+      }
+    },
+    {
+      "seconds": 3.261594,
+      "kind": "finish",
+      "job_id": "background-2",
+      "returncode": 0,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+      }
+    },
+    {
+      "seconds": 3.261862,
+      "kind": "decision",
+      "trigger": "release",
+      "admitted": true,
+      "job_id": "interactive-1",
+      "priority": "interactive",
+      "a_bytes": 5406130176,
+      "h_bytes": "1219542835.20",
+      "running": [],
+      "sum_bytes": 0,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "4186587340.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "admitted"
+    },
+    {
+      "seconds": 3.264141,
+      "kind": "start",
+      "job_id": "interactive-1",
+      "pid": 49633,
+      "cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-adm-49496.scope/interactive-1",
+      "requested_memory_max_bytes": 3000000000,
+      "memory_max_bytes": 2999996416,
+      "memory_current_bytes": 262144
+    },
+    {
+      "seconds": 3.264356,
+      "kind": "decision",
+      "trigger": "release",
+      "admitted": true,
+      "job_id": "interactive-2",
+      "priority": "interactive",
+      "a_bytes": 5405630464,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "interactive-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 262144,
+          "remaining_bytes": 1499737856,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 1499737856,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "2686349772.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "admitted"
+    },
+    {
+      "seconds": 3.265686,
+      "kind": "start",
+      "job_id": "interactive-2",
+      "pid": 49634,
+      "cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-adm-49496.scope/interactive-2",
+      "requested_memory_max_bytes": 3000000000,
+      "memory_max_bytes": 2999996416,
+      "memory_current_bytes": 262144
+    },
+    {
+      "seconds": 3.266017,
+      "kind": "decision",
+      "trigger": "release",
+      "admitted": false,
+      "job_id": "background-3",
+      "priority": "background",
+      "a_bytes": 5404631040,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "interactive-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 1310720,
+          "remaining_bytes": 1498689280,
+          "reserved": false
+        },
+        {
+          "job_id": "interactive-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 524288,
+          "remaining_bytes": 1499475712,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2998164992,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1186923212.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 3.516535,
+      "kind": "sample",
+      "a_bytes": 4947447808,
+      "memory_current_bytes": {
+        "interactive-1": 238809088,
+        "interactive-2": 238809088
+      }
+    },
+    {
+      "seconds": 3.767187,
+      "kind": "sample",
+      "a_bytes": 4949340160,
+      "memory_current_bytes": {
+        "interactive-1": 238583808,
+        "interactive-2": 238616576
+      }
+    },
+    {
+      "seconds": 3.767523,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "background-3",
+      "priority": "background",
+      "a_bytes": 4949340160,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "interactive-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238583808,
+          "remaining_bytes": 1261416192,
+          "reserved": false
+        },
+        {
+          "job_id": "interactive-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238616576,
+          "remaining_bytes": 1261383424,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522799616,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1206997708.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 4.018097,
+      "kind": "sample",
+      "a_bytes": 4949229568,
+      "memory_current_bytes": {
+        "interactive-1": 238583808,
+        "interactive-2": 238616576
+      }
+    },
+    {
+      "seconds": 4.26869,
+      "kind": "sample",
+      "a_bytes": 4951314432,
+      "memory_current_bytes": {
+        "interactive-1": 238583808,
+        "interactive-2": 238616576
+      }
+    },
+    {
+      "seconds": 4.268861,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "background-3",
+      "priority": "background",
+      "a_bytes": 4951314432,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "interactive-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238583808,
+          "remaining_bytes": 1261416192,
+          "reserved": false
+        },
+        {
+          "job_id": "interactive-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238616576,
+          "remaining_bytes": 1261383424,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522799616,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1208971980.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 4.519511,
+      "kind": "sample",
+      "a_bytes": 4951527424,
+      "memory_current_bytes": {
+        "interactive-1": 238583808,
+        "interactive-2": 238616576
+      }
+    },
+    {
+      "seconds": 4.76998,
+      "kind": "sample",
+      "a_bytes": 4953272320,
+      "memory_current_bytes": {
+        "interactive-1": 238583808,
+        "interactive-2": 238616576
+      }
+    },
+    {
+      "seconds": 4.770157,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "background-3",
+      "priority": "background",
+      "a_bytes": 4953272320,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "interactive-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238583808,
+          "remaining_bytes": 1261416192,
+          "reserved": false
+        },
+        {
+          "job_id": "interactive-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238616576,
+          "remaining_bytes": 1261383424,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522799616,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1210929868.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 5.020907,
+      "kind": "sample",
+      "a_bytes": 4951646208,
+      "memory_current_bytes": {
+        "interactive-1": 238583808,
+        "interactive-2": 238616576
+      }
+    },
+    {
+      "seconds": 5.271597,
+      "kind": "sample",
+      "a_bytes": 4953178112,
+      "memory_current_bytes": {
+        "interactive-1": 238583808,
+        "interactive-2": 238616576
+      }
+    },
+    {
+      "seconds": 5.271797,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "background-3",
+      "priority": "background",
+      "a_bytes": 4953178112,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "interactive-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238583808,
+          "remaining_bytes": 1261416192,
+          "reserved": false
+        },
+        {
+          "job_id": "interactive-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238616576,
+          "remaining_bytes": 1261383424,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522799616,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1210835660.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 5.522533,
+      "kind": "sample",
+      "a_bytes": 4946239488,
+      "memory_current_bytes": {
+        "interactive-1": 238583808,
+        "interactive-2": 238616576
+      }
+    },
+    {
+      "seconds": 5.773056,
+      "kind": "sample",
+      "a_bytes": 4928749568,
+      "memory_current_bytes": {
+        "interactive-1": 238583808,
+        "interactive-2": 238616576
+      }
+    },
+    {
+      "seconds": 5.773224,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "background-3",
+      "priority": "background",
+      "a_bytes": 4928749568,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "interactive-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238583808,
+          "remaining_bytes": 1261416192,
+          "reserved": false
+        },
+        {
+          "job_id": "interactive-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238616576,
+          "remaining_bytes": 1261383424,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522799616,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1186407116.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 6.023749,
+      "kind": "sample",
+      "a_bytes": 4969025536,
+      "memory_current_bytes": {
+        "interactive-1": 238583808,
+        "interactive-2": 238616576
+      }
+    },
+    {
+      "seconds": 6.274362,
+      "kind": "sample",
+      "a_bytes": 4971282432,
+      "memory_current_bytes": {
+        "interactive-1": 238583808,
+        "interactive-2": 238616576
+      }
+    },
+    {
+      "seconds": 6.274514,
+      "kind": "decision",
+      "trigger": "poll",
+      "admitted": false,
+      "job_id": "background-3",
+      "priority": "background",
+      "a_bytes": 4971282432,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "interactive-1",
+          "r_bytes": 1500000000,
+          "u_bytes": 238583808,
+          "remaining_bytes": 1261416192,
+          "reserved": false
+        },
+        {
+          "job_id": "interactive-2",
+          "r_bytes": 1500000000,
+          "u_bytes": 238616576,
+          "remaining_bytes": 1261383424,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 2522799616,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "1228939980.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "memory"
+    },
+    {
+      "seconds": 6.525052,
+      "kind": "sample",
+      "a_bytes": 5420699648,
+      "memory_current_bytes": {
+        "interactive-1": 225280,
+        "interactive-2": 233472
+      }
+    },
+    {
+      "seconds": 6.525236,
+      "kind": "finish",
+      "job_id": "interactive-1",
+      "returncode": 0,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+      }
+    },
+    {
+      "seconds": 6.525365,
+      "kind": "finish",
+      "job_id": "interactive-2",
+      "returncode": 0,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+      }
+    },
+    {
+      "seconds": 6.525515,
+      "kind": "decision",
+      "trigger": "release",
+      "admitted": true,
+      "job_id": "background-3",
+      "priority": "background",
+      "a_bytes": 5420699648,
+      "h_bytes": "1219542835.20",
+      "running": [],
+      "sum_bytes": 0,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "4201156812.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "admitted"
+    },
+    {
+      "seconds": 6.539883,
+      "kind": "start",
+      "job_id": "background-3",
+      "pid": 49712,
+      "cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-adm-49496.scope/background-3",
+      "requested_memory_max_bytes": 3000000000,
+      "memory_max_bytes": 2999996416,
+      "memory_current_bytes": 0
+    },
+    {
+      "seconds": 6.540103,
+      "kind": "decision",
+      "trigger": "release",
+      "admitted": true,
+      "job_id": "background-4",
+      "priority": "background",
+      "a_bytes": 5418450944,
+      "h_bytes": "1219542835.20",
+      "running": [
+        {
+          "job_id": "background-3",
+          "r_bytes": 1500000000,
+          "u_bytes": 262144,
+          "remaining_bytes": 1499737856,
+          "reserved": false
+        }
+      ],
+      "sum_bytes": 1499737856,
+      "r_new_bytes": 1500000000,
+      "available_for_new_bytes": "2699170252.80",
+      "memory_max_bytes": 3000000000,
+      "reason": "admitted"
+    },
+    {
+      "seconds": 6.540895,
+      "kind": "start",
+      "job_id": "background-4",
+      "pid": 49713,
+      "cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-adm-49496.scope/background-4",
+      "requested_memory_max_bytes": 3000000000,
+      "memory_max_bytes": 2999996416,
+      "memory_current_bytes": 262144
+    },
+    {
+      "seconds": 6.791528,
+      "kind": "sample",
+      "a_bytes": 4954537984,
+      "memory_current_bytes": {
+        "background-3": 235573248,
+        "background-4": 238809088
+      }
+    },
+    {
+      "seconds": 7.041945,
+      "kind": "sample",
+      "a_bytes": 4949585920,
+      "memory_current_bytes": {
+        "background-3": 235573248,
+        "background-4": 238809088
+      }
+    },
+    {
+      "seconds": 7.292429,
+      "kind": "sample",
+      "a_bytes": 4950265856,
+      "memory_current_bytes": {
+        "background-3": 235573248,
+        "background-4": 238809088
+      }
+    },
+    {
+      "seconds": 7.542886,
+      "kind": "sample",
+      "a_bytes": 4933111808,
+      "memory_current_bytes": {
+        "background-3": 235573248,
+        "background-4": 238809088
+      }
+    },
+    {
+      "seconds": 7.793329,
+      "kind": "sample",
+      "a_bytes": 4905443328,
+      "memory_current_bytes": {
+        "background-3": 235573248,
+        "background-4": 238809088
+      }
+    },
+    {
+      "seconds": 8.043706,
+      "kind": "sample",
+      "a_bytes": 4905533440,
+      "memory_current_bytes": {
+        "background-3": 235573248,
+        "background-4": 238809088
+      }
+    },
+    {
+      "seconds": 8.294125,
+      "kind": "sample",
+      "a_bytes": 4905402368,
+      "memory_current_bytes": {
+        "background-3": 235573248,
+        "background-4": 238809088
+      }
+    },
+    {
+      "seconds": 8.544532,
+      "kind": "sample",
+      "a_bytes": 4905738240,
+      "memory_current_bytes": {
+        "background-3": 235573248,
+        "background-4": 238809088
+      }
+    },
+    {
+      "seconds": 8.795026,
+      "kind": "sample",
+      "a_bytes": 4905738240,
+      "memory_current_bytes": {
+        "background-3": 235573248,
+        "background-4": 238809088
+      }
+    },
+    {
+      "seconds": 9.04549,
+      "kind": "sample",
+      "a_bytes": 4904980480,
+      "memory_current_bytes": {
+        "background-3": 235425792,
+        "background-4": 238809088
+      }
+    },
+    {
+      "seconds": 9.296094,
+      "kind": "sample",
+      "a_bytes": 4887605248,
+      "memory_current_bytes": {
+        "background-3": 235425792,
+        "background-4": 238809088
+      }
+    },
+    {
+      "seconds": 9.547051,
+      "kind": "sample",
+      "a_bytes": 4885356544,
+      "memory_current_bytes": {
+        "background-3": 235425792,
+        "background-4": 238620672
+      }
+    },
+    {
+      "seconds": 9.797915,
+      "kind": "sample",
+      "a_bytes": 5358407680,
+      "memory_current_bytes": {
+        "background-3": 188416,
+        "background-4": 225280
+      }
+    },
+    {
+      "seconds": 9.798135,
+      "kind": "finish",
+      "job_id": "background-3",
+      "returncode": 0,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+      }
+    },
+    {
+      "seconds": 9.798452,
+      "kind": "finish",
+      "job_id": "background-4",
+      "returncode": 0,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+      }
+    }
+  ],
+  "scope": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ework-s3-adm-49496.scope",
+  "config": {
+    "headroom": 0.15,
+    "default_estimate_mb": 1500,
+    "max_agents": 8,
+    "hard_limit_factor": 2.0
+  },
+  "page_bytes": 4096,
+  "payload_per_job_bytes": 234881024,
+  "jobs": [
+    {
+      "job_id": "background-1",
+      "priority": "background",
+      "expected_peak_bytes": null
+    },
+    {
+      "job_id": "background-2",
+      "priority": "background",
+      "expected_peak_bytes": null
+    },
+    {
+      "job_id": "background-3",
+      "priority": "background",
+      "expected_peak_bytes": null
+    },
+    {
+      "job_id": "background-4",
+      "priority": "background",
+      "expected_peak_bytes": null
+    },
+    {
+      "job_id": "interactive-1",
+      "priority": "interactive",
+      "expected_peak_bytes": null
+    },
+    {
+      "job_id": "interactive-2",
+      "priority": "interactive",
+      "expected_peak_bytes": null
+    }
+  ],
+  "checks": {
+    "burst_admitted_and_queued": true,
+    "queue_due_to_memory": true,
+    "queued_jobs_start_after_release": true,
+    "interactive_first_then_fifo": true,
+    "all_jobs_completed": true,
+    "all_jobs_charged_payload": true,
+    "memory_max_read_back": true
+  },
+  "status": "PASS",
+  "meminfo_end_bytes": {
+    "MemTotal": 8130285568,
+    "MemAvailable": 5357641728,
+    "SwapTotal": 2147483648
+  }
+}

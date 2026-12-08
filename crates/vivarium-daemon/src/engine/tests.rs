@@ -2225,7 +2225,7 @@ fn resume_keeps_the_stored_resources_and_readmits_after_config_edits() {
 }
 
 #[test]
-fn fallback_recovery_and_resume_use_the_uncapped_reserve() {
+fn recovery_keeps_a_live_scope_capped_when_new_launches_use_fallback() {
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);
     paths.prepare().unwrap();
@@ -2270,7 +2270,7 @@ fn fallback_recovery_and_resume_use_the_uncapped_reserve() {
     let sample = engine.admission_memory();
     let account = engine.admission.check_memory(&sample, None);
     assert_eq!(account.running.len(), 1);
-    assert_eq!(account.running[0].r_bytes, reserve);
+    assert_eq!(account.running[0].r_bytes, cap);
     // The legacy row also has a completed 2200 MB history sample from the
     // stop above. The original row retains its exact submission estimate.
     for (id, expected) in [(&stopped, reserve), (&legacy.id, 2200 * MB)] {
@@ -2283,7 +2283,61 @@ fn fallback_recovery_and_resume_use_the_uncapped_reserve() {
             Some(expected)
         );
     }
-    assert_eq!(engine.store.agent(&live).unwrap().estimate, reserve);
+    assert_eq!(engine.store.agent(&live).unwrap().estimate, cap);
+}
+
+#[test]
+fn recovery_with_delegation_uses_the_persisted_scoped_launch_fact() {
+    use crate::store::AgentLaunch;
+    use vivarium_core::admission::ReservationId;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let cap = 700 * MIB;
+    let uncapped = 1500 * MB;
+    let scenarios = [
+        ("scoped", Some(true), cap),
+        ("fallback", Some(false), uncapped),
+        ("legacy", None, uncapped),
+    ];
+    let mut store = Store::open(&paths.state.join("vivarium.sqlite3")).unwrap();
+    for (id, scoped, _) in scenarios {
+        let mut agent = row(dir.path());
+        agent.id = AgentId(id.into());
+        agent.ownership = Some(record(id, dir.path()));
+        agent.estimate = cap;
+        agent.uncapped_estimate = Some(uncapped);
+        agent.memory_max = cap;
+        agent.resource_sources.memory_reserve = ResourceSource::Default;
+        agent.resource_sources.memory_max = ResourceSource::Cli;
+        agent.launch = scoped.map(|scoped| AgentLaunch {
+            seq: 1,
+            scoped,
+            start_events: None,
+        });
+        store.save(&agent, None).unwrap();
+    }
+    drop(store);
+
+    let mut engine = Engine::new(FakePlatform::default(), paths).unwrap();
+    let sample = engine.admission_memory();
+    let account = engine.admission.check_memory(&sample, None);
+    assert_eq!(account.running.len(), scenarios.len());
+    for (id, _, expected) in scenarios {
+        let id = AgentId(id.into());
+        assert_eq!(engine.store.agent(&id).unwrap().estimate, expected);
+        let reservation = ReservationId::Agent(id);
+        assert_eq!(
+            account
+                .running
+                .iter()
+                .find(|usage| usage.id == reservation)
+                .unwrap()
+                .r_bytes,
+            expected
+        );
+    }
 }
 
 #[test]

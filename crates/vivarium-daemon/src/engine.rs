@@ -302,11 +302,13 @@ fn agent_reserve(agent: &Agent, delegated_memory: bool) -> u64 {
 }
 
 fn cap_is_enforceable(agent: &Agent, delegated_memory: bool) -> bool {
-    delegated_memory
-        && agent
-            .ownership
-            .as_ref()
-            .map_or(true, |record| !record.cgroup.is_empty())
+    if agent.ownership.is_some() {
+        // A fallback process can still have a cgroup path. Older rows with
+        // no launch receipt cannot establish that the hard cap was applied.
+        agent.launch.as_ref().is_some_and(|launch| launch.scoped)
+    } else {
+        delegated_memory
+    }
 }
 
 fn automatic_reserve(sources: ResourceSources) -> bool {

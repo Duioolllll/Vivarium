@@ -312,4 +312,4 @@ The workspace has four crates: `vivarium-core` (scheduling logic, no I/O), `viva
 - **Known gaps.** Desktop notifications for `WaitingInput` are not implemented yet. Idle dev server detection is not implemented, so memory response goes from throttling straight to eviction. Docker tracking was tested with native Docker on WSL2 only; Docker Desktop and remote Docker endpoints are untested.
 - **Optional tuning is unvalidated.** Dynamic headroom (`dynamic_headroom`, `pressure_beta`) and estimate inflation (`estimate_quantile`, `estimate_gamma`) are off by default. Their coefficients have not been validated against real workloads yet.
 - **Reliability testing in progress.** Fault-injection and long-running stress tests are the next milestone before a v0.1 release.
-- **License.** The project is intended to be released under Apache-2.0. The final license has not been confirmed yet; until a `LICENSE` file is added, no license is granted.
+- **License.** Vivarium is licensed under the [Apache License 2.0](LICENSE).

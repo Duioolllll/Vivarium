@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use vivarium_core::pressure::{Action, AgentPressure, Level, PressureLevels, PressureSample};
+use vivarium_core::pressure::{
+    Action, AgentPressure, Level, MemoryStage, PressureLevels, PressureSample,
+};
 
 use vivarium_core::{PressureControls, Psi, PsiResource};
 
@@ -90,32 +92,42 @@ impl Monitor {
         read_controls: bool,
         token: &AtomicBool,
     ) -> Self {
-        if check_cancelled(token).is_err() {
-            return Self::Cancelled;
-        }
-        if verify(backend, record).is_err() {
-            let exited = backend.exited(record).unwrap_or(false);
-            return Self::Unverified {
-                exited,
-                exit_code: if exited {
-                    backend.exit_code(record)
-                } else {
-                    Metric::Unavailable
-                },
-            };
-        }
-        let platform = backend.platform();
-        let controls = read_controls.then(|| {
-            platform
-                .pressure_controls(&record.agent)
-                .map_err(Into::into)
-        });
-        Self::Verified(Box::new(MonitorSample {
-            usage: platform.usage(&record.agent).ok(),
-            swap: backend.swap_room(record),
-            controls,
-            pane: backend.capture_pane(record).ok(),
-        }))
+        let read = || -> Result<Self> {
+            check_cancelled(token)?;
+            if verify(backend, record).is_err() {
+                check_cancelled(token)?;
+                let exited = backend.exited(record).unwrap_or(false);
+                check_cancelled(token)?;
+                return Ok(Self::Unverified {
+                    exited,
+                    exit_code: if exited {
+                        backend.exit_code(record)
+                    } else {
+                        Metric::Unavailable
+                    },
+                });
+            }
+            let platform = backend.platform();
+            check_cancelled(token)?;
+            let controls = read_controls.then(|| {
+                platform
+                    .pressure_controls(&record.agent)
+                    .map_err(Into::into)
+            });
+            check_cancelled(token)?;
+            let usage = platform.usage(&record.agent).ok();
+            check_cancelled(token)?;
+            let swap = backend.swap_room(record);
+            check_cancelled(token)?;
+            let pane = backend.capture_pane(record).ok();
+            Ok(Self::Verified(Box::new(MonitorSample {
+                usage,
+                swap,
+                controls,
+                pane,
+            })))
+        };
+        read().unwrap_or(Self::Cancelled)
     }
 }
 
@@ -129,9 +141,15 @@ pub(super) struct PressureWork<'a, B> {
 
 impl<B: Backend> PressureWork<'_, B> {
     pub(super) fn apply(self, actions: Vec<Action>) -> Vec<(Action, Result<()>)> {
+        if check_cancelled(self.token).is_err() {
+            return Vec::new();
+        }
         let verified = verify(self.backend, self.record);
         let mut outcomes = Vec::with_capacity(actions.len());
         for action in actions {
+            if check_cancelled(self.token).is_err() {
+                break;
+            }
             let result = match &verified {
                 Ok(()) => self.enforce(&action).and_then(|()| self.read_back(&action)),
                 Err(err) => Err(anyhow!("{err}")),
@@ -192,6 +210,7 @@ impl<B: Backend> PressureWork<'_, B> {
     }
 
     fn read_back(&self, action: &Action) -> Result<()> {
+        check_cancelled(self.token)?;
         if matches!(action, Action::Reclaim { .. }) {
             return Ok(());
         }
@@ -239,6 +258,7 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn tick_at(&mut self, now: Duration) -> Result<()> {
+        self.reconcile_orphaned_starts();
         self.update_gate_tracking();
         let host = self.backend.platform().host_memory().ok();
         let memory_psi = self.psi(PsiResource::Memory);
@@ -277,35 +297,45 @@ impl<B: Backend> Engine<B> {
             self.plan_pressure(now, memory, memory_psi, &candidates);
         } else {
             self.pressure_label = Some("unavailable".into());
+            self.memory_critical = false;
         }
 
-        let active: Vec<_> = self
+        let mut active: Vec<_> = self
             .agents
             .values()
-            .filter(|agent| agent.ownership.is_some() && !self.flights.contains_key(&agent.id))
+            .filter(|agent| {
+                agent.ownership.is_some()
+                    && (agent.state != AgentState::Starting || agent.stop_intent.is_some())
+                    && !self.flights.contains_key(&agent.id)
+            })
             .cloned()
             .collect();
+        if let Some(cursor) = &self.monitor_cursor {
+            let after_cursor = active.partition_point(|agent| agent.id <= *cursor);
+            active.rotate_left(after_cursor);
+        }
         for agent in active {
             if agent.stop_intent.is_some() {
-                if !self
-                    .stop_retry
-                    .get(&agent.id)
-                    .is_some_and(|(next, _)| self.start.elapsed() < *next)
-                {
-                    self.start_stop(agent)?;
-                }
+                self.retry_stop(agent, now)?;
             } else {
-                self.start_monitor(agent)?;
+                let id = agent.id.clone();
+                match self.start_monitor(agent) {
+                    Ok(()) => self.monitor_cursor = Some(id),
+                    Err(err) => skip_busy(err)?,
+                }
             }
         }
 
         if let Some(host) = host.filter(|_| self.admission.has_queued()) {
             self.refresh_agent_admission_usage();
             let sample = self.admission_sample(host, memory_psi);
-            while let Some(decision) = self
-                .admission
-                .retry_next_eligible(sample.clone(), |id| !self.flights.contains_key(id))
-            {
+            while self.workers.lifecycle_available() {
+                let Some(decision) = self
+                    .admission
+                    .retry_next_eligible(sample.clone(), |id| !self.flights.contains_key(id))
+                else {
+                    break;
+                };
                 if !decision.admitted() {
                     break;
                 }
@@ -339,6 +369,17 @@ impl<B: Backend> Engine<B> {
             &self.caps,
             candidates,
         );
+        self.memory_critical = plan.levels.memory == Level::Critical;
+        if matches!(
+            plan.memory_stage,
+            MemoryStage::Green | MemoryStage::Blocking
+        ) {
+            self.checkpoint_holds.retain(|id| {
+                self.flights
+                    .get(id)
+                    .is_some_and(|flight| flight.kind == Work::Evict)
+            });
+        }
         self.pressure_label = pressure_label(plan.levels);
         let mut targets: BTreeMap<AgentId, Vec<Action>> = BTreeMap::new();
         for action in plan.actions {
@@ -384,6 +425,14 @@ impl<B: Backend> Engine<B> {
                     .is_some_and(|intent| intent.state == AgentState::Evicted)
             });
         for (id, mut actions) in targets {
+            if self.checkpoint_holds.contains(&id) {
+                actions.retain(|action| {
+                    !matches!(
+                        action,
+                        Action::ThawChildren(_) | Action::SetMemoryHigh { bytes: None, .. }
+                    )
+                });
+            }
             if eviction_active {
                 actions.retain(|action| !matches!(action, Action::Evict(_)));
             }
@@ -402,11 +451,16 @@ impl<B: Backend> Engine<B> {
             {
                 match self.start_eviction(&id) {
                     Ok(()) => eviction_active = true,
+                    Err(err) if err.is::<Busy>() => self.pressure.defer(evict.clone(), now),
                     Err(err) => self.pressure_outcome(evict.clone(), Err(err)),
                 }
             } else if let Err(err) = self.start_pressure(&id, actions.clone()) {
                 for action in actions {
-                    self.pressure_outcome(action, Err(anyhow!("{err}")));
+                    if err.is::<Busy>() {
+                        self.pressure.defer(action, now);
+                    } else {
+                        self.pressure_outcome(action, Err(anyhow!("{err}")));
+                    }
                 }
             }
         }
@@ -549,7 +603,7 @@ impl<B: Backend> Engine<B> {
         );
     }
 
-    pub(super) fn record_agent_history(&self, agent: &Agent) -> Result<()> {
+    pub(super) fn record_agent_history(&mut self, agent: &Agent) -> Result<()> {
         let Some(metrics) = self.metrics.get(&agent.id) else {
             return Ok(());
         };
@@ -558,20 +612,15 @@ impl<B: Backend> Engine<B> {
         else {
             return Ok(());
         };
-        let config = load_config(&self.paths.config, Some(&agent.repo))?;
-        if let Some(provider) = config.agents.get(&agent.provider) {
-            let signature = CommandSignature::new(&agent.repo, std::slice::from_ref(&provider.cmd));
-            self.store.sample(
-                &signature_string(&signature)?,
-                &Sample {
-                    peak_bytes: memory,
-                    cpu_usec: cpu,
-                    memory_source: UsageSource::Cgroup,
-                    cpu_source: UsageSource::Cgroup,
-                },
-            )?;
-        }
-        Ok(())
+        self.save_history(
+            agent,
+            Sample {
+                peak_bytes: memory,
+                cpu_usec: cpu,
+                memory_source: UsageSource::Cgroup,
+                cpu_source: UsageSource::Cgroup,
+            },
+        )
     }
 
     pub(super) fn commit_pressure(

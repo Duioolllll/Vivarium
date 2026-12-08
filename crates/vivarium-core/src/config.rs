@@ -32,6 +32,8 @@ pub struct Config {
     pub external: ExternalConfig,
     pub agents: BTreeMap<String, AgentConfig>,
     pub worktree: WorktreeConfig,
+    /// Let the daemon stop a workload without a checkpoint under critical memory pressure.
+    pub allow_eviction_without_checkpoint: bool,
 }
 
 impl Default for Config {
@@ -50,6 +52,7 @@ impl Default for Config {
                 },
             )]),
             worktree: WorktreeConfig::default(),
+            allow_eviction_without_checkpoint: false,
         }
     }
 }

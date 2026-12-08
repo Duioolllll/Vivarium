@@ -1652,6 +1652,9 @@ pub(super) fn work_error(err: &anyhow::Error) -> RpcError {
     } else if err.is::<Busy>() {
         RpcError::new(-32001, err.to_string())
     } else {
+        // Callers only see the outer context; inner errors can name private
+        // runtime state. Keep the cause chain in the daemon's own log.
+        eprintln!("vivarium: {err:#}");
         RpcError::domain(err.to_string())
     }
 }

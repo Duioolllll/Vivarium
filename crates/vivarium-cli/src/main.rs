@@ -137,7 +137,7 @@ fn main() {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("vivarium: {error}");
+            eprintln!("vivarium: {error:#}");
             std::process::exit(1);
         }
     }

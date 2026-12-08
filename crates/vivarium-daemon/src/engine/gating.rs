@@ -30,6 +30,7 @@ pub(super) struct Started {
 pub(super) struct Ticket {
     pub(super) agent: Option<AgentId>,
     pub(super) position: Option<usize>,
+    memory_wait_logged: bool,
     key: GateKey,
     signature: String,
     granted: bool,
@@ -120,7 +121,7 @@ impl<B: Backend> Engine<B> {
             .reservation_bytes(&request.argv)
             .unwrap_or(0);
         let estimate = self
-            .estimate(&signature, config.admission.default_estimate_mb * MB)?
+            .estimate(&signature, config.admission)?
             .max(1)
             .max(docker_bytes);
         let host = self.admission_memory();
@@ -137,6 +138,7 @@ impl<B: Backend> Engine<B> {
             key,
             signature: signature_string(&signature)?,
             position: None,
+            memory_wait_logged: false,
             granted: false,
             preparation: None,
             failure: None,
@@ -197,6 +199,7 @@ impl<B: Backend> Engine<B> {
         let id = ticket.agent.clone();
         let reply = match decision {
             GateDecision::Granted(memory) => {
+                self.record_admission("gate_admission", id.as_ref(), "admitted", &memory);
                 ticket.granted = true;
                 ticket.position = None;
                 ticket.estimate = memory.r_new_bytes;
@@ -218,13 +221,19 @@ impl<B: Backend> Engine<B> {
             }
             GateDecision::Waiting { position, reason } => {
                 ticket.position = Some(position);
-                self.tickets.insert(client, ticket);
                 let reason = match reason {
                     WaitReason::QueueOrder => "gate_queue",
                     WaitReason::Pressure => "gate_pressure",
                     WaitReason::Tokens => "gate_tokens",
-                    WaitReason::Memory(_) => "gate_memory",
+                    WaitReason::Memory(memory) => {
+                        if !ticket.memory_wait_logged {
+                            self.record_admission("gate_admission", id.as_ref(), "memory", &memory);
+                            ticket.memory_wait_logged = true;
+                        }
+                        "gate_memory"
+                    }
                 };
+                self.tickets.insert(client, ticket);
                 if let Some(id) = &id {
                     let agent = self.get(id)?;
                     if agent.state != AgentState::Throttled
@@ -515,6 +524,7 @@ impl<B: Backend> Engine<B> {
                 snapshot: None,
                 errno: None,
                 count: None,
+                admission_memory: None,
             };
             self.store.save_build(&build, Some(&event))?;
             self.gate.release(&mut self.admission, &build.key);

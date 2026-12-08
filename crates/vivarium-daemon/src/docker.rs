@@ -883,7 +883,12 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vivarium_core::{admission::Job, config::Config, HostMemory, Priority};
+    use vivarium_core::{
+        admission::{Job, ReservationId},
+        config::Config,
+        gate::{BuildGate, GateKey},
+        HostMemory, Metric, Priority,
+    };
 
     fn endpoint() -> Endpoint {
         Endpoint {
@@ -926,6 +931,75 @@ mod tests {
             started: false,
             usage: None,
         }
+    }
+
+    #[test]
+    fn admission_sums_starting_running_build_and_docker_reservations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db")).unwrap();
+        store
+            .update_docker(
+                &[],
+                &BTreeMap::from([(
+                    "docker:container".into(),
+                    Reservation {
+                        bytes: 150,
+                        endpoint: endpoint(),
+                        kind: Kind::Container {
+                            running: true,
+                            usage: Some(60),
+                        },
+                    },
+                )]),
+            )
+            .unwrap();
+
+        let config = Config::default();
+        let mut admission = Admission::new(config.admission);
+        let _tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let host = HostMemory {
+            total: 1000,
+            available: 1000,
+            swap_total: 0,
+            swap_free: 0,
+        };
+        let job = |id: &str, estimate| Job {
+            id: AgentId(id.into()),
+            priority: Priority::Background,
+            expected_peak_bytes: Some(estimate),
+        };
+        assert!(admission
+            .submit(job("starting", 100), host)
+            .unwrap()
+            .admitted());
+        admission
+            .recover(job("running", 200), Metric::Value(50))
+            .unwrap();
+        let mut gate = BuildGate::new(&config.gate.build, 1);
+        let build = GateKey::new(&["build".into()], dir.path());
+        gate.recover(&mut admission, build.clone(), 250);
+        assert!(gate.update_usage(&mut admission, &build, Metric::Value(70)));
+        admission.set_lingering_build("lingering".into(), 250, Metric::Value(40));
+
+        let decision = admission.submit(job("next", 331), host).unwrap();
+        let memory = decision.memory;
+        assert_eq!(
+            memory
+                .running
+                .iter()
+                .map(|row| (&row.id, row.u_bytes, row.remaining_bytes))
+                .collect::<Vec<_>>(),
+            [
+                (&ReservationId::Agent(AgentId("running".into())), 50, 150),
+                (&ReservationId::Agent(AgentId("starting".into())), 0, 100),
+                (&ReservationId::Build(build), 70, 180),
+                (&ReservationId::LingeringBuild("lingering".into()), 40, 0),
+            ]
+        );
+        assert_eq!(memory.sum_bytes + memory.external_bytes, 520);
+        assert_eq!(memory.external["docker:container"], 90);
+        assert_eq!(memory.available_for_new_bytes, 330);
+        assert!(!memory.fits());
     }
 
     #[test]

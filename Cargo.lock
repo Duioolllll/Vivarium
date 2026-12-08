@@ -1113,6 +1113,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "vivarium-core",
 ]

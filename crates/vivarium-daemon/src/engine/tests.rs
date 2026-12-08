@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use tempfile::TempDir;
+use vivarium_core::admission::{CgroupMemoryLimit, MemoryBound, MemoryControl};
 use vivarium_core::{PlatformError, PressureControls, Psi, PsiResource};
 
 use super::*;
@@ -26,6 +27,7 @@ struct FakeState {
     snapshots: usize,
     pressure_full: bool,
     available: Option<u64>,
+    cgroup_limit: Option<CgroupMemoryLimit>,
     memory_current: Option<u64>,
     memory_high: Option<u64>,
     memory_errno: Option<i32>,
@@ -53,7 +55,8 @@ impl Platform for FakePlatform {
         Ok(HostMemory {
             total: 8 * 1000 * MB,
             available: self.0.lock().unwrap().available.unwrap_or(7000 * MB),
-            ..UNKNOWN_MEMORY
+            swap_total: 0,
+            swap_free: 0,
         })
     }
     fn host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError> {
@@ -80,6 +83,9 @@ impl Platform for FakePlatform {
         } else {
             Ok(Metric::Unavailable)
         }
+    }
+    fn admission_cgroup_limit(&self) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
+        Ok(self.0.lock().unwrap().cgroup_limit.clone())
     }
     fn create_agent_scope(&self, _: &AgentId, _: &Limits) -> Result<(), PlatformError> {
         Ok(())
@@ -619,6 +625,7 @@ fn rpc_round_trips_notification_batch_and_jsonl_stream() {
         snapshot: Some("cp-1".into()),
         count: None,
         errno: None,
+        admission_memory: None,
     };
     engine.put(agent, Some(event.clone())).unwrap();
     let (mut client, server) = UnixStream::pair().unwrap();
@@ -860,6 +867,131 @@ fn admission_and_gate_use_current_memory_between_ticks() {
     backend.0.lock().unwrap().memory_current = Some(0);
     engine.enqueue(&second).unwrap();
     assert_eq!(engine.get(&second.id).unwrap().state, AgentState::Queued);
+}
+
+#[test]
+fn agent_and_gate_decisions_and_retry_events_report_the_cgroup_bound() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n").unwrap();
+    let backend = FakePlatform::default();
+    let limit = CgroupMemoryLimit {
+        path: "/sys/fs/cgroup/user.slice".into(),
+        control: MemoryControl::Max,
+        limit_bytes: 4_000 * MB,
+        current_bytes: 2_000 * MB,
+    };
+    backend.0.lock().unwrap().cgroup_limit = Some(limit.clone());
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut agent = row(dir.path());
+    agent.state = AgentState::Queued;
+    agent.ownership = None;
+    engine.put(agent.clone(), None).unwrap();
+    engine.enqueue(&agent).unwrap();
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Queued);
+    assert_eq!(
+        call(
+            &mut engine,
+            1,
+            "gate.acquire",
+            json!({"class":"build","argv":["cargo","build"],"cwd":dir.path()})
+        )["status"],
+        "waiting"
+    );
+    engine.tick().unwrap();
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Queued);
+
+    let roomy = CgroupMemoryLimit {
+        current_bytes: 0,
+        ..limit.clone()
+    };
+    backend.0.lock().unwrap().cgroup_limit = Some(roomy.clone());
+    engine.tick().unwrap();
+    engine.await_work();
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
+    assert_eq!(
+        call(&mut engine, 1, "gate.poll", json!({}))["status"],
+        "granted"
+    );
+
+    let decisions = engine
+        .store
+        .events(0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, event)| Some((event.kind, event.reason?, event.admission_memory?)))
+        .collect::<Vec<_>>();
+    for ((kind, reason, memory), (expected_kind, expected_reason, expected_limit)) in
+        decisions.iter().zip([
+            ("admission", "memory", &limit),
+            ("gate_admission", "memory", &limit),
+            ("admission", "admitted", &roomy),
+            ("gate_admission", "admitted", &roomy),
+        ])
+    {
+        assert_eq!(kind, expected_kind);
+        assert_eq!(reason, expected_reason);
+        assert_eq!(memory.bytes, expected_limit.remaining_bytes());
+        assert_eq!(memory.bound, MemoryBound::Cgroup(expected_limit.clone()));
+    }
+    assert_eq!(decisions.len(), 4);
+}
+
+#[test]
+fn history_quantile_inflation_and_minimum_change_the_agent_estimate() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(0);
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let repo = dir.path().to_owned();
+    let signature = CommandSignature::new(&repo, &["codex".into()]);
+    for n in 1..=10 {
+        engine
+            .store
+            .sample(
+                &signature_string(&signature).unwrap(),
+                &Sample {
+                    peak_bytes: n * 100 * MB,
+                    cpu_usec: 10,
+                    memory_source: UsageSource::Cgroup,
+                    cpu_source: UsageSource::Wait4,
+                },
+            )
+            .unwrap();
+    }
+
+    for (settings, expected_mb) in [
+        ("", 900),
+        ("estimate_quantile = 0.95", 1000),
+        ("estimate_gamma = 1.2", 1080),
+        (
+            "estimate_quantile = 0.5\nestimate_gamma = 1.2\nestimate_min_mb = 650",
+            650,
+        ),
+    ] {
+        let toml = format!("[admission]\n{settings}");
+        let config = Config::from_toml(None, Some(&toml)).unwrap();
+        let run = Run {
+            agent: "codex".into(),
+            repo: repo.clone(),
+            priority: Priority::Interactive,
+        };
+        let agent = engine.run(run, repo.clone(), config).unwrap();
+        let stored = engine.get(&agent.id).unwrap();
+        assert_eq!(stored.state, AgentState::Queued);
+        assert_eq!(stored.estimate, expected_mb * MB);
+        assert_eq!(stored.memory_max, 2 * expected_mb * MB);
+        let decision = engine
+            .admission
+            .retry_next(AdmissionSample::UNAVAILABLE)
+            .unwrap();
+        assert_eq!(decision.id, agent.id);
+        assert_eq!(decision.memory.r_new_bytes, expected_mb * MB);
+        assert!(engine.admission.cancel(&agent.id));
+    }
 }
 
 #[test]
@@ -1173,8 +1305,9 @@ fn repeated_memory_high_failures_coalesce_and_escalate() {
     engine.start_monitor(agent.clone()).unwrap();
     engine.await_work();
     for tick in [1, 3, 6, 8, 9] {
-        engine.start = Instant::now() - Duration::from_secs(tick);
-        engine.tick().unwrap();
+        let now = Duration::from_secs(tick);
+        engine.start = Instant::now() - now;
+        engine.tick_at(now).unwrap();
         engine.await_work();
     }
     assert_eq!(backend.0.lock().unwrap().memory_writes, 3);

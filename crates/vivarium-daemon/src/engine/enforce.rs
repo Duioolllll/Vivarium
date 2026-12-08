@@ -241,6 +241,7 @@ impl<B: Backend> Engine<B> {
     pub(super) fn tick_at(&mut self, now: Duration) -> Result<()> {
         self.update_gate_tracking();
         let host = self.backend.platform().host_memory().ok();
+        let memory_psi = self.psi(PsiResource::Memory);
         let candidates: Vec<_> = self
             .agents
             .iter()
@@ -273,7 +274,7 @@ impl<B: Backend> Engine<B> {
             })
             .collect();
         if let Some(memory) = host {
-            self.plan_pressure(now, memory, &candidates);
+            self.plan_pressure(now, memory, memory_psi, &candidates);
         } else {
             self.pressure_label = Some("unavailable".into());
         }
@@ -298,28 +299,42 @@ impl<B: Backend> Engine<B> {
             }
         }
 
-        if let Some(host) = host {
+        if let Some(host) = host.filter(|_| self.admission.has_queued()) {
+            self.refresh_agent_admission_usage();
+            let sample = self.admission_sample(host, memory_psi);
             while !self.flights.iter().any(|(id, flight)| {
                 flight.kind == Work::Restore && self.admission.queue_position(id) == Some(1)
             }) {
-                let Some(decision) = self.admission.retry_next(host) else {
+                let Some(decision) = self.admission.retry_next(sample.clone()) else {
                     break;
                 };
                 if !decision.admitted() {
                     break;
                 }
+                self.record_admission(
+                    "admission",
+                    Some(&decision.id),
+                    decision.reason.as_str(),
+                    &decision.memory,
+                );
                 self.apply_admission(decision)?;
             }
         }
         Ok(())
     }
 
-    fn plan_pressure(&mut self, now: Duration, memory: HostMemory, candidates: &[AgentPressure]) {
+    fn plan_pressure(
+        &mut self,
+        now: Duration,
+        memory: HostMemory,
+        memory_psi: Metric<Psi>,
+        candidates: &[AgentPressure],
+    ) {
         let plan = self.pressure.tick(
             PressureSample {
                 now,
                 memory,
-                memory_psi: self.psi(PsiResource::Memory),
+                memory_psi,
                 cpu_psi: self.psi(PsiResource::Cpu),
                 io_psi: self.psi(PsiResource::Io),
             },
@@ -456,9 +471,32 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    pub(super) fn admission_memory(&mut self) -> HostMemory {
+    pub(super) fn admission_memory(&mut self) -> AdmissionSample {
         self.sample_builds();
-        let platform = self.backend.platform();
+        self.refresh_agent_admission_usage();
+        let Ok(host) = self.backend.platform().host_memory() else {
+            return AdmissionSample::UNAVAILABLE;
+        };
+        let memory_psi = if self.admission.uses_memory_psi() {
+            self.psi(PsiResource::Memory)
+        } else {
+            Metric::Unavailable
+        };
+        self.admission_sample(host, memory_psi)
+    }
+
+    fn admission_sample(&self, host: HostMemory, memory_psi: Metric<Psi>) -> AdmissionSample {
+        let Ok(limit) = self.backend.platform().admission_cgroup_limit() else {
+            return AdmissionSample::UNAVAILABLE;
+        };
+        AdmissionSample {
+            total_bytes: host.total,
+            available: AvailableMemory::new(host, limit),
+            memory_psi,
+        }
+    }
+
+    fn refresh_agent_admission_usage(&mut self) {
         for agent in self.agents.values() {
             if agent.state == AgentState::Starting {
                 continue;
@@ -469,7 +507,6 @@ impl<B: Backend> Engine<B> {
             let usage = self.backend.admission_usage(record);
             self.admission.update_usage(&agent.id, usage);
         }
-        platform.host_memory().unwrap_or(UNKNOWN_MEMORY)
     }
 
     fn psi(&self, resource: PsiResource) -> Metric<Psi> {
@@ -618,6 +655,7 @@ impl<B: Backend> Engine<B> {
                 snapshot: None,
                 count: Some(1),
                 errno,
+                admission_memory: None,
             };
             self.store.event(&event).map(|seq| {
                 self.enforcement_events.insert(key, (seq, 1));

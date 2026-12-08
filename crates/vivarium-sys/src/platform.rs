@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
+use vivarium_core::admission::CgroupMemoryLimit;
 use vivarium_core::{
     AgentId, Capabilities, CgroupUsage, HostMemory, Limits, Metric, OwnershipRecord, Platform,
     PlatformError, PressureControls, Psi, PsiResource,
@@ -29,6 +30,7 @@ pub struct LinuxPlatform {
     namespace: String,
     executable: PathBuf,
     capabilities: Capabilities,
+    manager_group: Option<PathBuf>,
     records: Mutex<BTreeMap<AgentId, OwnershipRecord>>,
 }
 
@@ -66,11 +68,13 @@ impl LinuxPlatform {
             }
             Err(e) => return Err(io_error(&path, e)),
         };
+        let (capabilities, manager_group) = doctor::detect_with_group();
         Ok(Self {
             state,
             namespace,
             executable,
-            capabilities: doctor::detect(),
+            capabilities,
+            manager_group,
             records: Mutex::new(BTreeMap::new()),
         })
     }
@@ -124,7 +128,7 @@ impl LinuxPlatform {
     ) -> Result<bool, PlatformError> {
         // Older versions deleted receipts after bootstrap failure. A delegated
         // scope still provides independent evidence of any remaining processes.
-        let suffix = Path::new("vivarium.slice")
+        let suffix = Path::new(cgroup::VIVARIUM_SLICE)
             .join(tmux::unit(&record.agent))
             .join(cgroup::WORKLOAD);
         let scope = cgroup::absolute(&record.cgroup).and_then(|pane| {
@@ -759,7 +763,7 @@ fn scope_of(agent: &AgentId, relative: Option<&str>) -> Result<PathBuf, Platform
         && group
             .parent()
             .and_then(Path::file_name)
-            .is_some_and(|name| name == "vivarium.slice")
+            .is_some_and(|name| name == cgroup::VIVARIUM_SLICE)
         && fs::metadata(&group).is_ok_and(|metadata| metadata.uid() == crate::uid());
     if !valid {
         return Err(refused(
@@ -791,6 +795,13 @@ impl Platform for LinuxPlatform {
 
     fn host_memory(&self) -> Result<HostMemory, PlatformError> {
         procfs::host_memory()
+    }
+
+    fn admission_cgroup_limit(&self) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
+        match &self.manager_group {
+            Some(group) => cgroup::admission_memory_limit(group),
+            None => Ok(None),
+        }
     }
 
     fn host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError> {

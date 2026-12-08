@@ -58,7 +58,13 @@ impl Default for Config {
 #[serde(default, deny_unknown_fields)]
 pub struct AdmissionConfig {
     pub headroom: f64,
+    pub dynamic_headroom: bool,
+    pub headroom_min_mb: u64,
+    pub pressure_beta: f64,
     pub default_estimate_mb: u64,
+    pub estimate_quantile: f64,
+    pub estimate_gamma: f64,
+    pub estimate_min_mb: u64,
     pub max_agents: usize,
     pub hard_limit_factor: f64,
 }
@@ -67,7 +73,13 @@ impl Default for AdmissionConfig {
     fn default() -> Self {
         Self {
             headroom: 0.15,
+            dynamic_headroom: false,
+            headroom_min_mb: 0,
+            pressure_beta: 0.0,
             default_estimate_mb: 1500,
+            estimate_quantile: 0.90,
+            estimate_gamma: 1.0,
+            estimate_min_mb: 0,
             max_agents: 8,
             hard_limit_factor: 2.0,
         }
@@ -293,8 +305,28 @@ impl Config {
                 "admission.headroom",
             ),
             (
+                admission.headroom_min_mb <= u64::MAX / MB,
+                "admission.headroom_min_mb",
+            ),
+            (
+                admission.pressure_beta.is_finite() && admission.pressure_beta >= 0.0,
+                "admission.pressure_beta",
+            ),
+            (
                 (1..=u64::MAX / MB).contains(&admission.default_estimate_mb),
                 "admission.default_estimate_mb",
+            ),
+            (
+                admission.estimate_quantile > 0.0 && admission.estimate_quantile <= 1.0,
+                "admission.estimate_quantile",
+            ),
+            (
+                admission.estimate_gamma.is_finite() && admission.estimate_gamma >= 1.0,
+                "admission.estimate_gamma",
+            ),
+            (
+                admission.estimate_min_mb <= u64::MAX / MB,
+                "admission.estimate_min_mb",
             ),
             (admission.max_agents > 0, "admission.max_agents"),
             (
@@ -420,6 +452,10 @@ mod tests {
                 r#"
                 [admission]
                 headroom = 0.2
+                dynamic_headroom = true
+                pressure_beta = 0.25
+                headroom_min_mb = 2000
+                estimate_quantile = 0.95
                 max_agents = 2
                 [gate.build]
                 tokens = "auto"
@@ -432,6 +468,8 @@ mod tests {
             Some(
                 r#"
                 [admission]
+                estimate_gamma = 1.2
+                estimate_min_mb = 1800
                 max_agents = 3
                 [pressure.memory]
                 psi_full_avg10 = 9
@@ -447,6 +485,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.admission.headroom, 0.2);
+        assert!(config.admission.dynamic_headroom);
+        assert_eq!(config.admission.pressure_beta, 0.25);
+        assert_eq!(config.admission.headroom_min_mb, 2000);
+        assert_eq!(config.admission.estimate_quantile, 0.95);
+        assert_eq!(config.admission.estimate_gamma, 1.2);
+        assert_eq!(config.admission.estimate_min_mb, 1800);
         assert_eq!(config.admission.max_agents, 3);
         assert_eq!(config.pressure.memory.psi_full_avg10, 9.0);
         assert_eq!(config.pressure.memory.psi_some_avg10, 10.0);
@@ -480,6 +524,9 @@ mod tests {
     fn rejects_unknown_or_invalid_settings() {
         for input in [
             "[admission]\nheadroom = nan",
+            "[admission]\npressure_beta = inf",
+            "[admission]\nestimate_gamma = 0.9",
+            "[admission]\nestimate_quantile = 0",
             "[admission]\nhard_limit_factor = 0.1",
             "[admission]\nmax_agents = 0",
             "[admission]\nheadrom = 0.2",

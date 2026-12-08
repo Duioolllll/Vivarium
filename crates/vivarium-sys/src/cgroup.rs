@@ -9,6 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use vivarium_core::admission::{CgroupMemoryLimit, MemoryControl};
 use vivarium_core::gate::{BuildCgroup, BuildUsage};
 use vivarium_core::{CgroupUsage, Limits, PlatformError, Psi};
 
@@ -16,6 +17,7 @@ use crate::procfs::{self, keyed_u64, metric};
 use crate::{io_error, other, unavailable};
 
 pub const MOUNT: &str = "/sys/fs/cgroup";
+pub(crate) const VIVARIUM_SLICE: &str = "vivarium.slice";
 pub(crate) const WORKLOAD: &str = "workload";
 pub(crate) const AGENT: &str = "agent";
 pub(crate) const PANE: &str = "pane";
@@ -76,6 +78,60 @@ pub(crate) fn controllers(path: &Path) -> BTreeSet<String> {
     read(&path.join("cgroup.controllers"))
         .map(|text| text.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default()
+}
+
+/// The slice can be absent before the first transient scope starts. Each
+/// surviving ancestor's usage includes any other workloads sharing its limit.
+pub(crate) fn admission_memory_limit(
+    manager: &Path,
+) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
+    tightest_memory_limit(&manager.join(VIVARIUM_SLICE), Path::new(MOUNT))
+}
+
+fn tightest_memory_limit(
+    slice: &Path,
+    root: &Path,
+) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
+    let mut tightest: Option<CgroupMemoryLimit> = None;
+    for path in slice.ancestors().take_while(|path| path.starts_with(root)) {
+        let max = finite_limit(&path.join(MemoryControl::Max.file_name()))?;
+        let high = finite_limit(&path.join(MemoryControl::High.file_name()))?;
+        let (control, limit_bytes) = match (max, high) {
+            (Some(max), Some(high)) if high < max => (MemoryControl::High, high),
+            (Some(max), _) => (MemoryControl::Max, max),
+            (None, Some(high)) => (MemoryControl::High, high),
+            (None, None) => continue,
+        };
+        let limit = CgroupMemoryLimit {
+            path: path.to_owned(),
+            control,
+            limit_bytes,
+            current_bytes: number_required(&path.join("memory.current"))?,
+        };
+        if tightest
+            .as_ref()
+            .map_or(true, |old| limit.remaining_bytes() < old.remaining_bytes())
+        {
+            tightest = Some(limit);
+        }
+    }
+    Ok(tightest)
+}
+
+fn finite_limit(path: &Path) -> Result<Option<u64>, PlatformError> {
+    match read(path) {
+        Ok(text) if text.trim() == "max" => Ok(None),
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| other(format!("invalid memory limit in {}", path.display()))),
+        // The root and cgroups without an enabled memory controller lack these files.
+        Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Keep an open directory descriptor so changes to the namespace cannot redirect a write.
@@ -478,5 +534,58 @@ mod tests {
     #[test]
     fn requires_full_for_memory_pressure() {
         assert!(memory_psi("some avg10=1 avg60=2 avg300=3 total=4").is_none());
+    }
+
+    #[test]
+    fn walks_from_slice_to_root_and_selects_tightest_remaining_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cgroup2");
+        let user = root.join("user.slice");
+        let manager = user.join("user.service");
+        let slice = manager.join(VIVARIUM_SLICE);
+        fs::create_dir_all(&slice).unwrap();
+        for (path, max, high, current) in [
+            (&slice, "4000", "5000", "0"),
+            (&manager, "max", "max", "1900"),
+            (&user, "12000", "10000", "8000"),
+            (&root, "12000", "max", "9000"),
+        ] {
+            fs::write(path.join("memory.max"), max).unwrap();
+            fs::write(path.join("memory.high"), high).unwrap();
+            fs::write(path.join("memory.current"), current).unwrap();
+        }
+        let limit = tightest_memory_limit(&slice, &root).unwrap().unwrap();
+        assert_eq!(limit.path, user);
+        assert_eq!(limit.control, MemoryControl::High);
+        assert_eq!(limit.remaining_bytes(), 2000);
+
+        fs::write(user.join("memory.high"), "max").unwrap();
+        let limit = tightest_memory_limit(&slice, &root).unwrap().unwrap();
+        assert_eq!(limit.path, root);
+        assert_eq!(limit.control, MemoryControl::Max);
+        assert_eq!(limit.remaining_bytes(), 3000);
+
+        fs::write(user.join("memory.high"), "7500").unwrap();
+        let limit = tightest_memory_limit(&slice, &root).unwrap().unwrap();
+        assert_eq!(limit.remaining_bytes(), -500);
+        fs::remove_file(user.join("memory.current")).unwrap();
+        assert!(tightest_memory_limit(&slice, &root).is_err());
+    }
+
+    #[test]
+    fn unlimited_ancestors_without_an_active_slice_have_no_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manager = root.join("user.service");
+        fs::create_dir(&manager).unwrap();
+        fs::write(manager.join("memory.max"), "max").unwrap();
+        fs::write(manager.join("memory.high"), "max").unwrap();
+        let slice = manager.join(VIVARIUM_SLICE);
+        assert_eq!(tightest_memory_limit(&slice, root).unwrap(), None);
+        fs::write(manager.join("memory.high"), "1000").unwrap();
+        fs::write(manager.join("memory.current"), "250").unwrap();
+        let limit = tightest_memory_limit(&slice, root).unwrap().unwrap();
+        assert_eq!(limit.path, manager);
+        assert_eq!(limit.remaining_bytes(), 750);
     }
 }

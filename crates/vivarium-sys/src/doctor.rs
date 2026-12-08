@@ -2,13 +2,31 @@
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use vivarium_core::{Capabilities, Metric, PsiResource};
+use vivarium_core::{admission::AvailableMemory, Capabilities, Metric, PlatformError, PsiResource};
 
 use crate::{cgroup, procfs};
 
 pub fn detect() -> Capabilities {
+    detect_with_group().0
+}
+
+pub fn report() -> (Capabilities, Result<AvailableMemory, PlatformError>) {
+    let (caps, group) = detect_with_group();
+    let available = (|| {
+        let host = procfs::host_memory()?;
+        let limit = group
+            .as_deref()
+            .map(cgroup::admission_memory_limit)
+            .transpose()?
+            .flatten();
+        Ok(AvailableMemory::new(host, limit))
+    })();
+    (caps, available)
+}
+
+pub(crate) fn detect_with_group() -> (Capabilities, Option<PathBuf>) {
     let cgroup2 = cgroup::unified();
     let mut capabilities = Capabilities {
         cgroup2,
@@ -17,7 +35,7 @@ pub fn detect() -> Capabilities {
         ..Capabilities::default()
     };
     if !cgroup2 || !fs::read_to_string("/proc/1/comm").is_ok_and(|name| name.trim() == "systemd") {
-        return capabilities;
+        return (capabilities, None);
     }
     let manager = Command::new("systemctl")
         .args(["--user", "is-system-running"])
@@ -28,7 +46,7 @@ pub fn detect() -> Capabilities {
             "running" | "degraded"
         )
     }) {
-        return capabilities;
+        return (capabilities, None);
     }
     let result = Command::new("systemctl")
         .args(["--user", "show", "-p", "ControlGroup", "--value"])
@@ -38,12 +56,12 @@ pub fn detect() -> Capabilities {
         .filter(|out| out.status.success())
         .and_then(|out| cgroup::absolute(String::from_utf8_lossy(&out.stdout).trim()))
     else {
-        return capabilities;
+        return (capabilities, None);
     };
     if group == Path::new(cgroup::MOUNT)
         || !fs::metadata(&group).is_ok_and(|metadata| metadata.uid() == crate::uid())
     {
-        return capabilities;
+        return (capabilities, None);
     }
 
     let controllers = cgroup::controllers(&group);
@@ -57,7 +75,7 @@ pub fn detect() -> Capabilities {
         capabilities.cgroup_freeze = group.join("cgroup.freeze").is_file();
         capabilities.cgroup_kill = group.join("cgroup.kill").is_file();
     }
-    capabilities
+    (capabilities, Some(group))
 }
 
 pub(crate) fn fallback(mut caps: Capabilities) -> Capabilities {

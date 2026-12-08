@@ -82,7 +82,7 @@ pub struct Psi {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HostMemory {
     pub total: u64,
-    /// `A` in the admission formula.
+    /// Linux `MemAvailable`, before applying any admission cgroup bound.
     pub available: u64,
     pub swap_total: u64,
     pub swap_free: u64,
@@ -166,6 +166,8 @@ pub struct Event {
     pub count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errno: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_memory: Option<admission::AvailableMemory>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -197,6 +199,11 @@ pub enum PlatformError {
 pub trait Platform: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn host_memory(&self) -> Result<HostMemory, PlatformError>;
+    fn admission_cgroup_limit(
+        &self,
+    ) -> Result<Option<admission::CgroupMemoryLimit>, PlatformError> {
+        Ok(None)
+    }
     fn host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError>;
 
     fn create_agent_scope(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError>;

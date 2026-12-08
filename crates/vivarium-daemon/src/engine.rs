@@ -13,8 +13,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Local, SecondsFormat};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use vivarium_core::admission::{Admission, Decision, Job};
-use vivarium_core::config::{Config, MB};
+use vivarium_core::admission::{
+    Admission, AdmissionSample, AvailableMemory, Decision, Job, MemoryDecision,
+};
+use vivarium_core::config::{AdmissionConfig, Config, MB};
 use vivarium_core::gate::{BuildCgroup, BuildGate, BuildUsage};
 use vivarium_core::history::{CommandSignature, History};
 use vivarium_core::pressure::PressureController;
@@ -30,12 +32,6 @@ use work::{Flight, Workers};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const TERM_GRACE: Duration = Duration::from_secs(2);
-const UNKNOWN_MEMORY: HostMemory = HostMemory {
-    total: 0,
-    available: 0,
-    swap_total: 0,
-    swap_free: 0,
-};
 
 /// Host operations beyond the resource-control methods shared in `Platform`.
 /// The executable supplies this adapter at its platform boundary.
@@ -327,7 +323,8 @@ impl<B: Backend> Engine<B> {
                 agent.state = AgentState::Queued;
             }
             if agent.state.treatment().requires_admission {
-                self.admission.submit(job(&agent), UNKNOWN_MEMORY)?;
+                self.admission
+                    .submit(job(&agent), AdmissionSample::UNAVAILABLE)?;
             }
         }
         Ok(())
@@ -416,6 +413,7 @@ impl<B: Backend> Engine<B> {
             snapshot: cp.map(|cp| format!("cp-{cp}")),
             count: None,
             errno: None,
+            admission_memory: None,
         };
         agent.state = state;
         agent.reason = Some(reason.into());
@@ -435,7 +433,7 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    fn estimate(&self, signature: &CommandSignature, default: u64) -> Result<u64> {
+    fn estimate(&self, signature: &CommandSignature, config: AdmissionConfig) -> Result<u64> {
         let mut history = History::default();
         for sample in self.store.samples(&signature_string(signature)?)? {
             history.record(
@@ -444,7 +442,7 @@ impl<B: Backend> Engine<B> {
                 Metric::Value(sample.cpu_usec),
             );
         }
-        Ok(history.estimate(signature, default).memory_bytes)
+        Ok(config.estimate_bytes(history.memory_quantile(signature, config.estimate_quantile)))
     }
 
     fn run(&mut self, run: Run, repo: PathBuf, config: Config) -> Result<AgentView> {
@@ -459,7 +457,7 @@ impl<B: Backend> Engine<B> {
         }
         let provider = &config.agents[&run.agent];
         let signature = CommandSignature::new(&repo, std::slice::from_ref(&provider.cmd));
-        let estimate = self.estimate(&signature, config.admission.default_estimate_mb * MB)?;
+        let estimate = self.estimate(&signature, config.admission)?;
         let agent = Agent {
             id: id.clone(),
             provider: run.agent,
@@ -482,10 +480,44 @@ impl<B: Backend> Engine<B> {
     fn enqueue(&mut self, agent: &Agent) -> Result<()> {
         let host = self.admission_memory();
         let decision = self.admission.submit(job(agent), host)?;
+        self.record_admission(
+            "admission",
+            Some(&agent.id),
+            decision.reason.as_str(),
+            &decision.memory,
+        );
         if decision.admitted() {
             self.apply_admission(decision)?;
         }
         Ok(())
+    }
+
+    fn record_admission(
+        &self,
+        kind: &str,
+        agent: Option<&AgentId>,
+        reason: &str,
+        memory: &MemoryDecision,
+    ) {
+        let event = Event {
+            ts: timestamp(),
+            agent: agent.cloned(),
+            kind: kind.into(),
+            reason: Some(reason.into()),
+            from: None,
+            to: None,
+            mem_mb: None,
+            snapshot: None,
+            count: None,
+            errno: None,
+            admission_memory: Some(AvailableMemory {
+                bytes: memory.a_bytes,
+                bound: memory.a_bound.clone(),
+            }),
+        };
+        if self.store.event(&event).is_err() {
+            eprintln!("vivarium: cannot record admission decision");
+        }
     }
 
     fn apply_admission(&mut self, decision: Decision) -> Result<()> {

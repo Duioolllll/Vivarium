@@ -147,7 +147,7 @@ impl Backend for Linux {
 }
 
 pub fn doctor() -> Result<()> {
-    let caps = vivarium_sys::doctor::detect();
+    let (caps, admission_memory) = vivarium_sys::doctor::report();
     let installed = |name| {
         Command::new(name)
             .arg("--version")
@@ -181,6 +181,13 @@ pub fn doctor() -> Result<()> {
     );
     println!("memory.reclaim          {}", tool(caps.memory_reclaim));
     println!("PSI                     {}", tool(caps.psi));
+    match admission_memory {
+        Ok(memory) => println!(
+            "admission memory        {} bytes (bound by {})",
+            memory.bytes, memory.bound
+        ),
+        Err(error) => println!("admission memory        unavailable ({error})"),
+    }
     println!("tmux                    {}", tool(tmux));
     println!("git                     {}", tool(git));
     println!("inside git repo         {}", tool(repo));

@@ -26,7 +26,10 @@ const MAX_LONG_LIVED_CLIENTS: usize = 32;
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const SCHEDULER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const BUSY: i32 = -32001;
+const RESPONSE_TIMEOUT: i32 = -32002;
 
 #[derive(Debug, Clone, Deserialize, Serialize, thiserror::Error)]
 #[error("{message}")]
@@ -53,6 +56,10 @@ impl RpcError {
 
     fn busy() -> Self {
         Self::new(BUSY, "vivarium daemon is busy, retry")
+    }
+
+    fn timeout() -> Self {
+        Self::new(RESPONSE_TIMEOUT, "vivarium daemon did not answer in time")
     }
 }
 
@@ -91,12 +98,12 @@ fn read_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<usize
     Ok(size)
 }
 
-struct RequestReader {
+struct DeadlineReader {
     stream: UnixStream,
     deadline: Option<Instant>,
 }
 
-impl Read for RequestReader {
+impl Read for DeadlineReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Socket timeouts apply to individual reads. Recompute the remaining
         // time so a partial line cannot keep renewing the frame deadline.
@@ -135,18 +142,25 @@ fn call(
     client: u64,
     method: &str,
     params: Value,
+    timeout: Duration,
 ) -> Result<Reply, RpcError> {
     let (reply, wait) = mpsc::channel();
+    let unavailable = || RpcError::new(-32603, "Scheduler unavailable");
     scheduler
-        .send(Message::Request {
+        .try_send(Message::Request {
             client,
             method: method.to_owned(),
             params,
             reply,
         })
-        .map_err(|_| RpcError::new(-32603, "Scheduler unavailable"))?;
-    wait.recv()
-        .map_err(|_| RpcError::new(-32603, "Scheduler unavailable"))?
+        .map_err(|err| match err {
+            mpsc::TrySendError::Full(_) => RpcError::busy(),
+            mpsc::TrySendError::Disconnected(_) => unavailable(),
+        })?;
+    wait.recv_timeout(timeout).map_err(|err| match err {
+        mpsc::RecvTimeoutError::Timeout => RpcError::timeout(),
+        mpsc::RecvTimeoutError::Disconnected => unavailable(),
+    })?
 }
 
 enum Response {
@@ -241,6 +255,7 @@ struct ConnectionLimits {
     long_lived: Arc<SlotPool>,
     first_request_timeout: Duration,
     idle_timeout: Duration,
+    response_timeout: Duration,
 }
 
 impl Default for ConnectionLimits {
@@ -250,6 +265,7 @@ impl Default for ConnectionLimits {
             long_lived: SlotPool::new(MAX_LONG_LIVED_CLIENTS),
             first_request_timeout: FIRST_REQUEST_TIMEOUT,
             idle_timeout: IDLE_TIMEOUT,
+            response_timeout: SCHEDULER_RESPONSE_TIMEOUT,
         }
     }
 }
@@ -268,10 +284,14 @@ struct Session<'a> {
     limits: &'a ConnectionLimits,
     slot: Slot,
     gate: GateState,
+    timed_out: bool,
 }
 
 impl Session<'_> {
     fn dispatch(&mut self, method: &str, params: Value) -> Result<Reply, RpcError> {
+        if self.timed_out {
+            return Err(RpcError::timeout());
+        }
         if matches!(
             method,
             "gate.acquire" | "gate.poll" | "events.follow" | "attach"
@@ -283,10 +303,20 @@ impl Session<'_> {
                 .acquire()
                 .ok_or_else(RpcError::busy)?;
         }
-        if method == "gate.acquire" && self.gate == GateState::Idle {
+        let reply = call(
+            self.scheduler,
+            self.id,
+            method,
+            params,
+            self.limits.response_timeout,
+        );
+        if method == "gate.acquire"
+            && self.gate == GateState::Idle
+            && !matches!(&reply, Err(err) if err.code == BUSY)
+        {
             self.gate = GateState::Unconfirmed;
         }
-        let reply = call(self.scheduler, self.id, method, params)?;
+        let reply = reply.inspect_err(|err| self.timed_out = err.code == RESPONSE_TIMEOUT)?;
         if let Reply::Value(value) = &reply {
             match (method, value["status"].as_str()) {
                 ("gate.acquire" | "gate.poll", Some("waiting" | "granted")) => {
@@ -313,14 +343,6 @@ impl Session<'_> {
     }
 }
 
-impl Drop for Session<'_> {
-    fn drop(&mut self) {
-        if self.gate != GateState::Idle {
-            let _ = self.scheduler.send(Message::Disconnect(self.id));
-        }
-    }
-}
-
 fn refuse(mut stream: UnixStream) {
     // Refusals at accept time have no request ID. Do not stall the listener
     // while reporting overload to a client.
@@ -342,18 +364,34 @@ pub(crate) fn connection(stream: UnixStream, client: u64, scheduler: Scheduler) 
             limits: &limits,
             slot,
             gate: GateState::Idle,
+            timed_out: false,
         },
         Instant::now(),
     )
 }
 
-fn serve_connection(
+fn serve_connection(stream: UnixStream, session: Session<'_>, accepted: Instant) -> Result<()> {
+    let (result, disconnect) = {
+        let mut session = session;
+        let result = serve_requests(stream, &mut session, accepted);
+        let disconnect =
+            (session.gate != GateState::Idle).then_some((session.scheduler, session.id));
+        (result, disconnect)
+    };
+    // Release the connection slot before scheduling required gate cleanup.
+    if let Some((scheduler, id)) = disconnect {
+        let _ = scheduler.send(Message::Disconnect(id));
+    }
+    result
+}
+
+fn serve_requests(
     mut stream: UnixStream,
-    mut session: Session<'_>,
+    session: &mut Session<'_>,
     accepted: Instant,
 ) -> Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let mut reader = BufReader::new(RequestReader {
+    let mut reader = BufReader::new(DeadlineReader {
         stream: stream.try_clone()?,
         deadline: Some(accepted + session.limits.first_request_timeout),
     });
@@ -391,7 +429,7 @@ fn serve_connection(
             Ok(Value::Array(batch)) if !batch.is_empty() => {
                 let replies: Vec<_> = batch
                     .into_iter()
-                    .filter_map(|item| match request(&mut session, item, false) {
+                    .filter_map(|item| match request(session, item, false) {
                         Response::Json(value) => Some(value),
                         _ => None,
                     })
@@ -400,7 +438,7 @@ fn serve_connection(
                     write_line(&mut stream, &replies)?;
                 }
             }
-            Ok(value) => match request(&mut session, value, true) {
+            Ok(value) => match request(session, value, true) {
                 Response::Json(value) => write_line(&mut stream, &value)?,
                 Response::None => {}
                 Response::Follow(ack, after) => {
@@ -419,6 +457,9 @@ fn serve_connection(
                 &mut stream,
                 &error(Value::Null, RpcError::new(-32700, "Parse error")),
             )?,
+        }
+        if session.timed_out {
+            break;
         }
         reader.get_mut().deadline = if session.gate == GateState::Active {
             None
@@ -572,6 +613,7 @@ fn start_client(
                 limits: &limits,
                 slot,
                 gate: GateState::Idle,
+                timed_out: false,
             };
             let _ = serve_connection(stream, session, accepted);
         })
@@ -605,9 +647,18 @@ fn same_user(stream: &UnixStream) -> bool {
 }
 
 pub struct Client {
-    reader: BufReader<UnixStream>,
+    reader: BufReader<DeadlineReader>,
     stream: UnixStream,
     next_id: u64,
+    response_timeout: Option<Duration>,
+}
+
+fn client_response_timeout(value: Option<&str>) -> Option<Duration> {
+    match value.and_then(|value| value.parse().ok()) {
+        Some(0) => None,
+        Some(seconds) => Some(Duration::from_secs(seconds)),
+        None => Some(CLIENT_RESPONSE_TIMEOUT),
+    }
 }
 
 impl Client {
@@ -618,10 +669,17 @@ impl Client {
     }
 
     fn from_stream(stream: UnixStream) -> Result<Self> {
+        stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         Ok(Self {
-            reader: BufReader::new(stream.try_clone()?),
+            reader: BufReader::new(DeadlineReader {
+                stream: stream.try_clone()?,
+                deadline: None,
+            }),
             stream,
             next_id: 1,
+            response_timeout: client_response_timeout(
+                std::env::var("VIVARIUM_RPC_TIMEOUT_SECS").ok().as_deref(),
+            ),
         })
     }
 
@@ -635,12 +693,16 @@ impl Client {
         let response = if let Err(write_error) = sent {
             // An overloaded listener can send its refusal and close before
             // the first request reaches it. Check for that reply after EPIPE.
-            self.stream.set_read_timeout(Some(WRITE_TIMEOUT))?;
-            let response = self.read_response();
-            self.stream.set_read_timeout(None)?;
-            response.map_err(|_| write_error)?
+            self.read_reply(Some(WRITE_TIMEOUT))
+                .map_err(|_| write_error)?
         } else {
-            self.read_response()?
+            // The attach response contains the terminal's exit status.
+            let timeout = if method == "attach" {
+                None
+            } else {
+                self.response_timeout
+            };
+            self.read_reply(timeout)?
         };
         let connection_busy =
             response.get("id").is_some_and(Value::is_null) && response["error"]["code"] == BUSY;
@@ -656,6 +718,35 @@ impl Client {
             .get("result")
             .context("JSON-RPC response has no result")?;
         Ok(serde_json::from_value(value.clone())?)
+    }
+
+    fn read_reply(&mut self, timeout: Option<Duration>) -> Result<Value> {
+        let previous = self.stream.read_timeout()?;
+        self.reader.get_mut().deadline = timeout.map(|duration| {
+            let now = Instant::now();
+            now.checked_add(duration)
+                .unwrap_or(now + CLIENT_RESPONSE_TIMEOUT)
+        });
+        let reply = self.read_response();
+        self.reader.get_mut().deadline = None;
+        self.stream.set_read_timeout(previous)?;
+        if reply.as_ref().is_err_and(|err| {
+            err.downcast_ref::<io::Error>().is_some_and(|err| {
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                )
+            })
+        }) {
+            // A late response or a partial frame cannot be used by a later call.
+            let _ = self.stream.shutdown(Shutdown::Both);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for a response from the vivarium daemon",
+            )
+            .into());
+        }
+        reply
     }
 
     fn read_response(&mut self) -> Result<Value> {
@@ -749,6 +840,94 @@ mod tests {
         let rpc_error = err.downcast_ref::<RpcError>().unwrap();
         assert_eq!(rpc_error.code, BUSY);
         assert_eq!(rpc_error.message, "vivarium daemon is busy, retry");
+    }
+
+    #[test]
+    fn client_times_out_when_server_never_answers() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut client = Client::from_stream(client).unwrap();
+        client.response_timeout = Some(Duration::from_millis(40));
+        let err = client.call::<Value>("ls", json!({})).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+
+        let mut reader = BufReader::new(server);
+        let mut request = Vec::new();
+        assert!(read_line(&mut reader, &mut request).unwrap() > 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request).unwrap()["method"],
+            "ls"
+        );
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(read_line(&mut reader, &mut request).unwrap(), 0);
+    }
+
+    #[test]
+    fn client_response_timeout_accepts_overrides_and_zero() {
+        assert_eq!(client_response_timeout(None), Some(Duration::from_secs(30)));
+        assert_eq!(
+            client_response_timeout(Some("12")),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(client_response_timeout(Some("0")), None);
+        assert_eq!(
+            client_response_timeout(Some("invalid")),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn terminal_exit_and_event_frames_are_untimed() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let mut client = Client::from_stream(client).unwrap();
+        client.response_timeout = Some(Duration::ZERO);
+        write_line(&mut server, &result(json!(1), json!({"exit_code":0}))).unwrap();
+        assert_eq!(
+            client.call::<Value>("attach", json!({})).unwrap()["exit_code"],
+            0
+        );
+
+        write_line(&mut server, &json!({"ts":"2026-01-01", "type":"test"})).unwrap();
+        assert_eq!(client.next_event().unwrap().unwrap().kind, "test");
+    }
+
+    #[test]
+    fn scheduler_timeout_replies_with_error_and_releases_slot() {
+        let (scheduler, requests) = mpsc::sync_channel(1);
+        let limits = Arc::new(ConnectionLimits {
+            response_timeout: Duration::from_millis(40),
+            ..limits()
+        });
+        let (mut client, worker) = connect(1, &scheduler, &limits);
+        client.response_timeout = Some(Duration::from_secs(1));
+        let err = client.call::<Value>("ls", json!({})).unwrap_err();
+        let rpc_error = err.downcast_ref::<RpcError>().unwrap();
+        assert_eq!(rpc_error.code, -32002);
+        assert_eq!(rpc_error.message, "vivarium daemon did not answer in time");
+        assert_eq!(client.stream.read(&mut [0]).unwrap(), 0);
+        worker.unwrap().join().unwrap();
+        assert!(limits.ordinary.acquire().is_some());
+
+        let Message::Request { reply, .. } = requests.try_recv().unwrap() else {
+            panic!("expected the scheduler request");
+        };
+        assert!(reply.send(Ok(Reply::Value(json!([])))).is_err());
+    }
+
+    #[test]
+    fn full_scheduler_queue_returns_busy() {
+        let (scheduler, _requests) = mpsc::sync_channel(0);
+        let limits = Arc::new(limits());
+        let (mut client, worker) = connect(1, &scheduler, &limits);
+        client.response_timeout = Some(Duration::from_secs(1));
+        assert_busy(&mut client, "gate.acquire");
+        drop(client);
+        worker.unwrap().join().unwrap();
     }
 
     #[test]

@@ -146,67 +146,197 @@ impl Backend for Linux {
     }
 }
 
-pub fn doctor() -> Result<()> {
+pub(crate) enum DoctorProbe {
+    Standard,
+    SocketOnly,
+    VerifyDaemon(std::os::unix::net::UnixStream),
+}
+
+pub(crate) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+pub(crate) struct DoctorReport {
+    pub caps: vivarium_core::Capabilities,
+    pub admission_memory: Result<vivarium_core::admission::AvailableMemory, PlatformError>,
+    pub git: bool,
+    pub tmux: bool,
+    pub repo: bool,
+    pub socket: Option<bool>,
+    pub daemon_verified: bool,
+    pub(crate) degraded_agents: Vec<AgentId>,
+}
+
+#[derive(serde::Deserialize)]
+struct DaemonDoctor {
+    #[serde(default)]
+    pub(crate) degraded_agents: Vec<AgentId>,
+}
+
+pub(crate) fn doctor_report(probe: DoctorProbe) -> DoctorReport {
     use vivarium_sys::{run_bounded, GIT_METADATA_TIMEOUT, TMUX_TIMEOUT};
 
-    let (caps, admission_memory) = vivarium_sys::doctor::report();
-    let tool = |available| {
-        if available {
-            "available"
-        } else {
-            "unavailable"
-        }
+    let standard = matches!(probe, DoctorProbe::Standard);
+    let (caps, admission_memory) = if standard {
+        vivarium_sys::doctor::report()
+    } else {
+        vivarium_sys::doctor::report_with_timeout(PROBE_TIMEOUT)
+    };
+    let git_timeout = if standard {
+        GIT_METADATA_TIMEOUT
+    } else {
+        PROBE_TIMEOUT
+    };
+    let tmux_timeout = if standard {
+        TMUX_TIMEOUT
+    } else {
+        PROBE_TIMEOUT
     };
     let tmux =
-        run_bounded(Command::new("tmux").arg("-V"), TMUX_TIMEOUT).is_ok_and(|o| o.status.success());
-    let git = run_bounded(Command::new("git").arg("--version"), GIT_METADATA_TIMEOUT)
+        run_bounded(Command::new("tmux").arg("-V"), tmux_timeout).is_ok_and(|o| o.status.success());
+    let git = run_bounded(Command::new("git").arg("--version"), git_timeout)
         .is_ok_and(|o| o.status.success());
     let repo = git
+        && !matches!(probe, DoctorProbe::SocketOnly)
         && run_bounded(
             Command::new("git").args(["rev-parse", "--is-inside-work-tree"]),
-            GIT_METADATA_TIMEOUT,
+            git_timeout,
         )
         .is_ok_and(|output| output.status.success() && output.stdout == b"true\n");
-    println!("cgroup v2               {}", tool(caps.cgroup2));
-    println!(
-        "delegated (mem/pids/cpu/io) {}/{}/{}/{}",
-        caps.delegated_memory, caps.delegated_pids, caps.delegated_cpu, caps.delegated_io
-    );
-    println!("memory.reclaim          {}", tool(caps.memory_reclaim));
-    println!("PSI                     {}", tool(caps.psi));
-    match admission_memory {
-        Ok(memory) => println!(
-            "admission memory        {} bytes (bound by {})",
-            memory.bytes, memory.bound
-        ),
-        Err(error) => println!("admission memory        unavailable ({error})"),
-    }
-    println!("tmux                    {}", tool(tmux));
-    println!("git                     {}", tool(git));
-    println!("inside git repo         {}", tool(repo));
-    println!(
-        "process control         {}",
-        if caps.delegated_memory {
-            "cgroup v2"
-        } else {
-            "process groups"
-        }
-    );
+    let mut report = DoctorReport {
+        caps,
+        admission_memory,
+        git,
+        tmux,
+        repo,
+        socket: None,
+        daemon_verified: false,
+        degraded_agents: Vec::new(),
+    };
     if let Ok(paths) = Paths::from_env() {
-        let client = Client::connect(&paths.socket);
-        println!("daemon socket           {}", tool(client.is_ok()));
-        if let Ok(mut client) = client {
-            #[derive(serde::Deserialize)]
-            struct Doctor {
-                #[serde(default)]
-                degraded_agents: Vec<AgentId>,
+        let client = match probe {
+            DoctorProbe::Standard => Client::connect(&paths.socket),
+            DoctorProbe::VerifyDaemon(stream) => Client::for_health_check(stream, PROBE_TIMEOUT),
+            DoctorProbe::SocketOnly => {
+                report.socket = Some(connect_daemon(&paths.socket).is_ok());
+                return report;
             }
-            if let Ok(status) = client.call::<Doctor>("doctor", serde_json::json!({})) {
-                for id in status.degraded_agents {
-                    println!("agent {id}             delegated control degraded");
-                }
+        };
+        report.socket = Some(client.is_ok());
+        if let Ok(mut client) = client {
+            if let Ok(status) = client.call::<DaemonDoctor>("doctor", serde_json::json!({})) {
+                report.daemon_verified = true;
+                report.degraded_agents = status.degraded_agents;
             }
         }
     }
+    report
+}
+
+pub(crate) fn connect_daemon(path: &Path) -> Result<std::os::unix::net::UnixStream> {
+    use rustix::net::{self, sockopt, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let fd = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    // Linux uses SO_SNDTIMEO as the AF_UNIX connect deadline when the backlog is full.
+    sockopt::set_socket_timeout(&fd, sockopt::Timeout::Send, Some(PROBE_TIMEOUT))?;
+    net::connect(&fd, &SocketAddrUnix::new(path)?)?;
+    Ok(fd.into())
+}
+
+pub fn doctor() -> Result<()> {
+    print!("{}", doctor_report(DoctorProbe::Standard));
     Ok(())
+}
+
+impl std::fmt::Display for DoctorReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tool = |available| {
+            if available {
+                "available"
+            } else {
+                "unavailable"
+            }
+        };
+        let caps = &self.caps;
+        writeln!(f, "cgroup v2               {}", tool(caps.cgroup2))?;
+        writeln!(
+            f,
+            "delegated (mem/pids/cpu/io) {}/{}/{}/{}",
+            caps.delegated_memory, caps.delegated_pids, caps.delegated_cpu, caps.delegated_io
+        )?;
+        writeln!(f, "memory.reclaim          {}", tool(caps.memory_reclaim))?;
+        writeln!(f, "PSI                     {}", tool(caps.psi))?;
+        match &self.admission_memory {
+            Ok(memory) => writeln!(
+                f,
+                "admission memory        {} bytes (bound by {})",
+                memory.bytes, memory.bound
+            )?,
+            Err(error) => writeln!(f, "admission memory        unavailable ({error})")?,
+        }
+        writeln!(f, "tmux                    {}", tool(self.tmux))?;
+        writeln!(f, "git                     {}", tool(self.git))?;
+        writeln!(f, "inside git repo         {}", tool(self.repo))?;
+        writeln!(
+            f,
+            "process control         {}",
+            if caps.delegated_memory {
+                "cgroup v2"
+            } else {
+                "process groups"
+            }
+        )?;
+        if let Some(socket) = self.socket {
+            writeln!(f, "daemon socket           {}", tool(socket))?;
+        }
+        for id in &self.degraded_agents {
+            writeln!(f, "agent {id}             delegated control degraded")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vivarium_core::admission::{AvailableMemory, MemoryBound};
+
+    #[test]
+    fn doctor_output_is_unchanged() {
+        let report = DoctorReport {
+            caps: vivarium_core::Capabilities {
+                cgroup2: true,
+                psi: true,
+                ..Default::default()
+            },
+            admission_memory: Ok(AvailableMemory {
+                bytes: 8192,
+                bound: MemoryBound::MemAvailable,
+            }),
+            git: true,
+            tmux: false,
+            repo: true,
+            socket: Some(true),
+            daemon_verified: true,
+            degraded_agents: vec![AgentId("a3f2".into())],
+        };
+        assert_eq!(
+            report.to_string(),
+            concat!(
+                "cgroup v2               available\n",
+                "delegated (mem/pids/cpu/io) false/false/false/false\n",
+                "memory.reclaim          unavailable\n",
+                "PSI                     available\n",
+                "admission memory        8192 bytes (bound by MemAvailable)\n",
+                "tmux                    unavailable\n",
+                "git                     available\n",
+                "inside git repo         available\n",
+                "process control         process groups\n",
+                "daemon socket           available\n",
+                "agent a3f2             delegated control degraded\n",
+            )
+        );
+    }
 }

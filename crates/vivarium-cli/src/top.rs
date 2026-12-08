@@ -16,27 +16,30 @@ use vivarium_daemon::{AgentView, Client};
 
 const REFRESH: Duration = Duration::from_secs(1);
 
-struct Screen;
+pub(crate) struct Screen;
 
 impl Screen {
-    fn enter() -> Result<Self> {
+    pub(crate) fn enter() -> Result<Self> {
         terminal::enable_raw_mode()?;
         if let Err(error) = execute!(io::stdout(), terminal::EnterAlternateScreen) {
-            let _ = terminal::disable_raw_mode();
+            Self::restore();
             return Err(error.into());
         }
         Ok(Self)
     }
-}
-
-impl Drop for Screen {
-    fn drop(&mut self) {
+    pub(crate) fn restore() {
         let _ = terminal::disable_raw_mode();
         let _ = execute!(
             io::stdout(),
             terminal::LeaveAlternateScreen,
             crossterm::cursor::Show
         );
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        Self::restore();
     }
 }
 

@@ -13,7 +13,14 @@ pub fn detect() -> Capabilities {
 }
 
 pub fn report() -> (Capabilities, Result<AvailableMemory, PlatformError>) {
-    let (caps, group) = detect_with_group();
+    report_with_timeout(SYSTEMD_TIMEOUT)
+}
+
+/// Read the same host report with a shorter per-command probe deadline.
+pub fn report_with_timeout(
+    timeout: std::time::Duration,
+) -> (Capabilities, Result<AvailableMemory, PlatformError>) {
+    let (caps, group) = detect_with_group_timeout(timeout);
     let available = (|| {
         let host = procfs::host_memory()?;
         let limit = group
@@ -27,6 +34,10 @@ pub fn report() -> (Capabilities, Result<AvailableMemory, PlatformError>) {
 }
 
 pub(crate) fn detect_with_group() -> (Capabilities, Option<PathBuf>) {
+    detect_with_group_timeout(SYSTEMD_TIMEOUT)
+}
+
+fn detect_with_group_timeout(timeout: std::time::Duration) -> (Capabilities, Option<PathBuf>) {
     let cgroup2 = cgroup::unified();
     let mut capabilities = Capabilities {
         cgroup2,
@@ -39,7 +50,7 @@ pub(crate) fn detect_with_group() -> (Capabilities, Option<PathBuf>) {
     }
     let manager = run_bounded(
         Command::new("systemctl").args(["--user", "is-system-running"]),
-        SYSTEMD_TIMEOUT,
+        timeout,
     );
     if !manager.is_ok_and(|result| {
         matches!(
@@ -51,7 +62,7 @@ pub(crate) fn detect_with_group() -> (Capabilities, Option<PathBuf>) {
     }
     let result = run_bounded(
         Command::new("systemctl").args(["--user", "show", "-p", "ControlGroup", "--value"]),
-        SYSTEMD_TIMEOUT,
+        timeout,
     );
     let Some(group) = result
         .ok()

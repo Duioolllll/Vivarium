@@ -1,4 +1,6 @@
+mod config_cmd;
 mod gate;
+mod init;
 mod linux;
 mod top;
 
@@ -83,6 +85,13 @@ enum Action {
     },
     /// Check resource control support and required tools on this host
     Doctor,
+    /// Set up Vivarium for this machine
+    Init(init::Args),
+    /// Show the effective config or edit the global config
+    Config {
+        #[arg(long)]
+        edit: bool,
+    },
     #[command(name = "__shim", hide = true)]
     Shim {
         #[arg(long)]
@@ -135,6 +144,11 @@ fn main() {
 }
 
 fn execute(action: Action) -> Result<i32> {
+    let action = match action {
+        Action::Init(args) => return init::run(args),
+        Action::Config { edit } => return config_cmd::run(edit),
+        action => action,
+    };
     if let Action::Doctor = action {
         linux::doctor()?;
         return Ok(0);

@@ -687,6 +687,14 @@ impl Client {
         Self::from_stream(stream)
     }
 
+    /// Use an already connected socket for the onboarding health check.
+    pub fn for_health_check(stream: UnixStream, timeout: Duration) -> Result<Self> {
+        let mut client = Self::from_stream(stream)?;
+        client.stream.set_write_timeout(Some(timeout))?;
+        client.response_timeout = Some(timeout);
+        Ok(client)
+    }
+
     fn from_stream(stream: UnixStream) -> Result<Self> {
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         Ok(Self {
@@ -712,8 +720,13 @@ impl Client {
         let response = if let Err(write_error) = sent {
             // An overloaded listener can send its refusal and close before
             // the first request reaches it. Check for that reply after EPIPE.
-            self.read_reply(Some(WRITE_TIMEOUT))
-                .map_err(|_| write_error)?
+            let timeout = self
+                .stream
+                .write_timeout()
+                .ok()
+                .flatten()
+                .unwrap_or(WRITE_TIMEOUT);
+            self.read_reply(Some(timeout)).map_err(|_| write_error)?
         } else {
             // The attach response contains the terminal's exit status.
             let timeout = if method == "attach" {

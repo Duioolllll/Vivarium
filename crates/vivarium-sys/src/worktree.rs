@@ -91,6 +91,24 @@ pub fn create(
 
 /// Check a persisted worktree's Git registration and completed setup identity.
 pub fn verify_for_agent(repo: &Path, agent: &AgentId, path: &Path) -> Result<(), PlatformError> {
+    verify_setup(repo, agent, path, false)
+}
+
+/// Verify a worktree that Vivarium's state database recorded as created.
+/// The database stores a worktree only after `create` returned, so a
+/// registered worktree at the deterministic path that lacks the setup marker
+/// predates the marker. It is adopted by writing the marker; every other
+/// identity check still fails closed.
+pub fn verify_persisted(repo: &Path, agent: &AgentId, path: &Path) -> Result<(), PlatformError> {
+    verify_setup(repo, agent, path, true)
+}
+
+fn verify_setup(
+    repo: &Path,
+    agent: &AgentId,
+    path: &Path,
+    adopt_legacy: bool,
+) -> Result<(), PlatformError> {
     validate_id(agent)?;
     let root = output_path(git(repo).args(["rev-parse", "--show-toplevel"]))?;
     let branch = format!("refs/heads/vivarium/{agent}");
@@ -101,6 +119,9 @@ pub fn verify_for_agent(repo: &Path, agent: &AgentId, path: &Path) -> Result<(),
     }
     let (worktree, identity) = setup_identity(path, agent, &branch, &git_common_dir(&root)?)?;
     if !completed_setup(&worktree, &identity)? {
+        if adopt_legacy {
+            return write_json(&worktree.gitdir.join(SETUP_MARKER), &identity);
+        }
         return Err(other(format!(
             "worktree setup is incomplete at {}: missing {SETUP_MARKER}",
             path.display()

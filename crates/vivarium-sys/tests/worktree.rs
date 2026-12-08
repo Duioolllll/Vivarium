@@ -146,6 +146,25 @@ fn failed_copy_preserves_checkout_and_retry_finishes_setup() {
 }
 
 #[test]
+fn persisted_worktree_without_marker_is_adopted_but_strict_check_fails() {
+    let repo = Repo::new();
+    let root = &repo.0;
+    let agent = AgentId("legacy".into());
+    let path = worktree::create(root, &agent, &[]).unwrap();
+    let gitdir = git(&path, &["rev-parse", "--absolute-git-dir"], None);
+    let marker = Path::new(&gitdir).join("vivarium-setup.json");
+    // Worktrees created before the setup marker existed have none.
+    fs::remove_file(&marker).unwrap();
+    assert!(worktree::verify_for_agent(root, &agent, &path).is_err());
+    worktree::verify_persisted(root, &agent, &path).unwrap();
+    assert!(marker.is_file());
+    worktree::verify_for_agent(root, &agent, &path).unwrap();
+    // A mismatched path still fails closed even for persisted worktrees.
+    let other = AgentId("other".into());
+    assert!(worktree::verify_persisted(root, &other, &path).is_err());
+}
+
+#[test]
 fn resumes_setup_after_git_worktree_add() {
     let repo = Repo::new();
     let root = &repo.0;

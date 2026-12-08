@@ -3,14 +3,17 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use vivarium_core::{AgentId, PlatformError};
 
-use crate::{checked, io_error, lock, other, random_hex, validate_id};
+use crate::{
+    checked, checked_input, io_error, lock, other, random_hex, run_bounded, validate_id,
+    GIT_METADATA_TIMEOUT, GIT_WORKTREE_TIMEOUT,
+};
 
 pub fn create(
     repo: &Path,
@@ -25,10 +28,11 @@ pub fn create(
     let common =
         output_path(git(&root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?;
     let _guard = lock(&common.join("vivarium-worktrees.lock"))?;
-    let status = git(&root)
-        .args(["show-ref", "--verify", "--quiet", &branch_ref])
-        .status()
-        .map_err(|e| io_error(&root, e))?;
+    let status = run_bounded(
+        git(&root).args(["show-ref", "--verify", "--quiet", &branch_ref]),
+        GIT_METADATA_TIMEOUT,
+    )?
+    .status;
     match status.code() {
         Some(1) => {}
         Some(0) => return Err(other(format!("branch {branch} already exists"))),
@@ -47,7 +51,7 @@ pub fn create(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(io_error(&path, err)),
     }
-    checked(
+    checked_worktree(
         git(&root)
             .args([
                 "-c",
@@ -65,12 +69,12 @@ pub fn create(
         .iter()
         .try_for_each(|rel| copy_file(&root, &path, rel))
     {
-        checked(
+        checked_worktree(
             git(&root)
                 .args(["worktree", "remove", "--force", "--"])
                 .arg(&path),
         )
-        .and_then(|_| checked(git(&root).args(["update-ref", "-d", &branch_ref, &base])))
+        .and_then(|_| checked_worktree(git(&root).args(["update-ref", "-d", &branch_ref, &base])))
         .map_err(|cleanup| other(format!("{error}; worktree cleanup failed: {cleanup}")))?;
         return Err(error);
     }
@@ -128,14 +132,14 @@ pub fn restore_with_registration(
     register(prior.number)?;
     let scratch = Scratch::new(&worktree.gitdir)?;
     let stage = scratch.0.join("staged");
-    checked(index_git(&worktree.path, &stage).args(["read-tree", &target_index]))?;
+    checked_worktree(index_git(&worktree.path, &stage).args(["read-tree", &target_index]))?;
     held_index.prepare(&stage)?;
 
     let update = scratch.0.join("update");
-    checked(index_git(&worktree.path, &update).args(["read-tree", &prior.tree]))?;
+    checked_worktree(index_git(&worktree.path, &update).args(["read-tree", &prior.tree]))?;
     protect_untracked(&worktree.path, &update, &prior.tree, &target_tree)?;
-    checked(index_git(&worktree.path, &update).args(["update-index", "--refresh"]))?;
-    checked(index_git(&worktree.path, &update).args([
+    checked_worktree(index_git(&worktree.path, &update).args(["update-index", "--refresh"]))?;
+    checked_worktree(index_git(&worktree.path, &update).args([
         "read-tree",
         "-n",
         "-m",
@@ -143,7 +147,7 @@ pub fn restore_with_registration(
         &prior.tree,
         &target_tree,
     ]))?;
-    checked(index_git(&worktree.path, &update).args([
+    checked_worktree(index_git(&worktree.path, &update).args([
         "read-tree",
         "-m",
         "-u",
@@ -157,7 +161,7 @@ pub fn restore_with_registration(
         ))
     })?;
     if let Err(err) = held_index.install(&worktree) {
-        let rollback = checked(index_git(&worktree.path, &update).args([
+        let rollback = checked_worktree(index_git(&worktree.path, &update).args([
             "read-tree",
             "-m",
             "-u",
@@ -178,7 +182,7 @@ fn protect_untracked(
     current: &str,
     target: &str,
 ) -> Result<(), PlatformError> {
-    let output = checked(git(path).args([
+    let output = checked_worktree(git(path).args([
         "diff-tree",
         "-r",
         "--no-renames",
@@ -188,7 +192,8 @@ fn protect_untracked(
         current,
         target,
     ]))?;
-    let current = checked(git(path).args(["ls-tree", "-r", "--name-only", "-z", current]))?;
+    let current =
+        checked_worktree(git(path).args(["ls-tree", "-r", "--name-only", "-z", current]))?;
     let tracked: BTreeSet<_> = nul_fields(&current.stdout).collect();
     for file in nul_fields(&output.stdout) {
         let relative = Path::new(OsStr::from_bytes(file));
@@ -203,7 +208,7 @@ fn protect_untracked(
             match fs::symlink_metadata(&full) {
                 Ok(meta) if meta.is_dir() && candidate != relative => continue,
                 Ok(meta) if meta.is_dir() => {
-                    let others = checked(
+                    let others = checked_worktree(
                         index_git(path, index)
                             .args(["--literal-pathspecs", "ls-files", "--others", "-z", "--"])
                             .arg(candidate),
@@ -339,16 +344,18 @@ fn save(
     match fs::copy(worktree.gitdir.join("index"), &index) {
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            checked(index_git(path, &index).args(["read-tree", &head]))?;
+            checked_worktree(index_git(path, &index).args(["read-tree", &head]))?;
         }
         Err(err) => return Err(io_error(&index, err)),
     }
-    let staged = text(index_git(path, &index).args(["write-tree"]))?;
+    let staged = git_text(checked_worktree(
+        index_git(path, &index).args(["write-tree"]),
+    )?)?;
     let staged_commit = commit_tree(path, &staged, &[&head], "Vivarium staged files")?;
     let tracked_index =
-        checked(index_git(path, &index).args(["ls-files", "--cached", "-z"]))?.stdout;
+        checked_worktree(index_git(path, &index).args(["ls-files", "--cached", "-z"]))?.stdout;
     let tracked_head =
-        checked(git(path).args(["ls-tree", "-r", "--name-only", "-z", &head]))?.stdout;
+        checked_worktree(git(path).args(["ls-tree", "-r", "--name-only", "-z", &head]))?.stdout;
     let untracked = listed_untracked(path, copy_untracked)?;
     let mut paths: BTreeSet<Vec<u8>> = nul_fields(&tracked_index)
         .chain(nul_fields(&tracked_head))
@@ -372,8 +379,8 @@ fn save(
         "-z",
         "--stdin",
     ]);
-    checked_input(&mut update, &input)?;
-    let tree = text(index_git(path, &index).arg("write-tree"))?;
+    checked_input(&mut update, GIT_WORKTREE_TIMEOUT, &input)?;
+    let tree = git_text(checked_worktree(index_git(path, &index).arg("write-tree"))?)?;
     let commit = commit_tree(path, &tree, &[&head, &staged_commit], "Vivarium checkpoint")?;
 
     let prefix = ref_prefix(agent);
@@ -390,7 +397,7 @@ fn save(
         .checked_add(1)
         .ok_or_else(|| other("checkpoint number overflow"))?;
     let reference = format!("{prefix}{number}");
-    checked(git(path).args(["update-ref", &reference, &commit, ""]))?;
+    checked_worktree(git(path).args(["update-ref", &reference, &commit, ""]))?;
     Ok(Checkpoint { number, tree })
 }
 
@@ -409,7 +416,7 @@ fn commit_tree(
     for parent in parents {
         cmd.args(["-p", parent]);
     }
-    text(cmd.args(["-m", message]))
+    git_text(checked_worktree(cmd.args(["-m", message]))?)
 }
 
 fn ref_prefix(agent: &AgentId) -> String {
@@ -438,40 +445,23 @@ fn index_git(dir: &Path, index: &Path) -> Command {
 }
 
 fn text(cmd: &mut Command) -> Result<String, PlatformError> {
-    let output = checked(cmd)?;
+    git_text(checked(cmd, GIT_METADATA_TIMEOUT)?)
+}
+
+fn git_text(output: Output) -> Result<String, PlatformError> {
     String::from_utf8(output.stdout)
         .map(|text| text.trim().to_owned())
         .map_err(other)
 }
 
 fn output_path(cmd: &mut Command) -> Result<PathBuf, PlatformError> {
-    let output = checked(cmd)?;
+    let output = checked(cmd, GIT_METADATA_TIMEOUT)?;
     let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
     Ok(PathBuf::from(OsStr::from_bytes(path)))
 }
 
-fn checked_input(cmd: &mut Command, input: &[u8]) -> Result<Output, PlatformError> {
-    let program = PathBuf::from(cmd.get_program());
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| io_error(&program, e))?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let (output, wrote) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(input));
-        (
-            child.wait_with_output(),
-            writer.join().expect("Git input writer"),
-        )
-    });
-    let output = output.map_err(|e| io_error(&program, e))?;
-    if !output.status.success() {
-        return Err(other(String::from_utf8_lossy(&output.stderr).trim()));
-    }
-    wrote.map_err(|e| io_error(&program, e))?;
-    Ok(output)
+fn checked_worktree(cmd: &mut Command) -> Result<Output, PlatformError> {
+    checked(cmd, GIT_WORKTREE_TIMEOUT)
 }
 
 fn listed_untracked(root: &Path, paths: &[String]) -> Result<Vec<PathBuf>, PlatformError> {
@@ -481,7 +471,7 @@ fn listed_untracked(root: &Path, paths: &[String]) -> Result<Vec<PathBuf>, Platf
     for path in paths {
         safe_relative(Path::new(path))?;
     }
-    let bytes = checked(
+    let bytes = checked_worktree(
         git(root)
             .args(["--literal-pathspecs", "ls-files", "--others", "-z", "--"])
             .args(paths),

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use vivarium_core::{admission::AvailableMemory, Capabilities, Metric, PlatformError, PsiResource};
 
-use crate::{cgroup, procfs};
+use crate::{cgroup, procfs, run_bounded, SYSTEMD_TIMEOUT};
 
 pub fn detect() -> Capabilities {
     detect_with_group().0
@@ -37,9 +37,10 @@ pub(crate) fn detect_with_group() -> (Capabilities, Option<PathBuf>) {
     if !cgroup2 || !fs::read_to_string("/proc/1/comm").is_ok_and(|name| name.trim() == "systemd") {
         return (capabilities, None);
     }
-    let manager = Command::new("systemctl")
-        .args(["--user", "is-system-running"])
-        .output();
+    let manager = run_bounded(
+        Command::new("systemctl").args(["--user", "is-system-running"]),
+        SYSTEMD_TIMEOUT,
+    );
     if !manager.is_ok_and(|result| {
         matches!(
             String::from_utf8_lossy(&result.stdout).trim(),
@@ -48,9 +49,10 @@ pub(crate) fn detect_with_group() -> (Capabilities, Option<PathBuf>) {
     }) {
         return (capabilities, None);
     }
-    let result = Command::new("systemctl")
-        .args(["--user", "show", "-p", "ControlGroup", "--value"])
-        .output();
+    let result = run_bounded(
+        Command::new("systemctl").args(["--user", "show", "-p", "ControlGroup", "--value"]),
+        SYSTEMD_TIMEOUT,
+    );
     let Some(group) = result
         .ok()
         .filter(|out| out.status.success())

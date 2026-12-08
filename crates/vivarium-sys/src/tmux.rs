@@ -15,7 +15,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use vivarium_core::{AgentId, PlatformError};
 
-use crate::{cgroup, checked, io_error, other, procfs};
+use crate::{cgroup, checked, io_error, other, procfs, SYSTEMD_TIMEOUT, TMUX_TIMEOUT};
 
 pub const AGENT_ENV: &str = "VIVARIUM_AGENT_ID";
 pub const OWNER_ENV: &str = "VIVARIUM_OWNER_TOKEN";
@@ -121,7 +121,12 @@ pub(crate) fn create(
         .arg(&pane_args[1])
         .arg(ENTRYPOINT)
         .arg(&pane_args[0]);
-    let result = checked(&mut cmd)?;
+    let timeout = if scoped {
+        SYSTEMD_TIMEOUT
+    } else {
+        TMUX_TIMEOUT
+    };
+    let result = checked(&mut cmd, timeout)?;
     let session_id = String::from_utf8_lossy(&result.stdout).trim().to_owned();
     if !session_id
         .strip_prefix('$')
@@ -160,7 +165,7 @@ pub(crate) fn pane(dir: &Path, session: &str) -> Result<Pane, PlatformError> {
     let format = "#{session_id}\t#{session_name}\t#{pane_pid}\t#{pid}\t#{pane_id}\t#{pane_dead}";
     let mut cmd = command(dir);
     cmd.args(["list-panes", "-s", "-t", session, "-F", format]);
-    let output = checked(&mut cmd)?;
+    let output = checked(&mut cmd, TMUX_TIMEOUT)?;
     let fields: Vec<_> = String::from_utf8_lossy(&output.stdout)
         .trim_end()
         .split('\t')
@@ -181,7 +186,7 @@ pub(crate) fn pane(dir: &Path, session: &str) -> Result<Pane, PlatformError> {
     let value = |key: &str| -> Result<String, PlatformError> {
         let mut cmd = command(dir);
         cmd.args(["show-environment", "-t", session, key]);
-        let output = checked(&mut cmd)?;
+        let output = checked(&mut cmd, TMUX_TIMEOUT)?;
         let text = String::from_utf8_lossy(&output.stdout);
         text.trim_end()
             .strip_prefix(&format!("{key}="))
@@ -201,11 +206,14 @@ pub(crate) fn pane(dir: &Path, session: &str) -> Result<Pane, PlatformError> {
 
 pub(crate) fn kill_new_server(dir: &Path) {
     // Used only for a private slot newly created by this launch attempt.
-    let _ = command(dir).arg("kill-server").output();
+    let _ = checked(command(dir).arg("kill-server"), TMUX_TIMEOUT);
 }
 
 pub(crate) fn configure_session(dir: &Path, session: &str) -> Result<(), PlatformError> {
-    checked(command(dir).args(["set-option", "-t", session, "status", "off"]))?;
+    checked(
+        command(dir).args(["set-option", "-t", session, "status", "off"]),
+        TMUX_TIMEOUT,
+    )?;
     Ok(())
 }
 
@@ -214,6 +222,7 @@ pub(crate) fn set_path(dir: &Path, session: &str, path: &Path) -> Result<(), Pla
         command(dir)
             .args(["set-environment", "-t", session, "PATH"])
             .arg(path),
+        TMUX_TIMEOUT,
     )?;
     Ok(())
 }
@@ -240,14 +249,17 @@ pub(crate) fn clear_dead_socket(dir: &Path) -> Result<bool, PlatformError> {
 }
 
 pub(crate) fn capture(dir: &Path, pane_id: &str, lines: usize) -> Result<Output, PlatformError> {
-    checked(command(dir).args([
-        "capture-pane",
-        "-p",
-        "-t",
-        pane_id,
-        "-S",
-        &format!("-{lines}"),
-    ]))
+    checked(
+        command(dir).args([
+            "capture-pane",
+            "-p",
+            "-t",
+            pane_id,
+            "-S",
+            &format!("-{lines}"),
+        ]),
+        TMUX_TIMEOUT,
+    )
 }
 
 #[derive(Serialize, Deserialize)]

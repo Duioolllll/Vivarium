@@ -1,8 +1,12 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use vivarium_core::pressure::{Action, AgentPressure, Level, PressureLevels, PressureSample};
-use vivarium_core::{Psi, PsiResource};
+
+use vivarium_core::{PressureControls, Psi, PsiResource};
+
+use super::work::{check_cancelled, verify, Work};
 
 use super::*;
-use crate::store::Sample;
+use crate::store::{Sample, UsageSource};
 
 impl Throttle {
     pub(super) fn from_reason(reason: Option<&str>) -> Self {
@@ -32,113 +36,477 @@ impl Agent {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControlStatus {
+    Gone,
+    Degraded,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+pub(super) struct FailureKey {
+    agent: AgentId,
+    errno: Option<i32>,
+    action: Option<&'static str>,
+}
+
+fn errno(err: &anyhow::Error) -> Option<i32> {
+    err.chain()
+        .find_map(|source| source.downcast_ref::<std::io::Error>()?.raw_os_error())
+}
+
+fn control_status(errno: Option<i32>) -> Option<ControlStatus> {
+    match errno {
+        Some(libc::ENOENT) => Some(ControlStatus::Gone),
+        Some(libc::EACCES | libc::EPERM) => Some(ControlStatus::Degraded),
+        _ => None,
+    }
+}
+
+pub(super) struct Monitored {
+    swap: Metric<u64>,
+    controls: Option<PressureControls>,
+}
+
+pub(super) struct MonitorSample {
+    usage: Option<CgroupUsage>,
+    swap: Metric<u64>,
+    controls: Option<Result<PressureControls>>,
+    pane: Option<String>,
+}
+
+pub(super) enum Monitor {
+    Verified(Box<MonitorSample>),
+    Unverified {
+        exited: bool,
+        exit_code: Metric<i32>,
+    },
+    Cancelled,
+}
+
+impl Monitor {
+    pub(super) fn read<B: Backend>(
+        backend: &B,
+        record: &OwnershipRecord,
+        read_controls: bool,
+        token: &AtomicBool,
+    ) -> Self {
+        if check_cancelled(token).is_err() {
+            return Self::Cancelled;
+        }
+        if verify(backend, record).is_err() {
+            let exited = backend.exited(record).unwrap_or(false);
+            return Self::Unverified {
+                exited,
+                exit_code: if exited {
+                    backend.exit_code(record)
+                } else {
+                    Metric::Unavailable
+                },
+            };
+        }
+        let platform = backend.platform();
+        let controls = read_controls.then(|| {
+            platform
+                .pressure_controls(&record.agent)
+                .map_err(Into::into)
+        });
+        Self::Verified(Box::new(MonitorSample {
+            usage: platform.usage(&record.agent).ok(),
+            swap: backend.swap_room(record),
+            controls,
+            pane: backend.capture_pane(record).ok(),
+        }))
+    }
+}
+
+pub(super) struct PressureWork<'a, B> {
+    pub(super) backend: &'a B,
+    pub(super) record: &'a OwnershipRecord,
+    pub(super) memory_max: u64,
+    pub(super) memory_blocked: &'a AtomicBool,
+    pub(super) token: &'a AtomicBool,
+}
+
+impl<B: Backend> PressureWork<'_, B> {
+    pub(super) fn apply(self, actions: Vec<Action>) -> Vec<(Action, Result<()>)> {
+        let verified = verify(self.backend, self.record);
+        let mut outcomes = Vec::with_capacity(actions.len());
+        for action in actions {
+            let result = match &verified {
+                Ok(()) => self.enforce(&action).and_then(|()| self.read_back(&action)),
+                Err(err) => Err(anyhow!("{err}")),
+            };
+            let lost = action.is_cgroup_control()
+                && result
+                    .as_ref()
+                    .err()
+                    .and_then(errno)
+                    .and_then(|err| control_status(Some(err)))
+                    .is_some();
+            outcomes.push((action, result));
+            if lost {
+                break;
+            }
+        }
+        outcomes
+    }
+
+    fn enforce(&self, action: &Action) -> Result<()> {
+        check_cancelled(self.token)?;
+        let id = &self.record.agent;
+        let platform = self.backend.platform();
+        let limits = match action {
+            Action::SetMemoryHigh { bytes, .. } => Limits {
+                memory_high: Some(bytes.unwrap_or(self.memory_max)),
+                ..Limits::default()
+            },
+            Action::SetAgentCpuWeight(_, value) => Limits {
+                cpu_weight: Some(value.unwrap_or(100)),
+                ..Limits::default()
+            },
+            Action::SetAgentCpuMax(_, Some(limit)) => Limits {
+                cpu_max: Some(*limit),
+                ..Limits::default()
+            },
+            Action::SetAgentCpuMax(_, None) => return self.backend.clear_cpu_max(self.record),
+            Action::SetAgentIoWeight(_, value) => {
+                return self.backend.set_io_weight(self.record, *value)
+            }
+            Action::FreezeChildren(_) => {
+                anyhow::ensure!(
+                    !self.memory_blocked.load(Ordering::Acquire),
+                    "memory pressure prevents freezing"
+                );
+                return platform.freeze_children(id, true).map_err(Into::into);
+            }
+            Action::ThawChildren(_) => {
+                return platform.freeze_children(id, false).map_err(Into::into)
+            }
+            Action::Reclaim { bytes, .. } => {
+                return platform.reclaim(id, *bytes).map(|_| ()).map_err(Into::into);
+            }
+            Action::StopIdleDevServer(_) => bail!("idle dev server control is unavailable"),
+            _ => bail!("invalid per-agent pressure action"),
+        };
+        platform.set_limits(id, &limits).map_err(Into::into)
+    }
+
+    fn read_back(&self, action: &Action) -> Result<()> {
+        if matches!(action, Action::Reclaim { .. }) {
+            return Ok(());
+        }
+        let controls = self
+            .backend
+            .platform()
+            .pressure_controls(&self.record.agent)?;
+        anyhow::ensure!(
+            controls_match(action, &controls, self.memory_max),
+            "{} did not reach the requested value",
+            action.name()
+        );
+        Ok(())
+    }
+}
+
+fn controls_match(action: &Action, controls: &PressureControls, memory_max: u64) -> bool {
+    match action {
+        Action::SetMemoryHigh { bytes, .. } => {
+            let page = controls.page_size.max(1);
+            match (controls.memory_high, bytes) {
+                (Metric::Value(Some(actual)), Some(bytes)) => actual == bytes / page * page,
+                (Metric::Value(Some(actual)), None) => actual >= memory_max / page * page,
+                (Metric::Value(None), None) => true,
+                _ => false,
+            }
+        }
+        Action::FreezeChildren(_) => controls.children_frozen == Metric::Value((true, true)),
+        Action::ThawChildren(_) => controls.children_frozen == Metric::Value((false, false)),
+        Action::SetAgentCpuWeight(_, value) => {
+            controls.cpu_weight == Metric::Value(value.unwrap_or(100))
+        }
+        Action::SetAgentCpuMax(_, value) => controls.cpu_max == Metric::Value(*value),
+        Action::SetAgentIoWeight(_, value) => {
+            controls.io_weight == Metric::Value(value.unwrap_or(100))
+        }
+        _ => false,
+    }
+}
+
 impl<B: Backend> Engine<B> {
+    #[cfg(test)]
     pub(super) fn tick(&mut self) -> Result<()> {
+        self.tick_at(self.start.elapsed())
+    }
+
+    pub(super) fn tick_at(&mut self, now: Duration) -> Result<()> {
+        self.update_gate_tracking();
         let host = self.backend.platform().host_memory().ok();
-        let mut candidates = Vec::new();
+        let memory_psi = self.psi(PsiResource::Memory);
+        let candidates: Vec<_> = self
+            .agents
+            .iter()
+            .filter_map(|(id, agent)| {
+                let observed = self.monitored.get(id)?;
+                if agent.stop_intent.is_some()
+                    || self.control_status.get(id) == Some(&ControlStatus::Gone)
+                {
+                    return None;
+                }
+                Some(AgentPressure {
+                    id: id.clone(),
+                    priority: agent.priority,
+                    state: agent.state,
+                    memory_current: self
+                        .metrics
+                        .get(id)
+                        .filter(|m| m.at.elapsed() <= SAMPLE_INTERVAL * 2)
+                        .map_or(Metric::Unavailable, |m| {
+                            Metric::Value(
+                                m.sample
+                                    .memory_current
+                                    .saturating_add(self.controlled_build_memory(id)),
+                            )
+                        }),
+                    swap_room_bytes: observed.swap,
+                    // The platform does not yet discover owned idle development servers.
+                    has_idle_dev_server: false,
+                })
+            })
+            .collect();
+        if let Some(memory) = host {
+            self.plan_pressure(now, memory, memory_psi, &candidates);
+        } else {
+            self.pressure_label = Some("unavailable".into());
+        }
+
         let active: Vec<_> = self
             .agents
             .values()
-            .filter(|a| a.ownership.is_some())
+            .filter(|agent| agent.ownership.is_some() && !self.flights.contains_key(&agent.id))
             .cloned()
             .collect();
-        for mut agent in active {
-            let verified = self.verify(&agent).is_ok();
-            let usage = self.sample(&agent.id);
-            if !verified {
-                self.observe_unverified(agent)?;
-            } else if agent.stop_intent.is_some() {
-                let _ = self.finish_stop(&mut agent);
+        for agent in active {
+            if agent.stop_intent.is_some() {
+                if !self
+                    .stop_retry
+                    .get(&agent.id)
+                    .is_some_and(|(next, _)| self.start.elapsed() < *next)
+                {
+                    self.start_stop(agent)?;
+                }
             } else {
-                let reason = if agent.state.treatment().requires_admission
+                self.start_monitor(agent)?;
+            }
+        }
+
+        if let Some(host) = host.filter(|_| self.admission.has_queued()) {
+            self.refresh_agent_admission_usage();
+            let sample = self.admission_sample(host, memory_psi);
+            while !self.flights.iter().any(|(id, flight)| {
+                flight.kind == Work::Restore && self.admission.queue_position(id) == Some(1)
+            }) {
+                let Some(decision) = self.admission.retry_next(sample.clone()) else {
+                    break;
+                };
+                if !decision.admitted() {
+                    break;
+                }
+                self.record_admission(
+                    "admission",
+                    Some(&decision.id),
+                    decision.reason.as_str(),
+                    &decision.memory,
+                );
+                self.apply_admission(decision)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_pressure(
+        &mut self,
+        now: Duration,
+        memory: HostMemory,
+        memory_psi: Metric<Psi>,
+        candidates: &[AgentPressure],
+    ) {
+        let plan = self.pressure.tick(
+            PressureSample {
+                now,
+                memory,
+                memory_psi,
+                cpu_psi: self.psi(PsiResource::Cpu),
+                io_psi: self.psi(PsiResource::Io),
+            },
+            &self.caps,
+            candidates,
+        );
+        self.pressure_label = pressure_label(plan.levels);
+        let mut targets: BTreeMap<AgentId, Vec<Action>> = BTreeMap::new();
+        for action in plan.actions {
+            match action {
+                Action::SetAdmissionBlocked(blocked) => {
+                    self.admission.set_blocked(blocked);
+                    self.memory_blocked.store(blocked, Ordering::Release);
+                }
+                Action::SetGateTokenLimit(limit) => self.gate.set_token_limit(limit),
+                Action::SetCpuWeight(value) => self.cpu_weight = value,
+                Action::SetCpuMax(value) => self.cpu_max = value,
+                Action::SetIoWeight(value) => self.io_weight = value,
+                _ => {
+                    if let Some(id) = action.agent() {
+                        targets.entry(id.clone()).or_default().push(action);
+                    }
+                }
+            }
+        }
+
+        for candidate in candidates {
+            let id = &candidate.id;
+            if self.flights.contains_key(id) {
+                continue;
+            }
+            let controls = self
+                .monitored
+                .get_mut(id)
+                .and_then(|observed| observed.controls.take());
+            if let Some(controls) = controls {
+                self.reconcile_controls(id, &controls, &mut targets);
+            }
+        }
+
+        let mut eviction_active = self
+            .flights
+            .values()
+            .any(|flight| flight.kind == Work::Evict)
+            || self.agents.values().any(|agent| {
+                agent
+                    .stop_intent
+                    .as_ref()
+                    .is_some_and(|intent| intent.state == AgentState::Evicted)
+            });
+        for (id, mut actions) in targets {
+            if eviction_active {
+                actions.retain(|action| !matches!(action, Action::Evict(_)));
+            }
+            if actions.is_empty() {
+                continue;
+            }
+            if self.flights.contains_key(&id) {
+                // An earlier sample or enforcement is still in flight. Keep
+                // transient work pending and retry against the next policy sample.
+                for action in actions {
+                    self.pressure.defer(action, now);
+                }
+            } else if let Some(evict) = actions
+                .iter()
+                .find(|action| matches!(action, Action::Evict(_)))
+            {
+                match self.start_eviction(&id) {
+                    Ok(()) => eviction_active = true,
+                    Err(err) => self.pressure_outcome(evict.clone(), Err(err)),
+                }
+            } else if let Err(err) = self.start_pressure(&id, actions.clone()) {
+                for action in actions {
+                    self.pressure_outcome(action, Err(anyhow!("{err}")));
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply_monitor(&mut self, mut agent: Agent, monitor: Monitor) -> Result<()> {
+        match monitor {
+            Monitor::Verified(sample) => {
+                let MonitorSample {
+                    usage,
+                    swap,
+                    controls,
+                    pane,
+                } = *sample;
+                self.record_usage(&agent.id, usage);
+                let reason = if agent.state == AgentState::Starting
+                    || agent.state.treatment().requires_admission
                     || agent.reason.as_deref() == Some("launch_failed")
                 {
                     Some("launch_recovered")
                 } else if agent.state == AgentState::Error {
                     Some("ownership_reverified")
+                } else if agent.state == AgentState::Gated
+                    && !self.tickets.values().any(|ticket| {
+                        ticket.agent.as_ref() == Some(&agent.id) && ticket.position.is_some()
+                    })
+                {
+                    Some("daemon_recovered")
                 } else {
                     None
                 };
                 if let Some(reason) = reason {
                     let (state, reason) = agent.verified_state(reason);
+                    // Legacy admission states cannot transition directly to Throttled.
+                    let state = if agent.state.can_transition_to(state) {
+                        state
+                    } else {
+                        AgentState::Running
+                    };
                     self.change(agent.clone(), state, reason, None)?;
                     agent.state = state;
                 }
-                self.detect(&mut agent)?;
-                let record = agent.ownership.as_ref().expect("active agent has a record");
-                candidates.push(AgentPressure {
-                    id: agent.id,
-                    priority: agent.priority,
-                    state: agent.state,
-                    memory_current: usage,
-                    swap_room_bytes: self.backend.swap_room(record),
-                    // TODO: the platform needs safe discovery and stop operations
-                    // for owned idle dev servers before offering them as candidates.
-                    has_idle_dev_server: false,
-                });
+                self.detect(&mut agent, pane)?;
+                let controls = match controls {
+                    Some(Ok(controls)) => Some(controls),
+                    Some(Err(err)) => {
+                        self.pressure_failure(&agent.id, "read_pressure_controls", &err, true);
+                        None
+                    }
+                    None => None,
+                };
+                self.monitored
+                    .insert(agent.id, Monitored { swap, controls });
             }
-        }
-
-        let Some(memory) = host else {
-            self.pressure_label = Some("unavailable".into());
-            return Ok(());
-        };
-        let plan = self.pressure.tick(
-            PressureSample {
-                now: self.start.elapsed(),
-                memory,
-                memory_psi: self.psi(PsiResource::Memory),
-                cpu_psi: self.psi(PsiResource::Cpu),
-                io_psi: self.psi(PsiResource::Io),
-            },
-            &self.caps,
-            &candidates,
-        );
-        self.pressure_label = pressure_label(plan.levels);
-        for action in plan.actions {
-            // Best-effort per target: a departed agent must not prevent the
-            // remaining pressure actions or admission updates from running.
-            if self.enforce(action).is_err() {
-                eprintln!("vivarium: cannot apply pressure response");
+            Monitor::Unverified { exited, exit_code } => {
+                self.observe_unverified(agent, exited, exit_code)?
             }
-        }
-
-        while self
-            .agents
-            .values()
-            .any(|agent| agent.state.treatment().requires_admission && agent.ownership.is_none())
-        {
-            let host = self.admission_memory();
-            let Some(decision) = self.admission.retry_next(host) else {
-                break;
-            };
-            if !decision.admitted() {
-                break;
-            }
-            self.apply_admission(decision)?;
+            Monitor::Cancelled => {}
         }
         Ok(())
     }
 
-    pub(super) fn admission_memory(&mut self) -> HostMemory {
-        let platform = self.backend.platform();
+    pub(super) fn admission_memory(&mut self) -> AdmissionSample {
+        self.sample_builds();
+        self.refresh_agent_admission_usage();
+        let Ok(host) = self.backend.platform().host_memory() else {
+            return AdmissionSample::UNAVAILABLE;
+        };
+        let memory_psi = if self.admission.uses_memory_psi() {
+            self.psi(PsiResource::Memory)
+        } else {
+            Metric::Unavailable
+        };
+        self.admission_sample(host, memory_psi)
+    }
+
+    fn admission_sample(&self, host: HostMemory, memory_psi: Metric<Psi>) -> AdmissionSample {
+        let Ok(limit) = self.backend.platform().admission_cgroup_limit() else {
+            return AdmissionSample::UNAVAILABLE;
+        };
+        AdmissionSample {
+            total_bytes: host.total,
+            available: AvailableMemory::new(host, limit),
+            memory_psi,
+        }
+    }
+
+    fn refresh_agent_admission_usage(&mut self) {
         for agent in self.agents.values() {
+            if agent.state == AgentState::Starting {
+                continue;
+            }
             let Some(record) = &agent.ownership else {
                 continue;
             };
-            let usage = self
-                .backend
-                .verify(record)
-                .ok()
-                .and_then(|()| platform.usage(&agent.id).ok())
-                .map_or(Metric::Unavailable, |sample| {
-                    Metric::Value(sample.memory_current)
-                });
+            let usage = self.backend.admission_usage(record);
             self.admission.update_usage(&agent.id, usage);
         }
-        // Gate child usage is not separately attributable, so it remains
-        // unavailable and the full build reservation stays in the ledger.
-        platform.host_memory().unwrap_or(UNKNOWN_MEMORY)
     }
 
     fn psi(&self, resource: PsiResource) -> Metric<Psi> {
@@ -148,11 +516,11 @@ impl<B: Backend> Engine<B> {
             .unwrap_or(Metric::Unavailable)
     }
 
-    fn sample(&mut self, id: &AgentId) -> Metric<u64> {
-        let Ok(sample) = self.backend.platform().usage(id) else {
+    fn record_usage(&mut self, id: &AgentId, sample: Option<CgroupUsage>) {
+        let Some(sample) = sample else {
             self.admission.update_usage(id, Metric::Unavailable);
             // Keep the previous counters for recording a completed session.
-            return Metric::Unavailable;
+            return;
         };
         let at = Instant::now();
         let cpu_percent = self
@@ -181,7 +549,6 @@ impl<B: Backend> Engine<B> {
                 cpu_percent,
             },
         );
-        memory
     }
 
     pub(super) fn record_agent_history(&self, agent: &Agent) -> Result<()> {
@@ -201,89 +568,154 @@ impl<B: Backend> Engine<B> {
                 &Sample {
                     peak_bytes: memory,
                     cpu_usec: cpu,
+                    memory_source: UsageSource::Cgroup,
+                    cpu_source: UsageSource::Cgroup,
                 },
             )?;
         }
         Ok(())
     }
 
-    pub(super) fn enforce(&mut self, action: Action) -> Result<()> {
-        match action {
-            Action::SetAdmissionBlocked(blocked) => self.admission.set_blocked(blocked),
-            Action::SetGateTokenLimit(limit) => self.gate.set_token_limit(limit),
-            Action::SetMemoryHigh { agent, bytes } => {
-                let mut entry = self.get(&agent)?;
-                self.verify(&entry)?;
-                let limit = bytes.unwrap_or(entry.memory_max);
-                self.backend.platform().set_limits(
-                    &agent,
-                    &Limits {
-                        memory_high: Some(limit),
-                        ..Limits::default()
-                    },
-                )?;
-                entry.throttle.memory_high = bytes.is_some();
-                self.mark_throttle(entry)?;
-            }
-            Action::Reclaim { agent, bytes } => {
-                let entry = self.get(&agent)?;
-                self.verify(&entry)?;
-                self.backend.platform().reclaim(&agent, bytes)?;
-            }
-            Action::Evict(id) => self.evict(&id)?,
-            Action::SetCpuWeight(value) => {
-                self.cpu_weight = value;
-                self.apply_background_limits(&Limits {
-                    cpu_weight: Some(value.unwrap_or(100)),
-                    ..Limits::default()
-                });
-            }
-            Action::SetCpuMax(value) => {
-                self.cpu_max = value;
-                if let Some(limit) = value {
-                    self.apply_background_limits(&Limits {
-                        cpu_max: Some(limit),
-                        ..Limits::default()
-                    });
-                } else {
-                    for entry in self.background() {
-                        if let Ok(record) = self.verify(entry) {
-                            let _ = self.backend.clear_cpu_max(record);
-                        }
+    pub(super) fn commit_pressure(
+        &mut self,
+        mut agent: Agent,
+        outcomes: Vec<(Action, Result<()>)>,
+    ) {
+        for (action, result) in outcomes {
+            let result = result.and_then(|()| {
+                let mut updated = agent.clone();
+                match &action {
+                    Action::SetMemoryHigh { bytes, .. } => {
+                        updated.throttle.memory_high = bytes.is_some()
                     }
+                    Action::FreezeChildren(_) => updated.throttle.cpu_freeze = true,
+                    Action::ThawChildren(_) => updated.throttle.cpu_freeze = false,
+                    _ => return Ok(()),
                 }
-            }
-            Action::FreezeChildren(ref id) | Action::ThawChildren(ref id) => {
-                let freeze = matches!(action, Action::FreezeChildren(_));
-                let mut entry = self.get(id)?;
-                self.verify(&entry)?;
-                self.backend.platform().freeze_children(id, freeze)?;
-                entry.throttle.cpu_freeze = freeze;
-                self.mark_throttle(entry)?;
-            }
-            Action::SetIoWeight(value) => {
-                self.io_weight = value;
-                for entry in self.background() {
-                    if let Ok(record) = self.verify(entry) {
-                        let _ = self.backend.set_io_weight(record, value);
-                    }
-                }
-            }
-            Action::StopIdleDevServer(_) => {}
+                self.mark_throttle(updated.clone())?;
+                agent = self.get(&updated.id)?;
+                Ok(())
+            });
+            self.pressure_outcome(action, result);
         }
-        Ok(())
     }
 
-    fn background(&self) -> impl Iterator<Item = &Agent> {
-        self.agents.values().filter(|agent| {
-            agent.priority == Priority::Background && agent.state.treatment().has_live_scope
-        })
+    pub(super) fn pressure_outcome(&mut self, action: Action, result: Result<()>) {
+        if let (Some(id), Err(err)) = (action.agent(), &result) {
+            self.pressure_failure(id, action.name(), err, action.is_cgroup_control());
+        }
+        self.pressure
+            .record_outcome(action, result.is_ok(), self.start.elapsed());
     }
 
-    fn apply_background_limits(&self, limits: &Limits) {
-        for entry in self.background() {
-            if self.verify(entry).is_ok() {
-                let _ = self.backend.platform().set_limits(&entry.id, limits);
+    pub(super) fn forget_controls(&mut self, id: &AgentId) {
+        self.monitored.remove(id);
+        self.control_status.remove(id);
+        self.enforcement_events.retain(|key, _| &key.agent != id);
+        self.pressure.forget_agent(id);
+    }
+
+    fn pressure_failure(
+        &mut self,
+        agent: &AgentId,
+        action: &'static str,
+        err: &anyhow::Error,
+        cgroup: bool,
+    ) {
+        let errno = errno(err);
+        let status = if cgroup { control_status(errno) } else { None };
+        if let Some(status) = status {
+            self.control_status.insert(agent.clone(), status);
+            self.pressure.suspend_controls(agent);
+        }
+        let key = FailureKey {
+            agent: agent.clone(),
+            errno,
+            action: errno.is_none().then_some(action),
+        };
+        let saved = if let Some((seq, count)) = self.enforcement_events.get_mut(&key) {
+            let next = count.saturating_add(1);
+            self.store
+                .update_event_count(*seq, next)
+                .map(|()| *count = next)
+        } else {
+            let suffix = match status {
+                Some(ControlStatus::Gone) => " (cgroup gone)",
+                Some(ControlStatus::Degraded) => " (delegated control degraded)",
+                None => "",
+            };
+            let event = Event {
+                ts: timestamp(),
+                agent: Some(agent.clone()),
+                kind: "enforcement_failed".into(),
+                reason: Some(format!("{action}: {err}{suffix}")),
+                from: None,
+                to: None,
+                mem_mb: None,
+                snapshot: None,
+                count: Some(1),
+                errno,
+                admission_memory: None,
+            };
+            self.store.event(&event).map(|seq| {
+                self.enforcement_events.insert(key, (seq, 1));
+            })
+        };
+        if saved.is_err() {
+            eprintln!("vivarium: cannot record pressure enforcement failure");
+        }
+    }
+
+    fn reconcile_controls(
+        &self,
+        id: &AgentId,
+        controls: &PressureControls,
+        targets: &mut BTreeMap<AgentId, Vec<Action>>,
+    ) {
+        let Some(agent) = self.agents.get(id) else {
+            return;
+        };
+        let bytes = self.pressure.memory_high(id);
+        let freeze = self.pressure.children_frozen(id);
+        let mut reconcile = |state_matches: bool, action: Action| {
+            if (!state_matches || !controls_match(&action, controls, agent.memory_max))
+                && self.pressure.can_apply(&action)
+                && !self.pressure.retry_pending(&action)
+            {
+                let actions = targets.entry(id.clone()).or_default();
+                if !actions.contains(&action) {
+                    actions.push(action);
+                }
+            }
+        };
+        if matches!(controls.memory_high, Metric::Value(_)) {
+            reconcile(
+                agent.throttle.memory_high == bytes.is_some(),
+                Action::SetMemoryHigh {
+                    agent: id.clone(),
+                    bytes,
+                },
+            );
+        }
+        if matches!(controls.children_frozen, Metric::Value(_)) {
+            reconcile(
+                agent.throttle.cpu_freeze == freeze,
+                if freeze {
+                    Action::FreezeChildren(id.clone())
+                } else {
+                    Action::ThawChildren(id.clone())
+                },
+            );
+        }
+        if agent.priority == Priority::Background {
+            if matches!(controls.cpu_weight, Metric::Value(_)) {
+                reconcile(true, Action::SetAgentCpuWeight(id.clone(), self.cpu_weight));
+            }
+            if matches!(controls.cpu_max, Metric::Value(_)) {
+                reconcile(true, Action::SetAgentCpuMax(id.clone(), self.cpu_max));
+            }
+            if matches!(controls.io_weight, Metric::Value(_)) {
+                reconcile(true, Action::SetAgentIoWeight(id.clone(), self.io_weight));
             }
         }
     }
@@ -306,23 +738,6 @@ impl<B: Backend> Engine<B> {
             self.put(entry, None)?;
         }
         Ok(())
-    }
-
-    fn evict(&mut self, id: &AgentId) -> Result<()> {
-        let mut agent = self.get(id)?;
-        let record = self.verify(&agent)?;
-        let config = load_config(&self.paths.config, Some(&agent.repo))?;
-        let cp = self
-            .backend
-            .snapshot(record, &config.worktree.copy_untracked)?;
-        self.store.snapshot(id, cp, &timestamp())?;
-        agent.stop_intent = Some(StopIntent {
-            state: AgentState::Evicted,
-            reason: "memory_pressure".into(),
-            checkpoint: Some(cp),
-        });
-        self.put(agent.clone(), None)?;
-        self.finish_stop(&mut agent)
     }
 }
 

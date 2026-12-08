@@ -2,8 +2,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
+use vivarium_core::gate::{BuildCgroup, BuildUsage};
 use vivarium_core::{AgentId, Metric, OwnershipRecord, Platform, PlatformError};
-use vivarium_daemon::{Backend, Launch, Paths};
+use vivarium_daemon::{Backend, Client, Launch, Paths};
 use vivarium_sys::{worktree, LinuxPlatform};
 
 pub struct Linux(LinuxPlatform);
@@ -11,7 +12,8 @@ pub struct Linux(LinuxPlatform);
 impl Linux {
     pub fn new(runtime: &Path) -> Result<Self> {
         Ok(Self(
-            LinuxPlatform::new(runtime.join("p")).context("cannot initialize the Linux platform")?,
+            LinuxPlatform::new(runtime.join("p"))
+                .context("cannot initialize the Linux platform")?,
         ))
     }
 }
@@ -50,6 +52,22 @@ impl Backend for Linux {
 
     fn verify(&self, record: &OwnershipRecord) -> Result<()> {
         Ok(self.0.check_ownership(record)?)
+    }
+
+    fn prepare_build(
+        &self,
+        record: &OwnershipRecord,
+        launcher: u32,
+    ) -> Result<Option<BuildCgroup>> {
+        Ok(self.0.prepare_build(record, launcher)?)
+    }
+
+    fn build_usage(&self, build: &BuildCgroup) -> Result<BuildUsage> {
+        Ok(self.0.build_usage(build)?)
+    }
+
+    fn remove_build(&self, build: &BuildCgroup) -> Result<bool> {
+        Ok(self.0.remove_build(build)?)
     }
 
     fn register(&self, record: &OwnershipRecord) -> Result<()> {
@@ -102,6 +120,12 @@ impl Backend for Linux {
         Ok(self.0.set_io_weight(&record.agent, value)?)
     }
 
+    fn admission_usage(&self, record: &OwnershipRecord) -> Metric<u64> {
+        self.0
+            .admission_usage(record)
+            .unwrap_or(Metric::Unavailable)
+    }
+
     fn capture_pane(&self, record: &OwnershipRecord) -> Result<String> {
         Ok(self.0.capture_pane(record, 24)?)
     }
@@ -123,7 +147,7 @@ impl Backend for Linux {
 }
 
 pub fn doctor() -> Result<()> {
-    let caps = vivarium_sys::doctor::detect();
+    let (caps, admission_memory) = vivarium_sys::doctor::report();
     let installed = |name| {
         Command::new(name)
             .arg("--version")
@@ -157,6 +181,13 @@ pub fn doctor() -> Result<()> {
     );
     println!("memory.reclaim          {}", tool(caps.memory_reclaim));
     println!("PSI                     {}", tool(caps.psi));
+    match admission_memory {
+        Ok(memory) => println!(
+            "admission memory        {} bytes (bound by {})",
+            memory.bytes, memory.bound
+        ),
+        Err(error) => println!("admission memory        unavailable ({error})"),
+    }
     println!("tmux                    {}", tool(tmux));
     println!("git                     {}", tool(git));
     println!("inside git repo         {}", tool(repo));
@@ -169,10 +200,20 @@ pub fn doctor() -> Result<()> {
         }
     );
     if let Ok(paths) = Paths::from_env() {
-        println!(
-            "daemon socket           {}",
-            tool(std::os::unix::net::UnixStream::connect(paths.socket).is_ok())
-        );
+        let client = Client::connect(&paths.socket);
+        println!("daemon socket           {}", tool(client.is_ok()));
+        if let Ok(mut client) = client {
+            #[derive(serde::Deserialize)]
+            struct Doctor {
+                #[serde(default)]
+                degraded_agents: Vec<AgentId>,
+            }
+            if let Ok(status) = client.call::<Doctor>("doctor", serde_json::json!({})) {
+                for id in status.degraded_agents {
+                    println!("agent {id}             delegated control degraded");
+                }
+            }
+        }
     }
     Ok(())
 }

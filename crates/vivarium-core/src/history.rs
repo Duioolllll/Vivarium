@@ -1,6 +1,6 @@
 //! Per-repository command signatures and resource estimates.
 
-use crate::Metric;
+use crate::{admission::scale_bytes, Metric};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -56,7 +56,7 @@ struct Samples {
 }
 
 impl History {
-    /// Record a completed sample. Missing metrics do not contribute to p90.
+    /// Record a completed sample. Missing metrics do not contribute to quantiles.
     pub fn record(&mut self, signature: CommandSignature, memory: Metric<u64>, cpu: Metric<u64>) {
         if matches!((memory, cpu), (Metric::Unavailable, Metric::Unavailable)) {
             return;
@@ -71,11 +71,16 @@ impl History {
     }
 
     pub fn memory_p90(&self, signature: &CommandSignature) -> Option<u64> {
-        p90(&self.commands.get(signature)?.memory_bytes)
+        self.memory_quantile(signature, 0.90)
+    }
+
+    /// Return the nearest-rank quantile of recorded memory samples.
+    pub fn memory_quantile(&self, signature: &CommandSignature, p: f64) -> Option<u64> {
+        quantile(&self.commands.get(signature)?.memory_bytes, p)
     }
 
     pub fn cpu_p90(&self, signature: &CommandSignature) -> Option<u64> {
-        p90(&self.commands.get(signature)?.cpu_time_usec)
+        quantile(&self.commands.get(signature)?.cpu_time_usec, 0.90)
     }
 
     pub fn estimate(&self, signature: &CommandSignature, default_estimate_bytes: u64) -> Estimate {
@@ -88,13 +93,14 @@ impl History {
     }
 }
 
-/// Nearest-rank percentile: ceil(0.9 * n) in one-based indexing.
-fn p90(samples: &[u64]) -> Option<u64> {
-    if samples.is_empty() {
+/// Nearest rank is ceil(p * n) in one-based indexing.
+fn quantile(samples: &[u64], p: f64) -> Option<u64> {
+    if samples.is_empty() || !(p > 0.0 && p <= 1.0) {
         return None;
     }
     let mut sorted = samples.to_vec();
-    let index = sorted.len() - sorted.len() / 10 - 1;
+    let (whole, fractional) = scale_bytes(sorted.len() as u64, p);
+    let index = (whole + u64::from(fractional)) as usize - 1;
     let (_, sample, _) = sorted.select_nth_unstable(index);
     Some(*sample)
 }

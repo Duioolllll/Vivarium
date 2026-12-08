@@ -89,19 +89,21 @@ CPU 압박과 메모리 압박은 서로 다른 수단으로 다룬다. SIGSTOP�
 
 ### 실행 허용 (admission control)
 
-현재 가용 메모리에서 보호 여유를 빼고, 실행 중인 에이전트가 앞으로 더 쓸 것으로 예상되는 양까지 뺀 뒤, 남은 양이 새 작업의 예상량 이상일 때만 실행한다. 이미 쓰는 메모리를 두 번 빼는 일을 막기 위해 "현재 사용량"과 "앞으로 더 쓸 양"을 나눠 계산한다.
+현재 가용 메모리에서 보호 여유와 각 작업의 아직 사용하지 않은 예약분을 뺀 뒤, 남은 양이 새 작업의 예상량 이상일 때만 실행한다. 이미 쓰는 메모리를 두 번 빼는 일을 막기 위해 "현재 사용량"과 "앞으로 더 쓸 양"을 나눠 계산한다.
 
 A - H - \sum_{i=1}^{n} \max(0,\ R_i - U_i) \ge R_{new}
 
 | 변수 | 의미 | 얻는 곳 |
 |---|---|---|
-| A | 현재 가용 메모리 | Linux /proc/meminfo의 MemAvailable |
-| H | 시스템 보호 여유 | 설정, 기본 RAM의 15% |
-| Rᵢ | 실행 중인 에이전트 i의 예상 최대 사용량 | 명령·에이전트 이력 p90, 없으면 기본값 1.5GB |
-| Uᵢ | 에이전트 i의 현재 사용량 | cgroup memory.current |
-| R_new | 새 작업의 예상 사용량 | 명령·에이전트 이력 p90 |
+| A | 유효 가용 메모리 | `MemAvailable`과 cgroup 여유 중 작은 값. `vivarium.slice`에서 cgroup 계층의 루트까지 올라가며 각 cgroup에서 유한한 `memory.max`와 `memory.high` 중 낮은 한도에서 그 cgroup의 `memory.current`를 뺀다. 남은 여유가 가장 작은 cgroup을 사용한다. |
+| H | 시스템 보호 여유 | 기본 RAM의 15%. 동적 여유를 켜면 `max(최소 여유, headroom × RAM) + pressure_beta × RAM × P`를 사용한다. P는 메모리 PSI `some avg10`을 100으로 나눈 뒤 0~1로 제한한 값이다. |
+| Rᵢ | 시작 중이거나 실행 중인 에이전트, 빌드, Docker 컨테이너 i의 예약량 | 에이전트와 빌드는 명령 이력으로 추정한다. 종료 후 프로세스가 남은 빌드는 실측값이 있으면 그만큼 예약한다. Docker 컨테이너는 설정된 추정량을 쓴다. |
+| Uᵢ | 예약 i의 현재 사용량 | 시작 중인 에이전트는 0, 위임된 에이전트와 빌드는 `memory.current`, Docker 컨테이너는 `docker stats`를 사용한다. 실측값이 없으면 0으로 계산한다. |
+| R_new | 새 에이전트나 빌드의 예약량 | 기본은 명령 이력의 p90이며 이력이 없으면 1.5GB를 쓴다. `estimate_quantile`로 분위수를 바꾸고, `estimate_gamma`를 곱한 뒤 `estimate_min_mb`를 하한으로 적용할 수 있다. 이력이 없으면 분위수 대신 기본 추정량을 사용한다. |
 
-- **예시:** 16GB 머신, OS와 기타가 4GB, 에이전트당 예상 2.5GB, 보호 여유 15%라면 할당 가능한 양은 12 − 2.4 = 9.6GB다. 그러면 6개 요청 중 3개는 실행되고 3개는 대기한다.
+동적 여유와 추정량 보정은 기본 설정에서 꺼져 있다. 계수는 실제 워크로드로 검증되지 않았다. 데몬 전체에 적용하는 보호 여유는 전역 설정에서 읽는다. `vivarium doctor`와 실행 허용 이벤트에서 A를 결정한 한도를 확인할 수 있다.
+
+- **예시:** `MemAvailable`이 A를 결정하는 16GB 머신에서 OS와 기타 작업이 4GB를 쓰고 보호 여유가 15%라면 할당 가능한 양은 12 − 2.4 = 9.6GB다. 에이전트당 2.5GB를 예약하면 6개 요청 중 3개는 실행되고 3개는 대기한다.
 - **동시 결정 경합:** admission은 데몬 안에서 한 번에 하나씩 처리한다. 허용하자마자 R_new를 예약으로 잡아(U = 0으로 합산에 포함) 다음 결정에 반영한다.
 - **우선순위:** interactive(사용자가 보고 있는 세션)가 background보다 먼저 실행되고, 축출은 가장 나중에 당한다.
 - **하드 상한:** 에이전트마다 memory.max를 Rᵢ의 2배(설정 가능)로 건다. 폭주하는 에이전트 하나가 호스트 전체 OOM을 일으키지 않고, 그 에이전트의 cgroup 안에서만 OOM이 나게 하려는 것이다. 보고서에서도 호스트 OOM과 작업 내부 OOM을 구분한다.
@@ -220,7 +222,13 @@ Git 체크포인트가 복구하는 것은 파일 상태뿐이고, 프로세스�
 ```toml
 [admission]
 headroom = 0.15              # H: 항상 비워 둘 RAM 비율
+dynamic_headroom = false
+headroom_min_mb = 0
+pressure_beta = 0.0
 default_estimate_mb = 1500   # 이력이 없을 때 R
+estimate_quantile = 0.90
+estimate_gamma = 1.0
+estimate_min_mb = 0
 max_agents = 8
 hard_limit_factor = 2.0      # memory.max = R x 2
 

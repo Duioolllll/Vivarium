@@ -7,7 +7,10 @@ use crate::{
     eviction::{can_freeze_children, pick_victim, Candidate},
     AgentId, AgentState, Capabilities, HostMemory, Metric, Priority, Psi, MIB,
 };
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 // Unconfigured v0.1 policy thresholds. PSI values are avg10 percentages.
 const IO_SOME: f64 = 10.0;
@@ -15,6 +18,9 @@ const IO_FULL: f64 = 5.0;
 const SWAP_BYTES_PER_SECOND: u64 = 16 * MIB;
 const SWAP_ESCALATE_AFTER: Duration = Duration::from_secs(5);
 const EVICTION_INTERVAL: Duration = Duration::from_secs(1);
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_MEMORY_HIGH_FAILURES: u8 = 3;
+const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(8);
 const MAX_RECLAIM_BYTES: u64 = 64 * MIB;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -74,7 +80,7 @@ pub struct AgentPressure {
     pub has_idle_dev_server: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Action {
     /// The shared admission ledger blocks both launches and gate grants.
     SetAdmissionBlocked(bool),
@@ -96,6 +102,62 @@ pub enum Action {
     FreezeChildren(AgentId),
     ThawChildren(AgentId),
     SetIoWeight(Option<u32>),
+    SetAgentCpuWeight(AgentId, Option<u32>),
+    SetAgentCpuMax(AgentId, Option<(u64, u64)>),
+    SetAgentIoWeight(AgentId, Option<u32>),
+}
+
+impl Action {
+    pub fn agent(&self) -> Option<&AgentId> {
+        match self {
+            Self::SetMemoryHigh { agent, .. }
+            | Self::Reclaim { agent, .. }
+            | Self::StopIdleDevServer(agent)
+            | Self::Evict(agent)
+            | Self::FreezeChildren(agent)
+            | Self::ThawChildren(agent)
+            | Self::SetAgentCpuWeight(agent, _)
+            | Self::SetAgentCpuMax(agent, _)
+            | Self::SetAgentIoWeight(agent, _) => Some(agent),
+            _ => None,
+        }
+    }
+
+    pub fn is_cgroup_control(&self) -> bool {
+        matches!(
+            self,
+            Self::SetMemoryHigh { .. }
+                | Self::Reclaim { .. }
+                | Self::FreezeChildren(_)
+                | Self::ThawChildren(_)
+                | Self::SetAgentCpuWeight(..)
+                | Self::SetAgentCpuMax(..)
+                | Self::SetAgentIoWeight(..)
+        )
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::SetAdmissionBlocked(_) => "set_admission_blocked",
+            Self::SetGateTokenLimit(_) => "set_gate_token_limit",
+            Self::SetMemoryHigh { .. } => "set_memory_high",
+            Self::Reclaim { .. } => "reclaim_memory",
+            Self::StopIdleDevServer(_) => "stop_idle_dev_server",
+            Self::Evict(_) => "evict",
+            Self::SetCpuWeight(_) | Self::SetAgentCpuWeight(..) => "set_cpu_weight",
+            Self::SetCpuMax(_) | Self::SetAgentCpuMax(..) => "set_cpu_max",
+            Self::FreezeChildren(_) => "freeze_children",
+            Self::ThawChildren(_) => "thaw_children",
+            Self::SetIoWeight(_) | Self::SetAgentIoWeight(..) => "set_io_weight",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Retry {
+    next: Duration,
+    delay: Duration,
+    failures: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,7 +179,10 @@ pub struct PressureController {
     memory_stage: MemoryStage,
     memory_stage_since: Duration,
     admission_blocked: bool,
-    memory_throttled: BTreeSet<AgentId>,
+    memory_throttled: BTreeMap<AgentId, u64>,
+    pending: BTreeMap<Action, Retry>,
+    uncontrolled: BTreeSet<AgentId>,
+    failed_memory_high: BTreeSet<AgentId>,
     last_eviction: Option<Duration>,
     cpu_level: Level,
     cpu_cool_since: Option<Duration>,
@@ -138,7 +203,10 @@ impl PressureController {
             memory_stage: MemoryStage::Green,
             memory_stage_since: Duration::ZERO,
             admission_blocked: false,
-            memory_throttled: BTreeSet::new(),
+            memory_throttled: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            uncontrolled: BTreeSet::new(),
+            failed_memory_high: BTreeSet::new(),
             last_eviction: None,
             cpu_level: Level::Green,
             cpu_cool_since: None,
@@ -149,8 +217,8 @@ impl PressureController {
 
     /// One input sample per tick. Duplicate and out-of-order samples do not
     /// advance the policy, repeat one-shot actions, or reset recovery timers.
-    /// The caller is responsible for applying actions to verified targets and
-    /// handling execution failures. Snapshotting and process I/O live in the daemon.
+    /// Apply actions to verified targets and report each outcome through
+    /// [Self::record_outcome]. Snapshotting and process I/O live in the daemon.
     pub fn tick(
         &mut self,
         sample: PressureSample,
@@ -171,11 +239,154 @@ impl PressureController {
             self.handle_memory(sample, caps, agents, &mut actions);
             self.handle_cpu(sample.now, caps, agents, &mut actions);
             self.handle_io(caps, &mut actions);
+            let mut pending = std::mem::take(&mut self.pending);
+            pending.retain(|action, _| self.still_desired(action, agents));
+            actions.retain(|action| self.can_apply(action) && !pending.contains_key(action));
+            for (action, retry) in &pending {
+                if retry.next <= sample.now {
+                    actions.push(action.clone());
+                }
+            }
+            self.pending = pending;
+            // Thaw retries also precede new eviction attempts.
+            actions.sort_by_key(|action| matches!(action, Action::Evict(_)));
         }
         PressurePlan {
             levels: self.levels,
             memory_stage: self.memory_stage,
             actions,
+        }
+    }
+
+    pub fn memory_high(&self, agent: &AgentId) -> Option<u64> {
+        self.memory_throttled.get(agent).copied()
+    }
+
+    pub fn children_frozen(&self, agent: &AgentId) -> bool {
+        self.frozen.contains(agent)
+    }
+
+    pub fn retry_pending(&self, action: &Action) -> bool {
+        self.pending.contains_key(action)
+    }
+
+    pub fn can_apply(&self, action: &Action) -> bool {
+        if let Some(id) = action.agent() {
+            if action.is_cgroup_control() && self.uncontrolled.contains(id) {
+                return false;
+            }
+            if matches!(
+                action,
+                Action::SetMemoryHigh { bytes: Some(_), .. } | Action::Reclaim { .. }
+            ) && self.failed_memory_high.contains(id)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The cgroup vanished or delegated control was lost for this run.
+    pub fn suspend_controls(&mut self, agent: &AgentId) {
+        self.uncontrolled.insert(agent.clone());
+        if self.memory_throttled.contains_key(agent) {
+            self.failed_memory_high.insert(agent.clone());
+        }
+        self.pending
+            .retain(|action, _| action.agent() != Some(agent) || !action.is_cgroup_control());
+        self.frozen.remove(agent);
+    }
+
+    pub fn forget_agent(&mut self, agent: &AgentId) {
+        self.uncontrolled.remove(agent);
+        self.failed_memory_high.remove(agent);
+        self.memory_throttled.remove(agent);
+        self.frozen.remove(agent);
+        self.pending
+            .retain(|action, _| action.agent() != Some(agent));
+    }
+
+    /// An agent can have at most one in-flight operation. A scheduling delay
+    /// does not count as an enforcement failure.
+    pub fn defer(&mut self, action: Action, now: Duration) {
+        self.pending.entry(action).or_insert(Retry {
+            next: now.saturating_add(RETRY_INTERVAL),
+            delay: Duration::ZERO,
+            failures: 0,
+        });
+    }
+
+    pub fn record_outcome(&mut self, action: Action, success: bool, now: Duration) {
+        if success || !self.can_apply(&action) {
+            self.pending.remove(&action);
+            return;
+        }
+        let previous = self.pending.get(&action);
+        let failures = previous.map_or(1, |retry| retry.failures.saturating_add(1));
+        if let Action::SetMemoryHigh {
+            agent,
+            bytes: Some(_),
+        } = &action
+        {
+            if failures >= MAX_MEMORY_HIGH_FAILURES {
+                self.failed_memory_high.insert(agent.clone());
+                self.pending.remove(&action);
+                return;
+            }
+        }
+        let delay = previous.map_or(RETRY_INTERVAL, |retry| {
+            (retry.delay * 2).clamp(RETRY_INTERVAL, MAX_RETRY_INTERVAL)
+        });
+        self.pending.insert(
+            action,
+            Retry {
+                next: now.saturating_add(delay),
+                delay,
+                failures,
+            },
+        );
+    }
+
+    fn still_desired(&self, action: &Action, agents: &[AgentPressure]) -> bool {
+        if !self.can_apply(action) || action.agent().is_some_and(|id| !is_live(id, agents)) {
+            return false;
+        }
+        match action {
+            Action::SetAdmissionBlocked(value) => *value == self.admission_blocked,
+            Action::SetGateTokenLimit(limit) => {
+                *limit
+                    == if self.io_restricted {
+                        self.base_tokens / 2
+                    } else {
+                        self.base_tokens
+                    }
+            }
+            Action::SetMemoryHigh { agent, bytes } => *bytes == self.memory_high(agent),
+            Action::FreezeChildren(agent) => !self.admission_blocked && self.children_frozen(agent),
+            Action::ThawChildren(agent) => !self.children_frozen(agent),
+            Action::Reclaim { agent, bytes } => self.memory_stage == MemoryStage::Throttling
+                && self.memory_high(agent).is_some()
+                && self.levels.swap == Metric::Value(Level::Green)
+                && agents.iter().any(|entry| {
+                    entry.id == *agent
+                        && matches!(entry.swap_room_bytes, Metric::Value(room) if room >= *bytes)
+                }),
+            Action::Evict(_) => self.memory_stage == MemoryStage::Evicting,
+            Action::StopIdleDevServer(agent) => {
+                self.memory_stage == MemoryStage::StoppingIdleServers
+                    && agents
+                        .iter()
+                        .any(|entry| entry.id == *agent && entry.has_idle_dev_server)
+            }
+            Action::SetCpuWeight(value) | Action::SetAgentCpuWeight(_, value) => {
+                *value == (self.cpu_level >= Level::Elevated).then_some(50)
+            }
+            Action::SetCpuMax(value) | Action::SetAgentCpuMax(_, value) => {
+                *value == (self.cpu_level >= Level::High).then_some((50_000, 100_000))
+            }
+            Action::SetIoWeight(value) | Action::SetAgentIoWeight(_, value) => {
+                *value == self.io_restricted.then_some(50)
+            }
         }
     }
 
@@ -226,9 +437,14 @@ impl PressureController {
             actions.push(Action::SetAdmissionBlocked(blocked));
             self.admission_blocked = blocked;
         }
-        self.memory_throttled.retain(|id| is_live(id, agents));
+        if blocked {
+            // Memory pressure never freezes children.
+            self.thaw_children(actions);
+        }
+        self.memory_throttled.retain(|id, _| is_live(id, agents));
         if !memory_response {
-            for agent in std::mem::take(&mut self.memory_throttled) {
+            self.failed_memory_high.clear();
+            for (agent, _) in std::mem::take(&mut self.memory_throttled) {
                 actions.push(Action::SetMemoryHigh { agent, bytes: None });
             }
             self.memory_stage = if blocked {
@@ -240,8 +456,6 @@ impl PressureController {
             return;
         }
 
-        // CPU-frozen children need to be able to handle graceful shutdown.
-        self.thaw_children(actions);
         let entering = matches!(
             self.memory_stage,
             MemoryStage::Green | MemoryStage::Blocking
@@ -254,6 +468,7 @@ impl PressureController {
             MemoryStage::Throttling => {
                 if !entering
                     && (self.levels.memory == Level::Critical
+                        || !self.failed_memory_high.is_empty()
                         || sample.now - self.memory_stage_since
                             >= Duration::from_secs(self.memory_config.throttle_max_s))
                 {
@@ -305,9 +520,13 @@ impl PressureController {
             let Metric::Value(current) = agent.memory_current else {
                 continue;
             };
-            if current == 0 || !self.memory_throttled.insert(agent.id.clone()) {
+            if current == 0
+                || self.memory_throttled.contains_key(&agent.id)
+                || self.uncontrolled.contains(&agent.id)
+            {
                 continue;
             }
+            self.memory_throttled.insert(agent.id.clone(), current);
             actions.push(Action::SetMemoryHigh {
                 agent: agent.id.clone(),
                 bytes: Some(current),
@@ -855,5 +1074,59 @@ mod tests {
         let plan = controller.tick(sample(7), &caps(), &agents);
         assert_eq!(plan.levels.swap, Metric::Value(Level::Green));
         assert_eq!(plan.memory_stage, MemoryStage::Green);
+    }
+    #[test]
+    fn failed_actions_back_off_until_confirmed_or_superseded() {
+        let mut config = Config::default();
+        config.pressure.cpu.thaw_after_s = 1;
+        let mut controller = PressureController::new(&config, 4);
+        let agents = [agent(
+            "background",
+            Priority::Background,
+            AgentState::Running,
+        )];
+        let id = agents[0].id.clone();
+        let freeze = Action::FreezeChildren(id.clone());
+        let thaw = Action::ThawChildren(id);
+        let mut hot = sample(0);
+        hot.cpu_psi = psi(100.0, 0.0);
+        assert!(controller
+            .tick(hot, &caps(), &agents)
+            .actions
+            .contains(&freeze));
+        controller.record_outcome(freeze, true, Duration::ZERO);
+
+        let mut cool = sample(1);
+        cool.cpu_psi = psi(0.0, 0.0);
+        controller.tick(cool, &caps(), &agents);
+        cool.now += Duration::from_secs(1);
+        assert!(controller
+            .tick(cool, &caps(), &agents)
+            .actions
+            .contains(&thaw));
+        controller.record_outcome(thaw.clone(), false, cool.now);
+        cool.now += Duration::from_secs(1);
+        assert!(controller
+            .tick(cool, &caps(), &agents)
+            .actions
+            .contains(&thaw));
+        controller.record_outcome(thaw.clone(), false, cool.now);
+        cool.now += Duration::from_secs(1);
+        assert!(!controller
+            .tick(cool, &caps(), &agents)
+            .actions
+            .contains(&thaw));
+        cool.now += Duration::from_secs(1);
+        assert!(controller
+            .tick(cool, &caps(), &agents)
+            .actions
+            .contains(&thaw));
+
+        hot.now = cool.now + Duration::from_secs(1);
+        assert!(!controller
+            .tick(hot, &caps(), &agents)
+            .actions
+            .contains(&thaw));
+        assert!(!controller.retry_pending(&thaw));
     }
 }

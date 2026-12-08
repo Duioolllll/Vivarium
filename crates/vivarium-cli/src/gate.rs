@@ -1,23 +1,38 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use vivarium_core::gate::BuildCgroup;
 use vivarium_core::AgentId;
-use vivarium_daemon::{Client, Paths, GATE_TEMPFAIL};
+use vivarium_daemon::docker::{Discovery, DiscoveryResult, Injection};
+use vivarium_daemon::{gate_wait_limit, Client, Paths, RpcError, GATE_TEMPFAIL};
+use vivarium_sys::cgroup;
 
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Decision {
-    Granted,
-    Waiting { position: usize },
-    TimedOut { stderr: String },
+    Preparing,
+    Granted {
+        build: Option<BuildCgroup>,
+        docker_label: Option<Injection>,
+        #[serde(default)]
+        docker_tracked: bool,
+        #[serde(default)]
+        docker_untrackable: bool,
+    },
+    Waiting {
+        position: usize,
+    },
+    TimedOut {
+        stderr: String,
+    },
 }
 
 pub fn execute(
@@ -32,49 +47,117 @@ pub fn execute(
         .to_str()
         .context("command path must be UTF-8")?
         .into();
-    let mut client = Client::connect(&paths.socket)?;
-    let mut decision = client.call(
-        "gate.acquire",
-        json!({
+    let (docker, docker_untrackable) = match Discovery::from_command(&program, &argv, &cwd) {
+        DiscoveryResult::Ready(discovery) => (Some(discovery), false),
+        DiscoveryResult::Untrackable => (None, true),
+        DiscoveryResult::Other => (None, false),
+    };
+    let params = json!({
             "class":"build",
             "argv":argv,
             "cwd":cwd,
             "agent":agent,
-        }),
-    )?;
+            "launcher":std::process::id(),
+            "docker":docker,
+            "docker_untrackable":docker_untrackable,
+    });
+    let limit = gate_wait_limit(paths, &cwd)?;
+    let since = Instant::now();
+    let mut backoff = Duration::from_millis(50);
+    let (mut client, mut decision) = loop {
+        let mut client = Client::connect(&paths.socket)?;
+        match client.call("gate.acquire", params.clone()) {
+            Ok(decision) => break (client, decision),
+            Err(error) if server_busy(&error) => {
+                if !back_off(since, limit, &mut backoff) {
+                    eprintln!(
+                        "vivarium: the daemon stayed busy. Run the same command again to retry."
+                    );
+                    return Ok(GATE_TEMPFAIL);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let mut position = None;
-    loop {
+    let (build, docker_label, docker_tracked) = loop {
         match decision {
-            Decision::Granted => break,
+            Decision::Preparing => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Decision::Granted {
+                build,
+                docker_label,
+                docker_tracked,
+                docker_untrackable,
+            } => {
+                if docker_untrackable {
+                    eprintln!("vivarium: Docker container IDs could not be determined. The gate reservation covers the Docker command.");
+                }
+                break (build, docker_label, docker_tracked);
+            }
             Decision::Waiting { position: next } => {
                 if position != Some(next) {
                     eprintln!("vivarium: waiting for a build slot (currently #{next}).");
                     position = Some(next);
                 }
                 std::thread::sleep(Duration::from_millis(200));
-                decision = client.call("gate.poll", json!({}))?;
             }
             Decision::TimedOut { stderr } => {
                 eprintln!("{stderr}");
                 return Ok(GATE_TEMPFAIL);
             }
         }
-    }
-
-    let fd = client.raw_fd();
-    let mut child = Command::new(&program);
-    child.args(&command[1..]);
-    // SAFETY: the closure calls only async-signal-safe fcntl. Inheriting the
-    // socket keeps the reservation alive if the launcher dies during the build.
-    unsafe {
-        child.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                return Err(io::Error::last_os_error());
+        backoff = Duration::from_millis(50);
+        decision = loop {
+            match client.call("gate.poll", json!({})) {
+                Ok(decision) => break decision,
+                Err(error) if server_busy(&error) => {
+                    if !back_off(since, limit, &mut backoff) {
+                        if let Some(position) = position {
+                            eprintln!("vivarium: the daemon stayed busy. Run the same command again to keep your place in line (currently #{position}).");
+                        } else {
+                            eprintln!("vivarium: the daemon stayed busy. Run the same command again to retry.");
+                        }
+                        return Ok(GATE_TEMPFAIL);
+                    }
+                }
+                Err(error) => return Err(error),
             }
-            Ok(())
-        });
+        };
+    };
+
+    let mut child = Command::new(&program);
+    if let Some(docker) = docker.filter(|_| docker_tracked) {
+        docker.pin_context(&mut child);
     }
+    if let Some(injection) = docker_label {
+        if !(1..=command.len()).contains(&injection.index) {
+            bail!("the daemon returned an invalid Docker label position");
+        }
+        child.args(&command[1..injection.index]);
+        for label in injection.labels {
+            child.arg("--label").arg(label);
+        }
+        child.args(&command[injection.index..]);
+    } else {
+        child.args(&command[1..]);
+    }
+    let group = match &build {
+        Some(build) => {
+            cgroup::place_build(&mut child, build).context("cannot join the owned build cgroup")?;
+            None
+        }
+        None => Some(track_process_group()?),
+    };
     let child = child.spawn().context("cannot start the gated command")?;
+    if build.is_some()
+        && client
+            .call::<Value>("gate.started", json!({"pid":child.id()}))
+            .is_err()
+    {
+        eprintln!("vivarium: cannot record the build command PID with the daemon");
+    }
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     let mut status = 0;
     loop {
@@ -98,16 +181,24 @@ pub fn execute(
     }
     // SAFETY: a successful wait4 initialized usage.
     let usage = unsafe { usage.assume_init() };
+    if let Some(group) = group {
+        wait_for_process_group(group)?;
+    }
     let micros = |time: libc::timeval| (time.tv_sec as u64) * 1_000_000 + time.tv_usec as u64;
-    let result = client.call::<Value>(
-        "gate.finish",
-        json!({
+    let finish = json!({
+            "build": build.as_ref().map(|build| &build.path),
             "sample": {
                 "peak_bytes": usage.ru_maxrss.max(0) as u64 * 1024,
                 "cpu_usec": micros(usage.ru_utime) + micros(usage.ru_stime),
+                "memory_source": "wait4",
+                "cpu_source": "wait4",
             },
-        }),
-    );
+    });
+    let mut result = client.call::<Value>("gate.finish", finish.clone());
+    if result.is_err() && build.is_some() {
+        result = Client::connect(&paths.socket)
+            .and_then(|mut client| client.call("gate.finish", finish));
+    }
     if result.is_err() {
         eprintln!("vivarium: cannot record command usage with the daemon");
     }
@@ -115,6 +206,49 @@ pub fn execute(
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+}
+
+fn server_busy(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<RpcError>()
+        .is_some_and(|error| error.message == "vivarium daemon is busy, retry")
+}
+
+fn back_off(since: Instant, limit: Duration, delay: &mut Duration) -> bool {
+    let remaining = limit.saturating_sub(since.elapsed());
+    if remaining.is_zero() {
+        return false;
+    }
+    std::thread::sleep((*delay).min(remaining));
+    *delay = (*delay * 2).min(Duration::from_millis(800));
+    since.elapsed() < limit
+}
+
+fn track_process_group() -> Result<libc::pid_t> {
+    // SAFETY: prctl only marks this process as a subreaper. getpgrp has no
+    // arguments. Keeping the inherited group preserves terminal job control.
+    unsafe {
+        if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error()).context("cannot track the build process group");
+        }
+        Ok(libc::getpgrp())
+    }
+}
+
+fn wait_for_process_group(group: libc::pid_t) -> Result<()> {
+    loop {
+        // SAFETY: the negative PGID limits waitpid to our own children in
+        // that group, including orphans adopted via the subreaper flag.
+        if unsafe { libc::waitpid(-group, std::ptr::null_mut(), 0) } >= 0 {
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ECHILD) => return Ok(()),
+            Some(libc::EINTR) => continue,
+            _ => return Err(error).context("cannot wait for the build process group"),
+        }
+    }
 }
 
 fn unshimmed_program(paths: &Paths, program: &str) -> Result<PathBuf> {

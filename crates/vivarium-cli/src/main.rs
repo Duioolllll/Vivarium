@@ -14,7 +14,11 @@ use vivarium_core::{AgentId, Priority};
 use vivarium_daemon::{matches_shim, AgentView, Client, Daemon, Paths};
 
 #[derive(Parser)]
-#[command(name = "vivarium", version, about = "Resource scheduler for coding agents")]
+#[command(
+    name = "vivarium",
+    version,
+    about = "Resource scheduler for coding agents"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -188,8 +192,8 @@ fn execute(action: Action) -> Result<i32> {
         } => {
             let kind = if kind == "codex-notify" {
                 let payload = payload.context("Codex notify event is empty")?;
-                let payload: Value = serde_json::from_str(&payload)
-                    .context("malformed Codex notify event")?;
+                let payload: Value =
+                    serde_json::from_str(&payload).context("malformed Codex notify event")?;
                 let Some(kind) = payload["type"].as_str() else {
                     return Ok(0);
                 };
@@ -226,14 +230,29 @@ fn execute(action: Action) -> Result<i32> {
 }
 
 fn print_agent(agent: &AgentView) {
+    let reason = agent_status(agent, agent.reason.as_deref().unwrap_or("—"));
     println!(
-        "{:<12}  {:<12}  {:<12?}  {:<12?}  {}",
+        "{:<12}  {:<12}  {:<12}  {:<12}  {}",
         agent.id.0,
         agent.agent,
-        agent.state,
-        agent.priority,
-        agent.reason.as_deref().unwrap_or("—")
+        // Derived Debug ignores width, so format first and pad the string.
+        format!("{:?}", agent.state),
+        format!("{:?}", agent.priority),
+        reason
     );
+}
+
+fn agent_status(agent: &AgentView, reason: &str) -> String {
+    if agent.lingering_build_count == 0 {
+        return reason.to_owned();
+    }
+    let memory = agent
+        .lingering_build_memory_mb
+        .map_or_else(|| "memory unavailable".into(), |mb| format!("{mb} MB"));
+    format!(
+        "{reason} | Lingering builds {} ({memory})",
+        agent.lingering_build_count
+    )
 }
 
 fn terminal_name() -> Result<String> {

@@ -5,18 +5,25 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
+use vivarium_core::admission::{CgroupMemoryLimit, MemoryControl};
+use vivarium_core::gate::{BuildCgroup, BuildUsage};
 use vivarium_core::{CgroupUsage, Limits, PlatformError, Psi};
 
 use crate::procfs::{self, keyed_u64, metric};
 use crate::{io_error, other, unavailable};
 
 pub const MOUNT: &str = "/sys/fs/cgroup";
+pub(crate) const VIVARIUM_SLICE: &str = "vivarium.slice";
 pub(crate) const WORKLOAD: &str = "workload";
+pub(crate) const AGENT: &str = "agent";
 pub(crate) const PANE: &str = "pane";
 pub(crate) const MAIN: &str = "tasks/main";
 pub(crate) const CHILDREN: &str = "tasks/children";
+pub(crate) const BUILDS: &str = "builds";
 pub(crate) const CONTROLLERS: [&str; 4] = ["memory", "pids", "cpu", "io"];
 
 pub fn unified() -> bool {
@@ -71,6 +78,60 @@ pub(crate) fn controllers(path: &Path) -> BTreeSet<String> {
     read(&path.join("cgroup.controllers"))
         .map(|text| text.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default()
+}
+
+/// The slice can be absent before the first transient scope starts. Each
+/// surviving ancestor's usage includes any other workloads sharing its limit.
+pub(crate) fn admission_memory_limit(
+    manager: &Path,
+) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
+    tightest_memory_limit(&manager.join(VIVARIUM_SLICE), Path::new(MOUNT))
+}
+
+fn tightest_memory_limit(
+    slice: &Path,
+    root: &Path,
+) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
+    let mut tightest: Option<CgroupMemoryLimit> = None;
+    for path in slice.ancestors().take_while(|path| path.starts_with(root)) {
+        let max = finite_limit(&path.join(MemoryControl::Max.file_name()))?;
+        let high = finite_limit(&path.join(MemoryControl::High.file_name()))?;
+        let (control, limit_bytes) = match (max, high) {
+            (Some(max), Some(high)) if high < max => (MemoryControl::High, high),
+            (Some(max), _) => (MemoryControl::Max, max),
+            (None, Some(high)) => (MemoryControl::High, high),
+            (None, None) => continue,
+        };
+        let limit = CgroupMemoryLimit {
+            path: path.to_owned(),
+            control,
+            limit_bytes,
+            current_bytes: number_required(&path.join("memory.current"))?,
+        };
+        if tightest
+            .as_ref()
+            .map_or(true, |old| limit.remaining_bytes() < old.remaining_bytes())
+        {
+            tightest = Some(limit);
+        }
+    }
+    Ok(tightest)
+}
+
+fn finite_limit(path: &Path) -> Result<Option<u64>, PlatformError> {
+    match read(path) {
+        Ok(text) if text.trim() == "max" => Ok(None),
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| other(format!("invalid memory limit in {}", path.display()))),
+        // The root and cgroups without an enabled memory controller lack these files.
+        Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Keep an open directory descriptor so changes to the namespace cannot redirect a write.
@@ -136,22 +197,139 @@ pub(crate) fn create_layout(
         )?;
     }
     let group = scope.join(WORKLOAD);
+    let agent = group.join(AGENT);
+    let builds = group.join(BUILDS);
     for path in [
         &group,
-        &group.join(PANE),
-        &group.join("tasks"),
-        &group.join(MAIN),
-        &group.join(CHILDREN),
+        &agent,
+        &agent.join(PANE),
+        &agent.join("tasks"),
+        &agent.join(MAIN),
+        &agent.join(CHILDREN),
+        &builds,
     ] {
         mkdir(path)?;
     }
+    write(&group.join("cgroup.subtree_control"), "+memory", false)?;
+    if available.contains("pids") {
+        write(&group.join("cgroup.subtree_control"), "+pids", false)?;
+    }
+    write(&builds.join("cgroup.subtree_control"), "+memory", false)?;
     write(&group.join("memory.oom.group"), "1", false)?;
     if read(&group.join("memory.oom.group"))?.trim() != "1" {
         return Err(other("memory.oom.group read-back failed"));
     }
     apply_limits(&group, limits)?;
-    move_process(&group.join(PANE), pane)?;
+    move_process(&agent.join(PANE), pane)?;
     Ok(group)
+}
+
+/// Place the forked child before exec. Keep both the directory identity and
+/// the opened cgroup.procs pinned before entering the pre-exec closure.
+pub fn place_build(command: &mut Command, build: &BuildCgroup) -> Result<(), PlatformError> {
+    let workload = build
+        .path
+        .parent()
+        .and_then(Path::parent)
+        .filter(|path| path.file_name().is_some_and(|name| name == WORKLOAD))
+        .ok_or_else(|| other("invalid build cgroup layout"))?;
+    let parent = workload.join(BUILDS);
+    if build.path.parent() != Some(parent.as_path()) {
+        return Err(other("invalid build cgroup layout"));
+    }
+    let group = relative(workload)?;
+    let evidence = procfs::evidence(std::process::id())?
+        .ok_or_else(|| other("cannot verify the build launcher"))?;
+    if !evidence
+        .cgroup
+        .is_some_and(|path| Path::new(&path).starts_with(&group))
+    {
+        return Err(other("build launcher is outside the owned workload"));
+    }
+    let name = build
+        .path
+        .file_name()
+        .ok_or_else(|| other("invalid build cgroup name"))?;
+    let parent = Dir::open(&parent, build.parent_inode)?;
+    let dir = Dir::open(&parent.path().join(name), build.inode)?;
+    let path = dir.path().join("cgroup.procs");
+    let file = OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| io_error(&path, e))?;
+    // SAFETY: the closure calls only async-signal-safe write on the open fd.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::write(file.as_raw_fd(), b"0".as_ptr().cast(), 1) == 1 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Read accounting and population from the inode registered for this build.
+pub(crate) fn build_usage(build: &BuildCgroup) -> Result<BuildUsage, PlatformError> {
+    let dir = match Dir::open(&build.path, build.inode) {
+        Ok(dir) => dir,
+        // The kernel only removes an empty cgroup. A stale inode is still an
+        // error and must never be used for reading or cleanup.
+        Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(BuildUsage::default());
+        }
+        Err(error) => return Err(error),
+    };
+    let path = dir.path();
+    Ok(BuildUsage {
+        populated: populated(&path)?,
+        memory_current: number_required(&path.join("memory.current")).ok(),
+        memory_peak: number_required(&path.join("memory.peak")).ok(),
+        cpu_usage_usec: read(&path.join("cpu.stat"))
+            .ok()
+            .and_then(|text| keyed_u64(&text, "usage_usec")),
+    })
+}
+
+pub(crate) fn remove_build(build: &BuildCgroup) -> Result<(), PlatformError> {
+    let (Some(parent), Some(name)) = (build.path.parent(), build.path.file_name()) else {
+        return Err(other("invalid build cgroup path"));
+    };
+    let result = (|| {
+        let parent = Dir::open(parent, build.parent_inode)?;
+        let path = parent.path().join(name);
+        remove_empty(&path, build.inode)
+    })();
+    match result {
+        Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn remove_empty(path: &Path, inode: u64) -> Result<(), PlatformError> {
+    let group = Dir::open(path, inode)?;
+    let pinned = group.path();
+    if populated(&pinned)? {
+        return Err(io_error(path, io::Error::from_raw_os_error(libc::EBUSY)));
+    }
+    for item in fs::read_dir(&pinned).map_err(|e| io_error(&pinned, e))? {
+        let item = item.map_err(|e| io_error(&pinned, e))?;
+        if item
+            .file_type()
+            .map_err(|e| io_error(&item.path(), e))?
+            .is_dir()
+        {
+            let child = item.path();
+            let removed = self::inode(&child).and_then(|inode| remove_empty(&child, inode));
+            match removed {
+                Err(PlatformError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound => {}
+                result => result?,
+            }
+        }
+    }
+    fs::remove_dir(path).map_err(|e| io_error(path, e))
 }
 
 fn mkdir(path: &Path) -> Result<(), PlatformError> {
@@ -221,7 +399,7 @@ fn memory_psi(text: &str) -> Option<Psi> {
     psi.full.map(|_| psi)
 }
 
-fn number_required(path: &Path) -> Result<u64, PlatformError> {
+pub(crate) fn number_required(path: &Path) -> Result<u64, PlatformError> {
     read(path)?
         .trim()
         .parse()
@@ -234,11 +412,7 @@ pub(crate) fn reclaim(group: &Path, bytes: u64) -> Result<u64, PlatformError> {
     }
     let current = group.join("memory.current");
     let before = number_required(&current)?;
-    match write(&group.join("memory.reclaim"), bytes.to_string(), false) {
-        Ok(()) => {}
-        Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::WouldBlock => {}
-        Err(err) => return Err(err),
-    }
+    write(&group.join("memory.reclaim"), bytes.to_string(), false)?;
     Ok(before.saturating_sub(number_required(&current)?))
 }
 
@@ -322,7 +496,10 @@ pub(crate) fn apply_limits(group: &Path, limits: &Limits) -> Result<(), Platform
         if let Err(err) = result {
             for (path, _, memory, before) in changes[..=index].iter().rev() {
                 if let Err(rollback) = write(path, before, *memory) {
-                    return Err(other(format!("{err}; limit rollback failed: {rollback}")));
+                    return Err(PlatformError::LimitRollback {
+                        write: Box::new(err),
+                        rollback: Box::new(rollback),
+                    });
                 }
             }
             return Err(err);
@@ -357,5 +534,58 @@ mod tests {
     #[test]
     fn requires_full_for_memory_pressure() {
         assert!(memory_psi("some avg10=1 avg60=2 avg300=3 total=4").is_none());
+    }
+
+    #[test]
+    fn walks_from_slice_to_root_and_selects_tightest_remaining_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cgroup2");
+        let user = root.join("user.slice");
+        let manager = user.join("user.service");
+        let slice = manager.join(VIVARIUM_SLICE);
+        fs::create_dir_all(&slice).unwrap();
+        for (path, max, high, current) in [
+            (&slice, "4000", "5000", "0"),
+            (&manager, "max", "max", "1900"),
+            (&user, "12000", "10000", "8000"),
+            (&root, "12000", "max", "9000"),
+        ] {
+            fs::write(path.join("memory.max"), max).unwrap();
+            fs::write(path.join("memory.high"), high).unwrap();
+            fs::write(path.join("memory.current"), current).unwrap();
+        }
+        let limit = tightest_memory_limit(&slice, &root).unwrap().unwrap();
+        assert_eq!(limit.path, user);
+        assert_eq!(limit.control, MemoryControl::High);
+        assert_eq!(limit.remaining_bytes(), 2000);
+
+        fs::write(user.join("memory.high"), "max").unwrap();
+        let limit = tightest_memory_limit(&slice, &root).unwrap().unwrap();
+        assert_eq!(limit.path, root);
+        assert_eq!(limit.control, MemoryControl::Max);
+        assert_eq!(limit.remaining_bytes(), 3000);
+
+        fs::write(user.join("memory.high"), "7500").unwrap();
+        let limit = tightest_memory_limit(&slice, &root).unwrap().unwrap();
+        assert_eq!(limit.remaining_bytes(), -500);
+        fs::remove_file(user.join("memory.current")).unwrap();
+        assert!(tightest_memory_limit(&slice, &root).is_err());
+    }
+
+    #[test]
+    fn unlimited_ancestors_without_an_active_slice_have_no_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manager = root.join("user.service");
+        fs::create_dir(&manager).unwrap();
+        fs::write(manager.join("memory.max"), "max").unwrap();
+        fs::write(manager.join("memory.high"), "max").unwrap();
+        let slice = manager.join(VIVARIUM_SLICE);
+        assert_eq!(tightest_memory_limit(&slice, root).unwrap(), None);
+        fs::write(manager.join("memory.high"), "1000").unwrap();
+        fs::write(manager.join("memory.current"), "250").unwrap();
+        let limit = tightest_memory_limit(&slice, root).unwrap().unwrap();
+        assert_eq!(limit.path, manager);
+        assert_eq!(limit.remaining_bytes(), 750);
     }
 }

@@ -1069,6 +1069,7 @@ dependencies = [
  "crossterm",
  "libc",
  "ratatui",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -1102,6 +1103,7 @@ dependencies = [
  "thiserror",
  "toml",
  "vivarium-core",
+ "vivarium-sys",
 ]
 
 [[package]]
@@ -1111,6 +1113,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "vivarium-core",
 ]

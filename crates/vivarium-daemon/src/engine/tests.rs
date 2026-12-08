@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use tempfile::TempDir;
-use vivarium_core::{PlatformError, Psi, PsiResource};
+use vivarium_core::admission::{CgroupMemoryLimit, MemoryBound, MemoryControl};
+use vivarium_core::{PlatformError, PressureControls, Psi, PsiResource};
 
 use super::*;
 use crate::rpc;
-use crate::store::Sample;
+use crate::store::{Sample, UsageSource};
 
 #[derive(Default)]
 struct FakeState {
@@ -26,16 +27,27 @@ struct FakeState {
     snapshots: usize,
     pressure_full: bool,
     available: Option<u64>,
+    cgroup_limit: Option<CgroupMemoryLimit>,
     memory_current: Option<u64>,
+    memory_high: Option<u64>,
+    memory_errno: Option<i32>,
+    memory_writes: usize,
+    frozen: bool,
+    fail_thaw: bool,
+    cpu_critical: bool,
+    pressure_ticks: usize,
+    block_launch: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    build_populated: Option<bool>,
 }
 
 #[derive(Clone, Default)]
-struct FakePlatform(Arc<Mutex<FakeState>>);
+pub(super) struct FakePlatform(Arc<Mutex<FakeState>>);
 
 impl Platform for FakePlatform {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             delegated_memory: true,
+            cgroup_freeze: true,
             ..Capabilities::default()
         }
     }
@@ -43,11 +55,16 @@ impl Platform for FakePlatform {
         Ok(HostMemory {
             total: 8 * 1000 * MB,
             available: self.0.lock().unwrap().available.unwrap_or(7000 * MB),
-            ..UNKNOWN_MEMORY
+            swap_total: 0,
+            swap_free: 0,
         })
     }
     fn host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError> {
-        if resource == PsiResource::Memory && self.0.lock().unwrap().pressure_full {
+        let mut state = self.0.lock().unwrap();
+        if resource == PsiResource::Memory {
+            state.pressure_ticks += 1;
+        }
+        if resource == PsiResource::Memory && state.pressure_full {
             Ok(Metric::Value(Psi {
                 full: Some(vivarium_core::PsiLine {
                     avg10: 10.0,
@@ -55,9 +72,20 @@ impl Platform for FakePlatform {
                 }),
                 ..Psi::default()
             }))
+        } else if resource == PsiResource::Cpu {
+            Ok(Metric::Value(Psi {
+                some: vivarium_core::PsiLine {
+                    avg10: if state.cpu_critical { 100.0 } else { 0.0 },
+                    ..Default::default()
+                },
+                ..Psi::default()
+            }))
         } else {
             Ok(Metric::Unavailable)
         }
+    }
+    fn admission_cgroup_limit(&self) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
+        Ok(self.0.lock().unwrap().cgroup_limit.clone())
     }
     fn create_agent_scope(&self, _: &AgentId, _: &Limits) -> Result<(), PlatformError> {
         Ok(())
@@ -73,18 +101,45 @@ impl Platform for FakePlatform {
             memory_pressure: Metric::Unavailable,
         })
     }
+    fn pressure_controls(&self, _: &AgentId) -> Result<PressureControls, PlatformError> {
+        let state = self.0.lock().unwrap();
+        Ok(PressureControls {
+            page_size: 1,
+            memory_high: Metric::Value(state.memory_high),
+            children_frozen: Metric::Value((state.frozen, state.frozen)),
+            cpu_weight: Metric::Unavailable,
+            cpu_max: Metric::Unavailable,
+            io_weight: Metric::Unavailable,
+        })
+    }
     fn set_limits(&self, _: &AgentId, limits: &Limits) -> Result<(), PlatformError> {
-        self.0.lock().unwrap().limits.push(limits.clone());
+        let mut state = self.0.lock().unwrap();
+        if limits.memory_high.is_some() {
+            state.memory_writes += 1;
+            if let Some(errno) = state.memory_errno {
+                return Err(PlatformError::Io {
+                    path: "/cgroup/memory.high".into(),
+                    source: std::io::Error::from_raw_os_error(errno),
+                });
+            }
+            state.memory_high = limits.memory_high;
+        }
+        state.limits.push(limits.clone());
         Ok(())
     }
     fn reclaim(&self, _: &AgentId, _: u64) -> Result<u64, PlatformError> {
         Ok(0)
     }
-    fn freeze_children(&self, _: &AgentId, _: bool) -> Result<(), PlatformError> {
+    fn freeze_children(&self, _: &AgentId, frozen: bool) -> Result<(), PlatformError> {
+        let mut state = self.0.lock().unwrap();
         assert!(
-            !self.0.lock().unwrap().pressure_full,
+            !frozen || !state.pressure_full,
             "memory pressure must not freeze tasks"
         );
+        if !frozen && state.fail_thaw {
+            return Err(PlatformError::Other("fixture could not thaw".into()));
+        }
+        state.frozen = frozen;
         Ok(())
     }
     fn terminate(&self, _: &AgentId, _: Duration) -> Result<usize, PlatformError> {
@@ -117,7 +172,7 @@ impl Backend for FakePlatform {
             let rows = Store::open(path)?.agents()?;
             let persisted = rows.iter().find(|row| row.id == record.agent).unwrap();
             assert_eq!(persisted.ownership.as_ref(), Some(&record));
-            assert_eq!(persisted.state, AgentState::Queued);
+            assert_eq!(persisted.state, AgentState::Starting);
         }
         if state.fail_before_spawn {
             state.exited = true;
@@ -126,7 +181,14 @@ impl Backend for FakePlatform {
         state.owned = true;
         state.exited = false;
         state.started += 1;
-        if state.fail_after_launch {
+        let block = state.block_launch.take();
+        let fail = state.fail_after_launch;
+        drop(state);
+        if let Some((started, release)) = block {
+            started.send(())?;
+            release.recv_timeout(Duration::from_secs(10))?;
+        }
+        if fail {
             bail!("fixture failed after releasing the workload");
         }
         Ok(record)
@@ -138,6 +200,26 @@ impl Backend for FakePlatform {
             bail!("private-session private-pid");
         }
         Ok(())
+    }
+    fn prepare_build(&self, record: &OwnershipRecord, _: u32) -> Result<Option<BuildCgroup>> {
+        self.verify(record)?;
+        Ok(self.0.lock().unwrap().build_populated.map(|_| BuildCgroup {
+            path: "/fake/builds/build".into(),
+            inode: 12,
+            parent_inode: 11,
+        }))
+    }
+    fn build_usage(&self, _: &BuildCgroup) -> Result<BuildUsage> {
+        let populated = self.0.lock().unwrap().build_populated == Some(true);
+        Ok(BuildUsage {
+            populated,
+            memory_current: Some(if populated { 50 * MB } else { 0 }),
+            memory_peak: Some(64 * MB),
+            cpu_usage_usec: Some(2000),
+        })
+    }
+    fn remove_build(&self, _: &BuildCgroup) -> Result<bool> {
+        Ok(self.0.lock().unwrap().build_populated != Some(true))
     }
     fn register(&self, _: &OwnershipRecord) -> Result<()> {
         self.0.lock().unwrap().registered += 1;
@@ -171,6 +253,24 @@ impl Backend for FakePlatform {
     }
 }
 
+fn request(
+    engine: &mut Engine<FakePlatform>,
+    method: &str,
+    params: Value,
+) -> Result<Reply, RpcError> {
+    let (reply, result) = mpsc::channel();
+    engine.dispatch(0, method, params, reply);
+    engine.await_work();
+    result.recv_timeout(Duration::from_secs(2)).unwrap()
+}
+
+fn state_reply(engine: &mut Engine<FakePlatform>, method: &str, id: &AgentId) -> AgentState {
+    let Reply::Value(value) = request(engine, method, json!({"id": id})).unwrap() else {
+        panic!("expected agent state");
+    };
+    serde_json::from_value(value["state"].clone()).unwrap()
+}
+
 fn paths(dir: &TempDir) -> Paths {
     Paths {
         socket: dir.path().join("vivarium.sock"),
@@ -178,6 +278,13 @@ fn paths(dir: &TempDir) -> Paths {
         runtime: dir.path().join("runtime"),
         config: dir.path().join("vivarium.toml"),
     }
+}
+
+fn call(engine: &mut Engine<FakePlatform>, client: u64, method: &str, params: Value) -> Value {
+    let Reply::Value(value) = engine.handle(client, method, params).unwrap() else {
+        panic!("expected a gate response");
+    };
+    value
 }
 
 fn record(id: &str, worktree: &Path) -> OwnershipRecord {
@@ -227,6 +334,8 @@ fn sqlite_persists_ownership_events_samples_and_snapshots() {
                 &Sample {
                     peak_bytes: 2200 * MB,
                     cpu_usec: 42,
+                    memory_source: UsageSource::Cgroup,
+                    cpu_source: UsageSource::Wait4,
                 },
             )
             .unwrap();
@@ -243,6 +352,8 @@ fn sqlite_persists_ownership_events_samples_and_snapshots() {
     let samples = store.samples("cargo test").unwrap();
     assert_eq!(samples[0].peak_bytes, 2200 * MB);
     assert_eq!(samples[0].cpu_usec, 42);
+    assert_eq!(samples[0].memory_source, UsageSource::Cgroup);
+    assert_eq!(samples[0].cpu_source, UsageSource::Wait4);
 }
 
 #[test]
@@ -258,10 +369,9 @@ fn restart_reverifies_before_terminating_and_hides_ownership() {
     }
     {
         let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+        engine.await_work();
         assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Error);
-        let err = engine
-            .handle(0, "stop", json!({"id":agent.id}))
-            .unwrap_err();
+        let err = request(&mut engine, "stop", json!({"id":agent.id})).unwrap_err();
         assert!(!err.message.contains("private"));
         let state = backend.0.lock().unwrap();
         assert_eq!(state.registered, 0);
@@ -269,15 +379,19 @@ fn restart_reverifies_before_terminating_and_hides_ownership() {
     }
     backend.0.lock().unwrap().owned = true;
     let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    engine.await_work();
     assert_eq!(backend.0.lock().unwrap().registered, 1);
-    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Done);
     let Reply::Value(agents) = engine.handle(0, "ls", json!({})).unwrap() else {
         panic!()
     };
     let agents = agents.to_string();
     assert!(!agents.contains("private"));
     assert!(!agents.contains("90123"));
-    assert_eq!(engine.stop(&agent.id).unwrap().state, AgentState::Done);
+    assert_eq!(
+        state_reply(&mut engine, "stop", &agent.id),
+        AgentState::Done
+    );
     assert_eq!(backend.0.lock().unwrap().terminated, 1);
 }
 
@@ -297,7 +411,8 @@ fn restart_finishes_a_verified_interrupted_eviction() {
     engine.put(agent.clone(), None).unwrap();
     drop(engine);
     backend.0.lock().unwrap().owned = true;
-    let engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    engine.await_work();
     assert_eq!(backend.0.lock().unwrap().terminated, 1);
     assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Evicted);
     assert_eq!(engine.admission.queue_position(&agent.id), Some(1));
@@ -361,6 +476,138 @@ fn gate_timeout_preserves_order_and_never_grants_without_memory() {
 }
 
 #[test]
+fn delegated_gate_returns_token_and_recovers_lingering_memory() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[gate.build]\ntokens=1\n").unwrap();
+    let backend = FakePlatform::default();
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.owned = true;
+        state.build_populated = Some(true);
+    }
+    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+    let agent = row(dir.path());
+    engine.put(agent.clone(), None).unwrap();
+    let first = json!({
+        "class":"build","argv":["cargo","test"],"cwd":dir.path(),
+        "agent":agent.id,"launcher":123
+    });
+    let second = json!({"class":"build","argv":["/bin/true"],"cwd":dir.path()});
+    let fallback = json!({
+        "build":"/fake/builds/build",
+        "sample":{"peak_bytes":12,"cpu_usec":3,"memory_source":"wait4","cpu_source":"wait4"}
+    });
+    assert_eq!(
+        call(&mut engine, 1, "gate.acquire", first)["status"],
+        "preparing"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        engine.drain_work();
+        let polled = call(&mut engine, 1, "gate.poll", json!({}));
+        if polled["status"] == "granted" {
+            assert_eq!(polled["build"]["inode"], 12);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    engine.sample_builds();
+    assert_eq!(engine.controlled_build_memory(&agent.id), 50 * MB);
+    drop(engine);
+
+    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+    assert_eq!(
+        call(&mut engine, 2, "gate.acquire", second.clone())["status"],
+        "waiting"
+    );
+    call(&mut engine, 1, "gate.finish", fallback);
+    assert_eq!(engine.lingering_builds(&agent.id), (1, Some(50)));
+    assert_eq!(
+        call(&mut engine, 2, "gate.poll", json!({}))["status"],
+        "granted"
+    );
+    engine.disconnect(2);
+    drop(engine);
+
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    assert_eq!(engine.lingering_builds(&agent.id), (1, Some(50)));
+    assert_eq!(
+        call(&mut engine, 3, "gate.acquire", second)["status"],
+        "granted"
+    );
+    engine.disconnect(3);
+    backend.0.lock().unwrap().build_populated = Some(false);
+    engine.update_gate_tracking();
+    assert_eq!(engine.lingering_builds(&agent.id).0, 0);
+    let events = engine.store.events(0).unwrap();
+    assert!(events
+        .iter()
+        .any(|(_, event)| event.kind == "build_lingering"));
+    let signature = CommandSignature::new(dir.path(), &["cargo".into(), "test".into()]);
+    let samples = engine
+        .store
+        .samples(&signature_string(&signature).unwrap())
+        .unwrap();
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].peak_bytes, 64 * MB);
+    assert_eq!(samples[0].cpu_usec, 2000);
+    assert_eq!(samples[0].memory_source, UsageSource::Cgroup);
+    assert_eq!(samples[0].cpu_source, UsageSource::Cgroup);
+}
+
+#[test]
+fn docker_gate_persists_discovery_before_grant_and_hands_off_to_admission() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let mut engine = Engine::new(FakePlatform::default(), paths).unwrap();
+    let argv = ["docker", "run", "-d", "fixture"].map(str::to_string);
+    let crate::docker::DiscoveryResult::Ready(discovery) =
+        crate::docker::Discovery::from_command(Path::new("docker"), &argv, dir.path())
+    else {
+        panic!("expected Docker run discovery");
+    };
+    let granted = call(
+        &mut engine,
+        1,
+        "gate.acquire",
+        json!({
+            "class":"build","argv":argv,"cwd":dir.path(),"docker":discovery
+        }),
+    );
+    let rows = engine.store.docker_reservations().unwrap();
+    let key = rows.keys().next().unwrap();
+    assert_eq!(granted["docker_label"]["index"], 2);
+    assert_eq!(
+        granted["docker_label"]["labels"][0],
+        format!("vivarium.gate={key}")
+    );
+    let host = FakePlatform::default().host_memory().unwrap();
+    let reservations = |admission: &mut Admission| {
+        let id = AgentId("probe".into());
+        let decision = admission
+            .submit(
+                Job {
+                    id: id.clone(),
+                    priority: Priority::Background,
+                    expected_peak_bytes: Some(1),
+                },
+                host,
+            )
+            .unwrap();
+        admission.cancel(&id);
+        admission.finish(&id);
+        decision.memory.external
+    };
+    assert_eq!(reservations(&mut engine.admission)[key], 2048 * MB);
+    call(&mut engine, 1, "gate.finish", json!({}));
+    assert_eq!(reservations(&mut engine.admission)[key], 2048 * MB);
+}
+
+#[test]
 fn rpc_round_trips_notification_batch_and_jsonl_stream() {
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);
@@ -376,6 +623,9 @@ fn rpc_round_trips_notification_batch_and_jsonl_stream() {
         reason: Some("memory_psi_full".into()),
         mem_mb: Some(2140),
         snapshot: Some("cp-1".into()),
+        count: None,
+        errno: None,
+        admission_memory: None,
     };
     engine.put(agent, Some(event.clone())).unwrap();
     let (mut client, server) = UnixStream::pair().unwrap();
@@ -444,9 +694,11 @@ fn memory_pressure_snapshots_evicts_and_restores_through_rpc() {
     engine.put(agent.clone(), None).unwrap();
     drop(engine);
     let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    engine.await_work();
     for tick in [0, 2, 4] {
         engine.start = Instant::now() - Duration::from_secs(tick);
         engine.tick().unwrap();
+        engine.await_work();
     }
     assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Evicted);
     assert_eq!(engine.admission.queue_position(&agent.id), Some(1));
@@ -460,15 +712,11 @@ fn memory_pressure_snapshots_evicts_and_restores_through_rpc() {
             .iter()
             .any(|limits| limits.memory_high.is_some()));
     }
-    assert!(engine.handle(0, "restore", json!({"id":agent.id})).is_err());
-    assert!(engine
-        .handle(0, "restore", json!({"id":agent.id,"cp":3}))
-        .is_err());
-    engine
-        .handle(0, "restore", json!({"id":agent.id,"cp":1}))
-        .unwrap();
+    assert!(request(&mut engine, "restore", json!({"id":agent.id})).is_err());
+    assert!(request(&mut engine, "restore", json!({"id":agent.id,"cp":3})).is_err());
+    request(&mut engine, "restore", json!({"id":agent.id,"cp":1})).unwrap();
     assert!(engine.store.has_snapshot(&agent.id, 2).unwrap());
-    engine.stop(&agent.id).unwrap();
+    request(&mut engine, "stop", json!({"id":agent.id})).unwrap();
     assert!(engine.admission.queue_position(&agent.id).is_none());
 }
 
@@ -494,14 +742,18 @@ fn failed_registration_prevents_launch_and_releases_reservation() {
     )
     .unwrap();
 
-    assert!(engine.enqueue(&agent).is_err());
+    engine.enqueue(&agent).unwrap();
+    engine.await_work();
     assert_eq!(backend.0.lock().unwrap().started, 0);
     let failed = engine.get(&agent.id).unwrap();
     assert_eq!(failed.state, AgentState::Error);
     assert!(failed.ownership.is_none());
     db.execute_batch("DROP TRIGGER reject_registration;")
         .unwrap();
-    assert_eq!(engine.resume(&agent.id).unwrap().state, AgentState::Running);
+    assert_eq!(
+        state_reply(&mut engine, "resume", &agent.id),
+        AgentState::Running
+    );
     assert_eq!(backend.0.lock().unwrap().started, 1);
 }
 
@@ -522,12 +774,16 @@ fn launch_error_after_release_keeps_ownership_for_restart() {
     agent.ownership = None;
     agent.state = AgentState::Queued;
     engine.put(agent.clone(), None).unwrap();
-    assert!(engine.enqueue(&agent).is_err());
+    engine.enqueue(&agent).unwrap();
+    engine.await_work();
     assert!(engine.get(&agent.id).unwrap().ownership.is_some());
     drop(engine);
 
     let mut engine = Engine::new(backend.clone(), paths).unwrap();
-    assert_eq!(engine.stop(&agent.id).unwrap().state, AgentState::Done);
+    assert_eq!(
+        state_reply(&mut engine, "stop", &agent.id),
+        AgentState::Done
+    );
     assert_eq!(backend.0.lock().unwrap().started, 1);
 }
 
@@ -549,14 +805,18 @@ fn confirmed_bootstrap_failure_releases_capacity_and_allows_resume() {
     agent.ownership = None;
     engine.put(agent.clone(), None).unwrap();
 
-    assert!(engine.enqueue(&agent).is_err());
+    engine.enqueue(&agent).unwrap();
+    engine.await_work();
     let persisted = engine.store.agents().unwrap().pop().unwrap();
     assert_eq!(persisted.state, AgentState::Error);
     assert!(persisted.ownership.is_none());
     assert_eq!(backend.0.lock().unwrap().started, 0);
 
     backend.0.lock().unwrap().fail_before_spawn = false;
-    assert_eq!(engine.resume(&agent.id).unwrap().state, AgentState::Running);
+    assert_eq!(
+        state_reply(&mut engine, "resume", &agent.id),
+        AgentState::Running
+    );
     assert_eq!(backend.0.lock().unwrap().started, 1);
 }
 
@@ -573,16 +833,10 @@ fn admission_and_gate_use_current_memory_between_ticks() {
     agent.ownership = None;
     engine.put(agent.clone(), None).unwrap();
     engine.enqueue(&agent).unwrap();
+    engine.await_work();
     assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
 
     let gate_request = json!({"class":"build","argv":["cargo","build"],"cwd":dir.path()});
-    let call = |engine: &mut Engine<FakePlatform>, client, method, params| {
-        let Reply::Value(value) = engine.handle(client, method, params).unwrap() else {
-            panic!("expected a gate response");
-        };
-        value
-    };
-
     engine.tick().unwrap();
     backend.0.lock().unwrap().available = Some(0);
     assert_eq!(
@@ -616,6 +870,131 @@ fn admission_and_gate_use_current_memory_between_ticks() {
 }
 
 #[test]
+fn agent_and_gate_decisions_and_retry_events_report_the_cgroup_bound() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n").unwrap();
+    let backend = FakePlatform::default();
+    let limit = CgroupMemoryLimit {
+        path: "/sys/fs/cgroup/user.slice".into(),
+        control: MemoryControl::Max,
+        limit_bytes: 4_000 * MB,
+        current_bytes: 2_000 * MB,
+    };
+    backend.0.lock().unwrap().cgroup_limit = Some(limit.clone());
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut agent = row(dir.path());
+    agent.state = AgentState::Queued;
+    agent.ownership = None;
+    engine.put(agent.clone(), None).unwrap();
+    engine.enqueue(&agent).unwrap();
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Queued);
+    assert_eq!(
+        call(
+            &mut engine,
+            1,
+            "gate.acquire",
+            json!({"class":"build","argv":["cargo","build"],"cwd":dir.path()})
+        )["status"],
+        "waiting"
+    );
+    engine.tick().unwrap();
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Queued);
+
+    let roomy = CgroupMemoryLimit {
+        current_bytes: 0,
+        ..limit.clone()
+    };
+    backend.0.lock().unwrap().cgroup_limit = Some(roomy.clone());
+    engine.tick().unwrap();
+    engine.await_work();
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
+    assert_eq!(
+        call(&mut engine, 1, "gate.poll", json!({}))["status"],
+        "granted"
+    );
+
+    let decisions = engine
+        .store
+        .events(0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, event)| Some((event.kind, event.reason?, event.admission_memory?)))
+        .collect::<Vec<_>>();
+    for ((kind, reason, memory), (expected_kind, expected_reason, expected_limit)) in
+        decisions.iter().zip([
+            ("admission", "memory", &limit),
+            ("gate_admission", "memory", &limit),
+            ("admission", "admitted", &roomy),
+            ("gate_admission", "admitted", &roomy),
+        ])
+    {
+        assert_eq!(kind, expected_kind);
+        assert_eq!(reason, expected_reason);
+        assert_eq!(memory.bytes, expected_limit.remaining_bytes());
+        assert_eq!(memory.bound, MemoryBound::Cgroup(expected_limit.clone()));
+    }
+    assert_eq!(decisions.len(), 4);
+}
+
+#[test]
+fn history_quantile_inflation_and_minimum_change_the_agent_estimate() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(0);
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let repo = dir.path().to_owned();
+    let signature = CommandSignature::new(&repo, &["codex".into()]);
+    for n in 1..=10 {
+        engine
+            .store
+            .sample(
+                &signature_string(&signature).unwrap(),
+                &Sample {
+                    peak_bytes: n * 100 * MB,
+                    cpu_usec: 10,
+                    memory_source: UsageSource::Cgroup,
+                    cpu_source: UsageSource::Wait4,
+                },
+            )
+            .unwrap();
+    }
+
+    for (settings, expected_mb) in [
+        ("", 900),
+        ("estimate_quantile = 0.95", 1000),
+        ("estimate_gamma = 1.2", 1080),
+        (
+            "estimate_quantile = 0.5\nestimate_gamma = 1.2\nestimate_min_mb = 650",
+            650,
+        ),
+    ] {
+        let toml = format!("[admission]\n{settings}");
+        let config = Config::from_toml(None, Some(&toml)).unwrap();
+        let run = Run {
+            agent: "codex".into(),
+            repo: repo.clone(),
+            priority: Priority::Interactive,
+        };
+        let agent = engine.run(run, repo.clone(), config).unwrap();
+        let stored = engine.get(&agent.id).unwrap();
+        assert_eq!(stored.state, AgentState::Queued);
+        assert_eq!(stored.estimate, expected_mb * MB);
+        assert_eq!(stored.memory_max, 2 * expected_mb * MB);
+        let decision = engine
+            .admission
+            .retry_next(AdmissionSample::UNAVAILABLE)
+            .unwrap();
+        assert_eq!(decision.id, agent.id);
+        assert_eq!(decision.memory.r_new_bytes, expected_mb * MB);
+        assert!(engine.admission.cancel(&agent.id));
+    }
+}
+
+#[test]
 fn stopped_agents_remove_shims_and_can_resume() {
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);
@@ -632,10 +1011,16 @@ fn stopped_agents_remove_shims_and_can_resume() {
     std::fs::create_dir_all(&owned).unwrap();
     std::fs::create_dir(&other).unwrap();
 
-    assert_eq!(engine.stop(&agent.id).unwrap().state, AgentState::Done);
+    assert_eq!(
+        state_reply(&mut engine, "stop", &agent.id),
+        AgentState::Done
+    );
     assert!(!owned.exists());
     assert!(other.is_dir());
-    assert_eq!(engine.resume(&agent.id).unwrap().state, AgentState::Running);
+    assert_eq!(
+        state_reply(&mut engine, "resume", &agent.id),
+        AgentState::Running
+    );
     assert!(owned.is_dir());
 }
 
@@ -656,35 +1041,48 @@ fn overlapping_throttles_clear_independently() {
         bytes: if enabled { Some(MB) } else { None },
     };
     engine
-        .enforce(Action::FreezeChildren(agent.id.clone()))
+        .start_pressure(
+            &agent.id,
+            vec![Action::FreezeChildren(agent.id.clone()), throttle(true)],
+        )
         .unwrap();
-    engine.enforce(throttle(true)).unwrap();
+    engine.await_work();
     assert_eq!(
         engine.get(&agent.id).unwrap().reason.as_deref(),
         Some("memory_high,cpu_freeze")
     );
-    engine.enforce(throttle(false)).unwrap();
+    engine
+        .start_pressure(&agent.id, vec![throttle(false)])
+        .unwrap();
+    engine.await_work();
     let still_frozen = engine.get(&agent.id).unwrap();
     assert_eq!(still_frozen.state, AgentState::Throttled);
     assert_eq!(still_frozen.reason.as_deref(), Some("cpu_freeze"));
 
     backend.0.lock().unwrap().owned = false;
     engine.tick().unwrap();
+    engine.await_work();
     assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Error);
     drop(engine);
-    let mut engine = Engine::new(backend.clone(), paths).unwrap();
     backend.0.lock().unwrap().owned = true;
-    engine.tick().unwrap();
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    engine.await_work();
     assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Throttled);
 
-    engine.enforce(throttle(true)).unwrap();
     engine
-        .enforce(Action::ThawChildren(agent.id.clone()))
+        .start_pressure(
+            &agent.id,
+            vec![throttle(true), Action::ThawChildren(agent.id.clone())],
+        )
         .unwrap();
+    engine.await_work();
     let still_throttled = engine.get(&agent.id).unwrap();
     assert_eq!(still_throttled.state, AgentState::Throttled);
     assert_eq!(still_throttled.reason.as_deref(), Some("memory_high"));
-    engine.enforce(throttle(false)).unwrap();
+    engine
+        .start_pressure(&agent.id, vec![throttle(false)])
+        .unwrap();
+    engine.await_work();
     assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
     assert!(engine
         .change(
@@ -731,9 +1129,248 @@ fn restore_failure_keeps_autosnapshot_in_sqlite() {
     engine.put(agent.clone(), None).unwrap();
     engine.store.snapshot(&agent.id, 1, &timestamp()).unwrap();
 
-    assert!(engine.restore(&agent.id, 1).is_err());
+    assert!(request(&mut engine, "restore", json!({"id": agent.id, "cp": 1})).is_err());
     drop(engine);
     let reopened = Store::open(&paths.state.join("vivarium.sqlite3")).unwrap();
     assert!(reopened.has_snapshot(&agent.id, 2).unwrap());
     assert!(reopened.events(0).unwrap().is_empty());
+}
+
+pub(super) fn blocked_launch(
+    dir: &TempDir,
+) -> (
+    Engine<FakePlatform>,
+    FakePlatform,
+    AgentId,
+    mpsc::Sender<()>,
+) {
+    let paths = paths(dir);
+    paths.prepare().unwrap();
+    std::fs::write(
+        &paths.config,
+        "[admission]\nmax_agents=1\n[gate.build]\nmatch=[]\n",
+    )
+    .unwrap();
+    let (started, entered) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let backend = FakePlatform::default();
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.database = Some(paths.state.join("vivarium.sqlite3"));
+        state.block_launch = Some((started, blocked));
+    }
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut agent = row(dir.path());
+    agent.ownership = None;
+    agent.state = AgentState::Queued;
+    engine.put(agent.clone(), None).unwrap();
+    engine.enqueue(&agent).unwrap();
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    (engine, backend, agent.id, release)
+}
+
+#[test]
+fn pressure_ticks_continue_while_launch_is_blocked() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, backend, id, release) = blocked_launch(&dir);
+    assert_eq!(engine.get(&id).unwrap().state, AgentState::Starting);
+    let mut next = Duration::ZERO;
+    for seconds in 0..=3 {
+        // Advance the scheduler's monotonic clock while the backend is held
+        // after releasing the workload. The launch cannot complete in this loop.
+        let now = Duration::from_secs(seconds);
+        engine.scheduler_step(&mut next, now);
+        engine.scheduler_step(&mut next, now + Duration::from_millis(500));
+    }
+    assert_eq!(backend.0.lock().unwrap().pressure_ticks, 4);
+    backend.0.lock().unwrap().pressure_full = true;
+    engine.scheduler_step(&mut next, Duration::from_secs(4));
+    let Reply::Value(agents) = engine.handle(0, "ls", json!({})).unwrap() else {
+        panic!("expected agent listing while launch blocked");
+    };
+    assert_eq!(agents[0]["state"], "Starting");
+    assert_eq!(agents[0]["pressure"], "memory");
+    release.send(()).unwrap();
+    engine.await_work();
+    assert_eq!(engine.get(&id).unwrap().state, AgentState::Running);
+}
+
+#[test]
+fn stop_cancels_starting_and_terminates_work_already_released() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, backend, id, release) = blocked_launch(&dir);
+    let (reply, response) = mpsc::channel();
+    engine.dispatch(0, "stop", json!({"id": id}), reply);
+    assert!(response.try_recv().is_err());
+    let persisted = engine.store.agent(&id).unwrap();
+    assert_eq!(persisted.state, AgentState::Starting);
+    assert!(persisted.stop_intent.is_some());
+    assert_eq!(engine.resume(&id).unwrap().state, AgentState::Starting);
+    let mut waiting = row(dir.path());
+    waiting.id = AgentId("waiting".into());
+    waiting.ownership = None;
+    waiting.state = AgentState::Queued;
+    engine.put(waiting.clone(), None).unwrap();
+    engine.enqueue(&waiting).unwrap();
+    assert_eq!(engine.admission.queue_position(&waiting.id), Some(1));
+    release.send(()).unwrap();
+    engine.await_work();
+    let Reply::Value(value) = response.try_recv().unwrap().unwrap() else {
+        panic!("expected stop response");
+    };
+    assert_eq!(value["state"], "Done");
+    assert!(engine.store.agent(&id).unwrap().ownership.is_none());
+    let state = backend.0.lock().unwrap();
+    assert_eq!(state.started, 1);
+    assert_eq!(state.terminated, 1);
+}
+
+#[test]
+fn restart_reverifies_durable_starting_record_without_launching_again() {
+    let dir = TempDir::new().unwrap();
+    let (engine, backend, id, release) = blocked_launch(&dir);
+    let paths = engine.paths.clone();
+    assert_eq!(engine.store.agent(&id).unwrap().state, AgentState::Starting);
+    drop(engine);
+    let mut recovered = Engine::new(backend.clone(), paths).unwrap();
+    recovered.await_work();
+    release.send(()).unwrap();
+    assert_eq!(recovered.get(&id).unwrap().state, AgentState::Running);
+    assert_eq!(backend.0.lock().unwrap().started, 1);
+    assert!(backend.0.lock().unwrap().verified > 0);
+    assert_eq!(state_reply(&mut recovered, "stop", &id), AgentState::Done);
+}
+
+#[test]
+fn failed_thaw_retries_and_out_of_band_freeze_is_reconciled() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().owned = true;
+    let agent = row(dir.path());
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    engine.put(agent.clone(), None).unwrap();
+    engine.start_monitor(agent.clone()).unwrap();
+    engine.await_work();
+    let tick = |engine: &mut Engine<FakePlatform>, seconds| {
+        engine.start = Instant::now() - Duration::from_secs(seconds);
+        engine.tick().unwrap();
+        engine.await_work();
+    };
+
+    backend.0.lock().unwrap().cpu_critical = true;
+    tick(&mut engine, 1);
+    assert!(backend.0.lock().unwrap().frozen);
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.cpu_critical = false;
+        state.fail_thaw = true;
+    }
+    tick(&mut engine, 2);
+    tick(&mut engine, 33);
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Throttled);
+    assert!(engine.store.events(0).unwrap().iter().any(|(_, event)| {
+        event.kind == "enforcement_failed"
+            && event.reason.as_deref() == Some("thaw_children: fixture could not thaw")
+    }));
+    backend.0.lock().unwrap().fail_thaw = false;
+    tick(&mut engine, 35);
+    assert!(!backend.0.lock().unwrap().frozen);
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
+
+    backend.0.lock().unwrap().frozen = true;
+    tick(&mut engine, 36); // observe drift
+    tick(&mut engine, 37); // reconcile it
+    assert!(!backend.0.lock().unwrap().frozen);
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
+}
+
+#[test]
+fn repeated_memory_high_failures_coalesce_and_escalate() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[pressure.memory]\nthrottle_max_s=60\n").unwrap();
+    let backend = FakePlatform::default();
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.owned = true;
+        state.memory_errno = Some(libc::EBUSY);
+        state.available = Some(1000 * MB);
+    }
+    let agent = row(dir.path());
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    engine.put(agent.clone(), None).unwrap();
+    engine.start_monitor(agent.clone()).unwrap();
+    engine.await_work();
+    for tick in [1, 3, 6, 8, 9] {
+        let now = Duration::from_secs(tick);
+        engine.start = Instant::now() - now;
+        engine.tick_at(now).unwrap();
+        engine.await_work();
+    }
+    assert_eq!(backend.0.lock().unwrap().memory_writes, 3);
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Evicted);
+    let failures: Vec<_> = engine
+        .store
+        .events(0)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, event)| event.kind == "enforcement_failed")
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].1.count, Some(3));
+    assert_eq!(failures[0].1.errno, Some(libc::EBUSY));
+}
+
+#[test]
+fn missing_cgroup_drops_controls_and_permission_failure_degrades_doctor() {
+    for (errno, degraded) in [
+        (libc::ENOENT, false),
+        (libc::EACCES, true),
+        (libc::EPERM, true),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        let backend = FakePlatform::default();
+        {
+            let mut state = backend.0.lock().unwrap();
+            state.owned = true;
+            state.memory_errno = Some(errno);
+            state.available = Some(1000 * MB);
+        }
+        let agent = row(dir.path());
+        let mut engine = Engine::new(backend.clone(), paths).unwrap();
+        engine.put(agent.clone(), None).unwrap();
+        engine.start_monitor(agent.clone()).unwrap();
+        engine.await_work();
+        for tick in [1, 2] {
+            engine.start = Instant::now() - Duration::from_secs(tick);
+            engine.tick().unwrap();
+            engine.await_work();
+        }
+        assert_eq!(backend.0.lock().unwrap().memory_writes, 1);
+        let Reply::Value(status) = engine.handle(0, "doctor", json!({})).unwrap() else {
+            panic!("expected doctor status");
+        };
+        assert_eq!(
+            status["degraded_agents"],
+            if degraded {
+                json!([agent.id])
+            } else {
+                json!([])
+            }
+        );
+        let failures: Vec<_> = engine
+            .store
+            .events(0)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, event)| event.kind == "enforcement_failed")
+            .collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].1.errno, Some(errno));
+    }
 }

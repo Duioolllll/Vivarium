@@ -1,0 +1,1215 @@
+//! Observe Docker containers without applying limits or lifecycle operations.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Seek};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use vivarium_core::admission::Admission;
+use vivarium_core::AgentId;
+use vivarium_sys::procfs;
+
+use crate::store::Store;
+
+const GATE_LABEL: &str = "vivarium.gate";
+const AGENT_LABEL: &str = "vivarium.agent";
+const ENVIRONMENT: &[&str] = &[
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_TLS",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Endpoint {
+    flags: Vec<String>,
+    env: BTreeMap<String, String>,
+}
+
+impl Endpoint {
+    fn capture(flags: &[String], cwd: &Path) -> Self {
+        let flags = endpoint_flags(flags, cwd);
+        let mut env: BTreeMap<String, String> = ENVIRONMENT
+            .iter()
+            .filter_map(|&key| {
+                let mut value = std::env::var(key).ok()?;
+                if matches!(key, "DOCKER_CONFIG" | "DOCKER_CERT_PATH") && !value.is_empty() {
+                    value = cwd.join(value).to_string_lossy().into_owned();
+                }
+                Some((key.into(), value))
+            })
+            .collect();
+        if !flags
+            .iter()
+            .any(|flag| flag.starts_with("--context=") || flag.starts_with("--host="))
+            && !["DOCKER_CONTEXT", "DOCKER_HOST"]
+                .iter()
+                .any(|key| env.get(*key).is_some_and(|value| !value.is_empty()))
+        {
+            // Pin the selected context so a later `docker context use` cannot
+            // direct a probe to a different Docker server.
+            let config = flags
+                .iter()
+                .rev()
+                .find_map(|flag| flag.strip_prefix("--config="))
+                .or_else(|| env.get("DOCKER_CONFIG").map(String::as_str))
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".docker")));
+            let context = config
+                .and_then(|dir| std::fs::read(dir.join("config.json")).ok())
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|config| config["currentContext"].as_str().map(str::to_owned))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "default".into());
+            env.insert("DOCKER_CONTEXT".into(), context);
+        }
+        Self { flags, env }
+    }
+
+    fn probe(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        for name in ENVIRONMENT {
+            command.env_remove(name);
+        }
+        command.args(&self.flags).envs(&self.env);
+        command
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Selector {
+    Run,
+    Project {
+        name: String,
+        previously_running: BTreeSet<String>,
+    },
+    Start(Vec<String>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Discovery {
+    endpoint: Endpoint,
+    selector: Selector,
+}
+
+impl Discovery {
+    /// Resolve the Compose project with the same globals, cwd and environment
+    /// as the user command. Only the project name crosses the gate socket.
+    pub fn from_command(program: &Path, argv: &[String], cwd: &Path) -> DiscoveryResult {
+        let Some((flags, arguments)) = docker_arguments(argv) else {
+            return DiscoveryResult::Other;
+        };
+        let endpoint = Endpoint::capture(flags, cwd);
+        let selector = match arguments {
+            [operation, args @ ..] if operation == "run" => {
+                if help(args) {
+                    return DiscoveryResult::Other;
+                }
+                Selector::Run
+            }
+            [operation, args @ ..] if operation == "start" => match start_targets(args) {
+                Some(targets) => Selector::Start(targets),
+                None => return DiscoveryResult::Untrackable,
+            },
+            [operation, args @ ..] if operation == "compose" => {
+                let Some((globals, command)) = compose_arguments(args) else {
+                    return DiscoveryResult::Untrackable;
+                };
+                if !matches!(
+                    command.first().map(String::as_str),
+                    Some("up" | "start" | "run")
+                ) || help(&command[1..])
+                {
+                    return DiscoveryResult::Other;
+                }
+                // Reading a Compose file from stdin would consume the user's
+                // input ahead of the actual Compose command.
+                if globals
+                    .iter()
+                    .any(|flag| matches!(flag.as_str(), "-" | "--file=-" | "-f-"))
+                {
+                    return DiscoveryResult::Untrackable;
+                }
+                let mut probe = Command::new(program);
+                probe
+                    .args(flags)
+                    .arg("compose")
+                    .args(globals)
+                    .args(["config", "--format", "json"])
+                    .current_dir(cwd);
+                if let Some(context) = endpoint.env.get("DOCKER_CONTEXT") {
+                    probe.env("DOCKER_CONTEXT", context);
+                }
+                #[derive(Deserialize)]
+                struct Project {
+                    name: String,
+                }
+                let Ok(project) =
+                    output(probe).and_then(|bytes| Ok(serde_json::from_slice::<Project>(&bytes)?))
+                else {
+                    return DiscoveryResult::Untrackable;
+                };
+                let Ok(containers) = scan(endpoint.probe(program)) else {
+                    return DiscoveryResult::Untrackable;
+                };
+                let previously_running = containers
+                    .into_iter()
+                    .filter(|container| container.running && container.project == project.name)
+                    .map(|container| container.id)
+                    .collect();
+                Selector::Project {
+                    name: project.name,
+                    previously_running,
+                }
+            }
+            _ => return DiscoveryResult::Other,
+        };
+        DiscoveryResult::Ready(Self { endpoint, selector })
+    }
+
+    pub fn pin_context(&self, command: &mut Command) {
+        if let Some(context) = self.endpoint.env.get("DOCKER_CONTEXT") {
+            command.env("DOCKER_CONTEXT", context);
+        }
+    }
+
+    pub(crate) fn matches(&self, argv: &[String], cwd: &Path) -> bool {
+        let Some((flags, arguments)) = docker_arguments(argv) else {
+            return false;
+        };
+        // Reparse the CLI's options to restrict daemon probes to Docker
+        // endpoint flags. The CLI can resolve relative path-valued flags.
+        self.endpoint.flags == endpoint_flags(flags, cwd)
+            && self
+                .endpoint
+                .env
+                .keys()
+                .all(|key| ENVIRONMENT.contains(&key.as_str()))
+            && match (&self.selector, arguments.first().map(String::as_str)) {
+                (Selector::Run, Some("run")) => true,
+                (Selector::Start(targets), Some("start")) => {
+                    start_targets(&arguments[1..]).as_ref() == Some(targets)
+                }
+                (Selector::Project { name, .. }, Some("compose")) => {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                        && compose_arguments(&arguments[1..]).is_some_and(|(_, command)| {
+                            matches!(
+                                command.first().map(String::as_str),
+                                Some("up" | "start" | "run")
+                            )
+                        })
+                }
+                _ => false,
+            }
+    }
+
+    pub(crate) fn inject_label(
+        &self,
+        argv: &[String],
+        key: &str,
+        agent: Option<&AgentId>,
+    ) -> Option<Injection> {
+        let (_, arguments) = docker_arguments(argv)?;
+        let command = match self.selector {
+            Selector::Run => arguments,
+            Selector::Project { .. } => {
+                let (_, command) = compose_arguments(&arguments[1..])?;
+                if command.first()?.as_str() != "run" {
+                    return None;
+                }
+                command
+            }
+            Selector::Start(_) => return None,
+        };
+        let mut labels = vec![format!("{GATE_LABEL}={key}")];
+        if let Some(agent) = agent {
+            labels.push(format!("{AGENT_LABEL}={}", agent.0));
+        }
+        Some(Injection {
+            index: argv.len() - command.len() + 1,
+            labels,
+        })
+    }
+}
+
+pub enum DiscoveryResult {
+    Other,
+    Untrackable,
+    Ready(Discovery),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Injection {
+    pub index: usize,
+    pub labels: Vec<String>,
+}
+
+fn help(args: &[String]) -> bool {
+    args.first()
+        .is_some_and(|arg| matches!(arg.as_str(), "-h" | "--help"))
+}
+
+const DOCKER_VALUES: &[&str] = &[
+    "--config",
+    "--context",
+    "-c",
+    "--host",
+    "-H",
+    "--tlscacert",
+    "--tlscert",
+    "--tlskey",
+    "--log-level",
+    "-l",
+];
+const DOCKER_SWITCHES: &[&str] = &["--debug", "-D", "--tls", "--tlsverify"];
+
+fn docker_arguments(argv: &[String]) -> Option<(&[String], &[String])> {
+    let (program, args) = argv.split_first()?;
+    if Path::new(program).file_name()? != "docker" {
+        return None;
+    }
+    let (flags, command) = leading_flags(args, DOCKER_VALUES, DOCKER_SWITCHES)?;
+    let command = if command.first().is_some_and(|word| word == "container") {
+        &command[1..]
+    } else {
+        command
+    };
+    Some((flags, command))
+}
+
+fn compose_arguments(args: &[String]) -> Option<(&[String], &[String])> {
+    leading_flags(
+        args,
+        &[
+            "--file",
+            "-f",
+            "--env-file",
+            "--profile",
+            "--project-directory",
+            "--project-name",
+            "-p",
+            "--ansi",
+            "--progress",
+            "--parallel",
+        ],
+        &["--compatibility", "--all-resources", "--dry-run"],
+    )
+}
+
+fn leading_flags<'a>(
+    args: &'a [String],
+    values: &[&str],
+    switches: &[&str],
+) -> Option<(&'a [String], &'a [String])> {
+    let mut index = 0;
+    while let Some(arg) = args.get(index).filter(|arg| arg.starts_with('-')) {
+        let (name, value) = option(arg);
+        index += 1;
+        if values.contains(&name) {
+            if value.is_none() {
+                args.get(index)?;
+                index += 1;
+            }
+        } else if !switches.contains(&name) {
+            return None;
+        }
+    }
+    Some(args.split_at(index))
+}
+
+fn option(arg: &str) -> (&str, Option<&str>) {
+    if let Some((name, value)) = arg.split_once('=') {
+        (name, Some(value))
+    } else if arg.starts_with('-')
+        && !arg.starts_with("--")
+        && arg.len() > 2
+        && arg.is_char_boundary(2)
+    {
+        (&arg[..2], Some(&arg[2..]))
+    } else {
+        (arg, None)
+    }
+}
+
+fn endpoint_flags(flags: &[String], cwd: &Path) -> Vec<String> {
+    let mut args = flags.iter();
+    let mut normalized = Vec::new();
+    while let Some(flag) = args.next() {
+        let (name, value) = option(flag);
+        if DOCKER_VALUES.contains(&name) {
+            let Some(value) = value.or_else(|| args.next().map(String::as_str)) else {
+                break;
+            };
+            if matches!(name, "--config" | "--tlscacert" | "--tlscert" | "--tlskey") {
+                normalized.push(format!("{name}={}", cwd.join(value).display()));
+            } else if !matches!(name, "--log-level" | "-l") {
+                // Long spelling binds the value even when it begins with "-".
+                let name = match name {
+                    "-c" => "--context",
+                    "-H" => "--host",
+                    name => name,
+                };
+                normalized.push(format!("{name}={value}"));
+            }
+        } else if matches!(name, "--tls" | "--tlsverify") {
+            normalized.push(flag.clone());
+        }
+    }
+    normalized
+}
+
+fn start_targets(args: &[String]) -> Option<Vec<String>> {
+    let (_, targets) = leading_flags(
+        args,
+        &["--detach-keys"],
+        &["--attach", "-a", "--interactive", "-i", "-ai", "-ia"],
+    )?;
+    (!targets.is_empty() && targets.iter().all(|target| !target.starts_with('-')))
+        .then(|| targets.to_vec())
+}
+
+fn output(mut command: Command) -> Result<Vec<u8>> {
+    let mut file = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(Stdio::null())
+        .spawn()?;
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!("Docker query {status}");
+            }
+            break;
+        }
+        if started.elapsed() >= Duration::from_secs(3) {
+            // Terminate only the read-only query process that we started.
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Docker query timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+    file.take(MAX_OUTPUT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_OUTPUT {
+        bail!("Docker query output exceeded the size limit");
+    }
+    Ok(bytes)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ProcessIdentity {
+    pid: u32,
+    ticks: u64,
+    boot_id: String,
+}
+
+impl ProcessIdentity {
+    pub fn read(pid: u32) -> Option<Self> {
+        let process = procfs::process(pid).ok()??;
+        Some(Self {
+            pid,
+            ticks: process.start_ticks,
+            boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?,
+        })
+    }
+
+    pub fn live(&self) -> bool {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .as_ref()
+            == Some(&self.boot_id)
+            && procfs::process(self.pid)
+                .ok()
+                .flatten()
+                .is_some_and(|process| process.start_ticks == self.ticks && process.live())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Reservation {
+    endpoint: Endpoint,
+    bytes: u64,
+    kind: Kind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum Kind {
+    Pending {
+        selector: Selector,
+        launcher: Option<ProcessIdentity>,
+        held: bool,
+    },
+    Container {
+        running: bool,
+        usage: Option<u64>,
+    },
+}
+
+impl Reservation {
+    fn remaining(&self) -> Option<u64> {
+        match self.kind {
+            Kind::Pending { held: true, .. } => Some(self.bytes),
+            Kind::Container {
+                running: true,
+                usage,
+            } => Some(self.bytes.saturating_sub(usage.unwrap_or(0))),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Container {
+    id: String,
+    reservation: String,
+    project: String,
+    names: String,
+    running: bool,
+    started: bool,
+    usage: Option<u64>,
+}
+
+impl Container {
+    fn matches(&self, key: &str, selector: &Selector) -> bool {
+        match selector {
+            Selector::Run => self.reservation == key,
+            Selector::Project {
+                name,
+                previously_running,
+            } => {
+                self.reservation == key
+                    || (&self.project == name
+                        && !previously_running.contains(&self.id)
+                        && (self.running || self.started))
+            }
+            Selector::Start(targets) => targets.iter().any(|target| {
+                self.id.starts_with(target)
+                    || self
+                        .names
+                        .split(',')
+                        .any(|name| name == target.trim_start_matches('/'))
+            }),
+        }
+    }
+}
+
+fn scan(mut command: Command) -> Result<Vec<Container>> {
+    command.args([
+        "ps",
+        "--all",
+        "--no-trunc",
+        "--format",
+        r#"[{{json .ID}},{{json (.Label "vivarium.gate")}},{{json (.Label "com.docker.compose.project")}},{{json .Names}},{{json .State}}]"#,
+    ]);
+    let bytes = output(command)?;
+    std::str::from_utf8(&bytes)?
+        .lines()
+        .map(|line| {
+            let [id, reservation, project, names, state]: [String; 5] = serde_json::from_str(line)?;
+            if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                bail!("invalid Docker container ID");
+            }
+            Ok(Container {
+                id,
+                reservation,
+                project,
+                names,
+                running: matches!(state.as_str(), "running" | "paused" | "restarting"),
+                started: false,
+                usage: None,
+            })
+        })
+        .collect()
+}
+
+fn docker_memory(text: &str) -> Option<u64> {
+    let (used, _) = text.split_once('/')?;
+    let used = used.trim();
+    let index = used.find(|character: char| !character.is_ascii_digit() && character != '.')?;
+    let (value, unit) = used.split_at(index);
+    let multiplier: u64 = match unit {
+        "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        "TiB" => 1 << 40,
+        "PiB" => 1 << 50,
+        _ => return None,
+    };
+    let bytes = value.parse::<f64>().ok()? * multiplier as f64;
+    (bytes.is_finite() && bytes <= u64::MAX as f64).then_some(bytes as u64)
+}
+
+fn observe(endpoint: &Endpoint, tracked: &[(String, Reservation)]) -> Result<Vec<Container>> {
+    let docker = Path::new("docker");
+    let mut events = endpoint.probe(docker);
+    let now = chrono::Utc::now();
+    let until = (now + chrono::Duration::milliseconds(200)).to_rfc3339();
+    events.args([
+        "events",
+        "--since",
+        "5s",
+        "--until",
+        &until,
+        "--filter",
+        "type=container",
+        "--filter",
+        "event=start",
+        "--format",
+        "{{.Actor.ID}}",
+    ]);
+    // A bounded event subscription augments the startup and periodic
+    // inventory. Inventory is authoritative for the current state even when
+    // events are unavailable or the server's bounded event buffer wraps.
+    let starts = output(events)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default();
+    let started: BTreeSet<_> = starts.lines().collect();
+    let mut containers = scan(endpoint.probe(docker))?;
+    for container in &mut containers {
+        container.started = started.contains(container.id.as_str());
+    }
+    let ids: Vec<_> = containers
+        .iter()
+        .filter(|container| {
+            container.running
+                && tracked.iter().any(|(key, record)| match &record.kind {
+                    Kind::Pending { selector, .. } => container.matches(key, selector),
+                    Kind::Container { .. } => key.strip_prefix("docker:") == Some(&container.id),
+                })
+        })
+        .map(|container| &container.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(containers);
+    }
+    let mut stats = endpoint.probe(docker);
+    stats
+        .args([
+            "stats",
+            "--no-stream",
+            "--no-trunc",
+            "--format",
+            r#"[{{json .ID}},{{json .MemUsage}}]"#,
+        ])
+        .args(ids);
+    let stats = output(stats)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default();
+    let usage: BTreeMap<_, _> = stats
+        .lines()
+        .filter_map(|line| {
+            let [id, memory]: [String; 2] = serde_json::from_str(line).ok()?;
+            Some((id, docker_memory(&memory)?))
+        })
+        .collect();
+    for container in &mut containers {
+        container.usage = usage.get(&container.id).copied();
+    }
+    Ok(containers)
+}
+
+type Scan = (Vec<String>, BTreeSet<String>, Result<Vec<Container>>);
+
+pub(crate) struct Tracker {
+    reservations: BTreeMap<String, Reservation>,
+    connected: BTreeSet<String>,
+    probes: BTreeMap<Endpoint, Receiver<Scan>>,
+    unavailable: BTreeSet<Endpoint>,
+    unmeasured: BTreeSet<Endpoint>,
+}
+
+impl Tracker {
+    pub fn recover(store: &Store, admission: &mut Admission) -> Result<Self> {
+        let reservations = store.docker_reservations()?;
+        for (key, record) in &reservations {
+            if let Some(remaining) = record.remaining() {
+                admission.set_external_reservation(key.clone(), remaining);
+            }
+        }
+        Ok(Self {
+            reservations,
+            connected: BTreeSet::new(),
+            probes: BTreeMap::new(),
+            unavailable: BTreeSet::new(),
+            unmeasured: BTreeSet::new(),
+        })
+    }
+
+    pub fn watch(
+        &mut self,
+        store: &mut Store,
+        discovery: &Discovery,
+        bytes: u64,
+        launcher: Option<u32>,
+    ) -> Result<String> {
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let key = format!("docker:pending:{}", u128::from_le_bytes(random));
+        let record = Reservation {
+            bytes,
+            endpoint: discovery.endpoint.clone(),
+            kind: Kind::Pending {
+                selector: discovery.selector.clone(),
+                launcher: launcher.and_then(ProcessIdentity::read),
+                held: true,
+            },
+        };
+        store.update_docker(&[], &BTreeMap::from([(key.clone(), record.clone())]))?;
+        self.reservations.insert(key.clone(), record);
+        self.connected.insert(key.clone());
+        Ok(key)
+    }
+
+    pub fn handoff(&mut self, admission: &mut Admission, key: &str) {
+        self.connected.remove(key);
+        if let Some(record) = self.reservations.get_mut(key) {
+            if let Kind::Pending { launcher, .. } = &mut record.kind {
+                *launcher = None;
+            }
+            if let Some(remaining) = record.remaining() {
+                admission.set_external_reservation(key.to_string(), remaining);
+            }
+        }
+    }
+
+    pub fn tick(&mut self, store: &mut Store, admission: &mut Admission) -> Result<()> {
+        let finished: Vec<_> = self
+            .probes
+            .iter()
+            .filter_map(|(endpoint, receiver)| match receiver.try_recv() {
+                Ok(result) => Some((endpoint.clone(), Some(result))),
+                Err(TryRecvError::Disconnected) => Some((endpoint.clone(), None)),
+                Err(TryRecvError::Empty) => None,
+            })
+            .collect();
+        for (endpoint, result) in finished {
+            self.probes.remove(&endpoint);
+            if let Some((keys, active_at_start, result)) = result {
+                self.reconcile(store, admission, endpoint, keys, &active_at_start, result)?;
+            }
+        }
+        let mut endpoints: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (key, record) in &self.reservations {
+            if self.probes.contains_key(&record.endpoint) {
+                continue;
+            }
+            endpoints
+                .entry(record.endpoint.clone())
+                .or_default()
+                .push((key.clone(), record.clone()));
+        }
+        for (endpoint, records) in endpoints {
+            let active_at_start = records.iter()
+                .filter(|(key, record)| {
+                    self.connected.contains(key)
+                        || matches!(&record.kind, Kind::Pending { launcher: Some(launcher), .. } if launcher.live())
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            let (send, receive) = mpsc::channel();
+            let target = endpoint.clone();
+            std::thread::Builder::new()
+                .name("vivarium-docker".into())
+                .spawn(move || {
+                    let result = observe(&target, &records);
+                    let keys = records.into_iter().map(|(key, _)| key).collect();
+                    let _ = send.send((keys, active_at_start, result));
+                })?;
+            self.probes.insert(endpoint, receive);
+        }
+        Ok(())
+    }
+
+    fn reconcile(
+        &mut self,
+        store: &mut Store,
+        admission: &mut Admission,
+        endpoint: Endpoint,
+        keys: Vec<String>,
+        active_at_start: &BTreeSet<String>,
+        result: Result<Vec<Container>>,
+    ) -> Result<()> {
+        let mut remove = Vec::new();
+        let mut upsert: BTreeMap<String, Reservation> = BTreeMap::new();
+        let listed = match result {
+            Ok(listed) => {
+                self.unavailable.remove(&endpoint);
+                let missing_usage = listed.iter().any(|item| {
+                    item.running
+                        && item.usage.is_none()
+                        && keys.iter().any(|key| {
+                            self.reservations
+                                .get(key)
+                                .is_some_and(|record| match &record.kind {
+                                    Kind::Pending { selector, .. } => item.matches(key, selector),
+                                    Kind::Container { .. } => {
+                                        key.strip_prefix("docker:") == Some(&item.id)
+                                    }
+                                })
+                        })
+                });
+                if missing_usage {
+                    if self.unmeasured.insert(endpoint.clone()) {
+                        eprintln!("vivarium: Docker memory usage is unavailable for a tracked container. Its configured reservation is used.");
+                    }
+                } else {
+                    self.unmeasured.remove(&endpoint);
+                }
+                Some(listed)
+            }
+            Err(_) => {
+                if self.unavailable.insert(endpoint.clone()) {
+                    eprintln!("vivarium: Docker container discovery is unavailable. New Docker commands use their gate reservations while running. Known container reservations are kept until Docker can be queried.");
+                }
+                None
+            }
+        };
+        for key in keys {
+            let Some(record) = self
+                .reservations
+                .get(&key)
+                .filter(|r| r.endpoint == endpoint)
+            else {
+                continue;
+            };
+            match (&record.kind, &listed) {
+                (
+                    Kind::Pending {
+                        selector,
+                        launcher,
+                        held,
+                    },
+                    Some(listed),
+                ) => {
+                    let still_active = self.connected.contains(&key)
+                        || active_at_start.contains(&key)
+                        || launcher.as_ref().is_some_and(ProcessIdentity::live);
+                    let mut found = false;
+                    for item in listed.iter().filter(|item| item.matches(&key, selector)) {
+                        found = true;
+                        let id = format!("docker:{}", item.id);
+                        let prior = upsert.get(&id).or_else(|| self.reservations.get(&id));
+                        let bytes =
+                            prior.map_or(record.bytes, |prior| prior.bytes.max(record.bytes));
+                        upsert.insert(
+                            id,
+                            Reservation {
+                                bytes,
+                                endpoint: endpoint.clone(),
+                                kind: Kind::Container {
+                                    running: item.running,
+                                    usage: item.usage,
+                                },
+                            },
+                        );
+                    }
+                    if !still_active {
+                        remove.push(key);
+                    } else if found && *held {
+                        let mut row = record.clone();
+                        if let Kind::Pending { held, .. } = &mut row.kind {
+                            *held = false;
+                        }
+                        upsert.insert(key, row);
+                    }
+                }
+                (Kind::Pending { held: true, .. }, None)
+                    if !active_at_start.contains(&key) && !self.connected.contains(&key) =>
+                {
+                    let mut row = record.clone();
+                    if let Kind::Pending { held, .. } = &mut row.kind {
+                        *held = false;
+                    }
+                    upsert.insert(key, row);
+                }
+                (Kind::Container { running, usage }, Some(listed)) => {
+                    if let Some(item) = listed
+                        .iter()
+                        .find(|item| key.strip_prefix("docker:") == Some(&item.id))
+                    {
+                        if (*running, *usage) != (item.running, item.usage)
+                            && !upsert.contains_key(&key)
+                        {
+                            let mut row = record.clone();
+                            row.kind = Kind::Container {
+                                running: item.running,
+                                usage: item.usage,
+                            };
+                            upsert.insert(key, row);
+                        }
+                    } else {
+                        remove.push(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+        store.update_docker(&remove, &upsert)?;
+        for key in remove {
+            self.reservations.remove(&key);
+            admission.release_external(&key);
+        }
+        for (key, record) in upsert {
+            if let Some(remaining) = record.remaining() {
+                admission.set_external_reservation(key.clone(), remaining);
+            } else {
+                admission.release_external(&key);
+            }
+            self.reservations.insert(key, record);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vivarium_core::{
+        admission::{Job, ReservationId},
+        config::Config,
+        gate::{BuildGate, GateKey},
+        HostMemory, Metric, Priority,
+    };
+
+    fn endpoint() -> Endpoint {
+        Endpoint {
+            flags: Vec::new(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    fn reservations(admission: &mut Admission) -> BTreeMap<String, u64> {
+        let id = AgentId("probe".into());
+        let host = HostMemory {
+            total: 1000,
+            available: 1000,
+            swap_total: 0,
+            swap_free: 0,
+        };
+        let memory = admission
+            .submit(
+                Job {
+                    id: id.clone(),
+                    priority: Priority::Background,
+                    expected_peak_bytes: Some(1),
+                },
+                host,
+            )
+            .unwrap()
+            .memory;
+        admission.cancel(&id);
+        admission.finish(&id);
+        memory.external
+    }
+
+    fn fake_container(id: char, reservation: &str, project: &str) -> Container {
+        Container {
+            id: id.to_string().repeat(64),
+            reservation: reservation.into(),
+            project: project.into(),
+            names: format!("{project}-service-1"),
+            running: true,
+            started: false,
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn admission_sums_starting_running_build_and_docker_reservations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db")).unwrap();
+        store
+            .update_docker(
+                &[],
+                &BTreeMap::from([(
+                    "docker:container".into(),
+                    Reservation {
+                        bytes: 150,
+                        endpoint: endpoint(),
+                        kind: Kind::Container {
+                            running: true,
+                            usage: Some(60),
+                        },
+                    },
+                )]),
+            )
+            .unwrap();
+
+        let config = Config::default();
+        let mut admission = Admission::new(config.admission);
+        let _tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let host = HostMemory {
+            total: 1000,
+            available: 1000,
+            swap_total: 0,
+            swap_free: 0,
+        };
+        let job = |id: &str, estimate| Job {
+            id: AgentId(id.into()),
+            priority: Priority::Background,
+            expected_peak_bytes: Some(estimate),
+        };
+        assert!(admission
+            .submit(job("starting", 100), host)
+            .unwrap()
+            .admitted());
+        admission
+            .recover(job("running", 200), Metric::Value(50))
+            .unwrap();
+        let mut gate = BuildGate::new(&config.gate.build, 1);
+        let build = GateKey::new(&["build".into()], dir.path());
+        gate.recover(&mut admission, build.clone(), 250);
+        assert!(gate.update_usage(&mut admission, &build, Metric::Value(70)));
+        admission.set_lingering_build("lingering".into(), 250, Metric::Value(40));
+
+        let decision = admission.submit(job("next", 331), host).unwrap();
+        let memory = decision.memory;
+        assert_eq!(
+            memory
+                .running
+                .iter()
+                .map(|row| (&row.id, row.u_bytes, row.remaining_bytes))
+                .collect::<Vec<_>>(),
+            [
+                (&ReservationId::Agent(AgentId("running".into())), 50, 150),
+                (&ReservationId::Agent(AgentId("starting".into())), 0, 100),
+                (&ReservationId::Build(build), 70, 180),
+                (&ReservationId::LingeringBuild("lingering".into()), 40, 0),
+            ]
+        );
+        assert_eq!(memory.sum_bytes + memory.external_bytes, 520);
+        assert_eq!(memory.external["docker:container"], 90);
+        assert_eq!(memory.available_for_new_bytes, 330);
+        assert!(!memory.fits());
+    }
+
+    #[test]
+    fn docker_run_label_is_inserted_before_user_options_and_image() {
+        let argv = [
+            "/usr/bin/docker",
+            "--context=custom",
+            "container",
+            "run",
+            "--",
+            "image",
+            "--detach",
+        ]
+        .map(str::to_string);
+        let cwd = Path::new("/test");
+        let DiscoveryResult::Ready(discovery) =
+            Discovery::from_command(Path::new(&argv[0]), &argv, cwd)
+        else {
+            panic!("missing Docker run discovery");
+        };
+        assert!(discovery.matches(&argv, cwd));
+        let insertion = discovery
+            .inject_label(&argv, "unique", Some(&AgentId("fixture".into())))
+            .unwrap();
+        assert_eq!(insertion.index, 4);
+        assert_eq!(
+            insertion.labels,
+            ["vivarium.gate=unique", "vivarium.agent=fixture"]
+        );
+    }
+
+    #[test]
+    fn id_reservations_survive_restart_and_end_on_a_successful_stop_observation() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("db");
+        let mut store = Store::open(&database).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let target = endpoint();
+        let discovery = Discovery {
+            endpoint: target.clone(),
+            selector: Selector::Run,
+        };
+        let key = tracker.watch(&mut store, &discovery, 29, None).unwrap();
+        tracker.handoff(&mut admission, &key);
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(key.clone(), 29)])
+        );
+        drop(tracker);
+        drop(store);
+
+        let mut store = Store::open(&database).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let mut container = fake_container('a', &key, "");
+        container.usage = Some(12);
+        let id = format!("docker:{}", container.id);
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                target.clone(),
+                vec![key],
+                &BTreeSet::new(),
+                Ok(vec![container, fake_container('b', "unrelated-label", "")]),
+            )
+            .unwrap();
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(id.clone(), 17)])
+        );
+        assert_eq!(
+            store
+                .docker_reservations()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            [&id]
+        );
+        drop(tracker);
+
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                target.clone(),
+                vec![id.clone()],
+                &BTreeSet::new(),
+                Err(anyhow::anyhow!("Docker unavailable")),
+            )
+            .unwrap();
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(id.clone(), 17)])
+        );
+        let mut stopped = fake_container('a', "", "");
+        stopped.running = false;
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                target.clone(),
+                vec![id.clone()],
+                &BTreeSet::new(),
+                Ok(vec![stopped]),
+            )
+            .unwrap();
+        assert!(reservations(&mut admission).is_empty());
+        assert!(store.docker_reservations().unwrap().contains_key(&id));
+        let mut restarted = fake_container('a', "", "");
+        restarted.usage = Some(33);
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                target.clone(),
+                vec![id.clone()],
+                &BTreeSet::new(),
+                Ok(vec![restarted]),
+            )
+            .unwrap();
+        assert_eq!(reservations(&mut admission)[&id], 0);
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                target,
+                vec![id],
+                &BTreeSet::new(),
+                Ok(Vec::new()),
+            )
+            .unwrap();
+        assert!(reservations(&mut admission).is_empty());
+        assert!(store.docker_reservations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reads_the_used_side_of_the_docker_memory_stat() {
+        assert_eq!(docker_memory("0B / 7.572GiB"), Some(0));
+        assert_eq!(docker_memory("2.5MiB / 64MiB"), Some(2_621_440));
+        assert_eq!(docker_memory("-- / --"), None);
+    }
+
+    #[test]
+    fn missing_docker_releases_provisional_memory_and_can_rediscover_compose_containers() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&store, &mut admission).unwrap();
+        let target = endpoint();
+        let discovery = Discovery {
+            endpoint: target.clone(),
+            selector: Selector::Project {
+                name: "fixture".into(),
+                previously_running: BTreeSet::from(["d".repeat(64)]),
+            },
+        };
+        let key = tracker.watch(&mut store, &discovery, 59, None).unwrap();
+        tracker.handoff(&mut admission, &key);
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                target.clone(),
+                vec![key.clone()],
+                &BTreeSet::new(),
+                Err(anyhow::anyhow!("Docker unavailable")),
+            )
+            .unwrap();
+        assert!(reservations(&mut admission).is_empty());
+        let first = fake_container('a', "", "fixture");
+        let second = fake_container('b', "", "fixture");
+        let expected = BTreeMap::from([
+            (format!("docker:{}", first.id), 59),
+            (format!("docker:{}", second.id), 59),
+        ]);
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                target.clone(),
+                vec![key],
+                &BTreeSet::new(),
+                Ok(vec![
+                    first,
+                    second,
+                    fake_container('c', "", "other"),
+                    fake_container('d', "", "fixture"),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(reservations(&mut admission), expected);
+        let key = tracker.watch(&mut store, &discovery, 39, None).unwrap();
+        tracker.handoff(&mut admission, &key);
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                target,
+                vec![key],
+                &BTreeSet::new(),
+                Ok(vec![
+                    fake_container('a', "", "fixture"),
+                    fake_container('b', "", "fixture"),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(reservations(&mut admission), expected);
+    }
+}

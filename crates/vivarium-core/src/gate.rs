@@ -1,17 +1,33 @@
 //! Build tokens and retryable timeouts using the same memory ledger as agents.
 
 use crate::{
-    admission::{Admission, MemoryDecision},
+    admission::{Admission, AdmissionSample, MemoryDecision},
     config::BuildGateConfig,
     history::{normalize_command, normalize_path},
-    HostMemory, Metric,
+    Metric,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, path::PathBuf, time::Duration};
 
 pub const EX_TEMPFAIL: i32 = 75;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+/// Identity of a build cgroup created by the owning platform.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildCgroup {
+    pub path: PathBuf,
+    pub inode: u64,
+    pub parent_inode: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct BuildUsage {
+    pub populated: bool,
+    pub memory_current: Option<u64>,
+    pub memory_peak: Option<u64>,
+    pub cpu_usage_usec: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GateKey {
     pub argv: Vec<String>,
     pub worktree: PathBuf,
@@ -116,14 +132,14 @@ impl BuildGate {
         admission: &mut Admission,
         key: GateKey,
         expected_peak_bytes: Option<u64>,
-        host: HostMemory,
+        sample: impl Into<AdmissionSample>,
         now: Duration,
     ) -> GateDecision {
         self.request_with_timeout(
             admission,
             key,
             expected_peak_bytes,
-            host,
+            sample,
             now,
             self.max_wait,
         )
@@ -136,7 +152,7 @@ impl BuildGate {
         admission: &mut Admission,
         key: GateKey,
         expected_peak_bytes: Option<u64>,
-        host: HostMemory,
+        sample: impl Into<AdmissionSample>,
         now: Duration,
         max_wait: Duration,
     ) -> GateDecision {
@@ -164,7 +180,7 @@ impl BuildGate {
 
         // A zero-duration attempt is allowed a single immediate check.
         let position = self.queue_position(&key).expect("request has a ticket");
-        let decision = self.try_grant(admission, host, now, position);
+        let decision = self.try_grant(admission, &sample.into(), now, position);
         if max_wait.is_zero()
             && matches!(decision, GateDecision::Waiting { .. })
             && !self.tickets[position - 1].waiting_at(now)
@@ -178,7 +194,7 @@ impl BuildGate {
         &mut self,
         admission: &mut Admission,
         key: &GateKey,
-        host: HostMemory,
+        sample: impl Into<AdmissionSample>,
         now: Duration,
     ) -> GateDecision {
         if admission.build_active(key) {
@@ -194,7 +210,7 @@ impl BuildGate {
         if !ticket.waiting_at(now) {
             return GateDecision::TimedOut(GateTimeout::new(position));
         }
-        self.try_grant(admission, host, now, position)
+        self.try_grant(admission, &sample.into(), now, position)
     }
 
     /// Report the retained position, including dormant tickets. Only live
@@ -227,6 +243,15 @@ impl BuildGate {
         admission.release_build(key)
     }
 
+    /// Restore a previously granted token before considering new requests.
+    pub fn recover(&mut self, admission: &mut Admission, key: GateKey, estimate: u64) {
+        admission.recover_build(key, estimate);
+    }
+
+    pub fn set_estimate(&mut self, admission: &mut Admission, key: &GateKey, estimate: u64) {
+        admission.set_build_estimate(key, estimate);
+    }
+
     /// Supply memory attributed to the build only when it can be measured
     /// separately from the parent agent's contribution to the ledger.
     pub fn update_usage(
@@ -241,7 +266,7 @@ impl BuildGate {
     fn try_grant(
         &mut self,
         admission: &mut Admission,
-        host: HostMemory,
+        sample: &AdmissionSample,
         now: Duration,
         position: usize,
     ) -> GateDecision {
@@ -258,7 +283,7 @@ impl BuildGate {
         } else if admission.active_builds() >= self.token_limit {
             WaitReason::Tokens
         } else {
-            let memory = admission.check_memory(host, self.tickets[index].expected_peak_bytes);
+            let memory = admission.check_memory(sample, self.tickets[index].expected_peak_bytes);
             if memory.fits() {
                 let ticket = self.tickets.remove(index).expect("grant requires a ticket");
                 admission.reserve_build(ticket.key, &memory);
@@ -276,7 +301,7 @@ mod tests {
     use crate::{
         admission::Job,
         config::{AdmissionConfig, Tokens, MB},
-        AgentId, Priority,
+        AgentId, HostMemory, Priority,
     };
 
     fn key(command: &str, worktree: &str) -> GateKey {

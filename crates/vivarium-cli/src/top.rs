@@ -67,6 +67,7 @@ pub fn run(client: &mut Client) -> Result<()> {
                         AgentState::Error | AgentState::Evicted => Color::Red,
                         AgentState::Gated
                         | AgentState::Queued
+                        | AgentState::Starting
                         | AgentState::Throttled
                         | AgentState::WaitingInput => Color::Yellow,
                         AgentState::Running => Color::Green,
@@ -79,12 +80,14 @@ pub fn run(client: &mut Client) -> Result<()> {
                         memory,
                         cpu,
                         agent.pressure.clone().unwrap_or_else(|| "—".into()),
-                        reason,
+                        crate::agent_status(agent, &reason),
                     ])
                     .style(Style::default().fg(color))
                 });
-                let header = Row::new(["ID", "AGENT", "STATE", "MEMORY", "CPU", "PRESSURE", "REASON"])
-                    .style(Style::default().add_modifier(Modifier::BOLD));
+                let header = Row::new([
+                    "ID", "AGENT", "STATE", "MEMORY", "CPU", "PRESSURE", "REASON",
+                ])
+                .style(Style::default().add_modifier(Modifier::BOLD));
                 let table_widget = Table::new(
                     rows,
                     [

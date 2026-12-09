@@ -16,6 +16,13 @@
   <a href="#faq">FAQ</a>
 </p>
 
+<p align="center">
+  <b>English</b> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 ---
 
 Coding agents think in the cloud, but they build, install and test on your laptop. Run a few at once and memory runs out: the OOM killer takes a random process, or the whole desktop stalls.
@@ -76,6 +83,8 @@ daemon socket           available
 ```
 
 If cgroup delegation is missing, Vivarium falls back to process groups and tells you so here. Values it cannot measure are shown as unavailable, never as 0.
+
+**Or let the setup wizard do it.** `vivarium init` opens a five-step terminal UI: it detects this machine and the agent CLIs on your `PATH` (Codex, OpenCode, Claude Code, Gemini CLI), proposes a resource policy (`conservative`, `balanced` or `performance`), lets you adjust each agent's settings, and shows the config before it writes anything. Add `--start-daemon` to install and start the systemd user service as well. For scripts, use `vivarium init --non-interactive --policy balanced --yes`; `--dry-run` prints the proposed config without saving it.
 
 **3. Start the daemon at login**
 
@@ -214,6 +223,8 @@ Vivarium acts on a process only when its own database record, the tmux session m
 | `vivarium event <type>` | Report agent state from a hook |
 | `vivarium events --follow` | Stream events as JSONL |
 | `vivarium doctor` | Check what this machine supports |
+| `vivarium init` | Set up this machine with a terminal wizard: policy, agents, config, optional systemd service |
+| `vivarium config [--edit]` | Show the effective config with where each value comes from, or edit the global config (checked before it is saved) |
 | `vivarium daemon` | Run the daemon in the foreground |
 
 ### Agent states
@@ -239,7 +250,10 @@ A build that has exited but left processes running is shown next to its agent as
 |---|---|
 | Codex | Supported. State comes from its `notify` hook, set in the worktree only; your Codex config is never modified |
 | OpenCode | Supported. Add `[agents.opencode]` with `cmd = "opencode"` to your config |
-| Claude Code, Gemini CLI | Planned |
+| Claude Code, Gemini CLI | Run with full resource control; `vivarium init` adds them when it finds `claude` or `gemini` on your `PATH`. State hooks are planned |
+| Any other terminal CLI | Add `[agents.<name>]` with `cmd = "..."` |
+
+Every agent gets the same admission, build gate, pressure handling, snapshots and clean stops. Codex also reports its state through its `notify` hook. For every agent, Vivarium reads the tmux pane: a recognised approval prompt shows as `WaitingInput`, and no activity for a while shows as `Idle`. Any agent's own hooks can report states with `vivarium event`.
 
 ## Configuration
 

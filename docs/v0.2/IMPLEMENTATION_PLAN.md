@@ -56,7 +56,8 @@
 - A: 예약 상태 기계와 admission 연동(Reserved = R_i), A-10 용량 상실 처리, 추정 개선(A-6), aging은 기본 off
 - B: supervisor 확장(종료 상태 파일), Terminal 레그 이름 변경만 (동작 불변)
 - C: `vivarium-providers` crate, `generic` + `codex` + `opencode` adapter (v0.1 동작 그대로 옮김)
-- **종료 조건:** v0.1 테스트 전부 통과(회귀 0), 새 단위 테스트, 장애 주입 1차(예약·취소 동시성, 중복 완료, stale generation, 크래시 중 예약)
+- **종료 조건:** v0.1 테스트 전부 통과(회귀 0), 새 단위 테스트, 장애 주입 1차(예약·취소 동시성, 중복 완료, stale generation, 크래시 중 예약), Backend 추상화 전후 성능 비교(D82), v0.1 호환 golden fixture diff 0 또는 COMPATIBILITY.md 기록(D84)
+- 계약 확정 뒤 후속 워커는 계약 타입·Runtime API만 사용, 변경은 PM 계약 PR로만 (D86)
 
 ### Phase 2 — Headless 런타임 (B 중심, C)
 
@@ -78,6 +79,9 @@
     6. OOM 뒤 예약·상태 정리: scope 종료·leaf만 OOM·불명 세 경우의 예약 해제와 `ended_by`
     - 커널·systemd 거동(1~4, 6의 cgroup 측면)은 Phase 0 스파이크 SP-3b로 먼저 실측, 대응 로직(1~6 전체)은 Phase 2 구현 뒤 같은 시나리오로 다시 검증
     - 격리(D78): `vvtest-` unit, 전용 XDG 디렉터리·소켓, 실행 중 T3·사용자 데몬 무관
+  - TOCTOU(D80): probe와 prepare 사이에 테스트가 상위 한도 축소·위임 해제·cgroup 이동·형제 프로세스 추가 → `placement_changed:<항목>` 거절. 실행 중 상위 `memory.max`/`memory.high`/`OOMPolicy` 변경 → 다음 tick(또는 10 s 주기)에 반영, `policy_changed` 이벤트
+  - 동시 회계(PL-3 확장): 부모·자식·형제 cgroup에서 워커 여러 개가 동시에 시작·성장·종료할 때 도메인별 Σmax(0, R_i−U_i)와 cgroup 실측 일치 (순수 함수 무작위 트리 테스트 + 실 cgroup 테스트)
+  - 플랫폼 capability(D81): 가짜 백엔드로 capability 하나씩 빼서 `platform_capability_missing:<cap>` 거절 확인
   - 거절 진단(PL-7): 모든 코드가 CLI 78 + stderr 한 줄, RPC -32015 data, doctor에서 같은 값
   - Adopt(PL-8): PID 재사용·cgroup 이동 시 즉시 해제, 근사 사용량은 U에 안 들어감
 - K-4 취소 가능한 shim 스캔, K-3 캐시 (D59, 전후 측정 필수)
@@ -132,6 +136,10 @@
 | 성능 벤치마크 | V-3·V-4 결과 (측정 커밋·환경 명시) |
 | API·SDK 문서 | `docs/v0.2/api/` |
 | 알려진 한계 | README Known limits 갱신 |
+
+## 4a. Phase 종료 보고 형식 (D86)
+
+각 Phase가 끝나면 다음을 보고한다: 구현 완료 항목 · 테스트 통과·실패 항목 · BLOCKED 항목 · 새롭게 발견된 설계 문제 · 성능 및 자원 사용량 · 변경된 파일과 commit hash · 남은 Release Gate.
 
 ## 5. 위험
 

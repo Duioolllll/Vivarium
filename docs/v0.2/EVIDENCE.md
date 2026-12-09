@@ -1,0 +1,17 @@
+# Vivarium v0.2 근거 기록
+
+원본 로그와 스크립트는 저장소 밖 `.vivarium/evidence/<dir>/`에 있다 (커밋하지 않음). 이 문서는 결론과 경로만 남긴다.
+분류: **K** = 커널·systemd 거동 실측 (Vivarium 코드 없이), **P** = Vivarium 정책·구현 검증, **T** = 도구·환경 검증, **C** = 경쟁 비교. K 통과를 P 통과로 쓰지 않는다.
+
+| ID | 분류 | 날짜 | 내용 | 결과 | 경로 |
+|---|---|---|---|---|---|
+| SP-3 | K | 2026-12-10 | 위임 scope 안 Nested: 컨트롤러 활성화, leaf 한도, 부모 한도 우선, leaf kill, 하네스 속성 변경 뒤 유지, 하네스 stop 시 정리 | PASS | `v0.2-sp3/` |
+| SP-3 OOMPolicy | K | 2026-12-10 | 같은 leaf OOM(150 MiB 한도, 250 MB 할당): `OOMPolicy=stop` → systemd가 scope 전체 종료 (`Failed with result 'oom-kill'`, supervisor 포함). `OOMPolicy=continue` → OOM된 자식만 죽고 supervisor·scope 유지 | 차이 확인 | `v0.2-sp3/run-stop-*`, `run-continue-*` |
+| SP-3b | K | 진행 중 | `OOMPolicy=stop`에서 급증·상위 한도 도달·형제 증가·회수 실패·OOM 뒤 관측 가능한 긍정 증거, `continue` 대조 | — | `v0.2-sp3b/` |
+| L4 | K | 2026-12-10 | 실행 중 T3 scope `OOMPolicy`: claude=`stop`, opencode=`continue` (읽기만) | 기록 | DECISIONS L4 |
+| SP-5 | K+P(프로토타입) | 2026-12-10 | probe 판정 6종과 도메인 회계 12검사 (Python 프로토타입, Rust 구현 아님) | PASS | `v0.2-sp5/` |
+| PL-10 | P | Phase 2 뒤 | D77 대응 순서·memory.max 옵트인·OOM 뒤 정리를 Vivarium 구현으로 검증 | 미실행 | — |
+| memgate | T | 2026-12-10 | 원자성, 동시 경쟁, 비정상 종료 반환, PID 재사용, 중복 차감 없음, 상위 cgroup 도메인, exclusive 창 | 15/15 PASS | `v0.2-memgate/` |
+| installs | T | 2026-12-10 | Gemini CLI 0.73.0, Copilot CLI 1.0.123 사용자 영역 설치 (`--version`/`--help`만, 호환성 검증 아님) | 설치 완료 | `v0.2-installs/` |
+| mock | T | 2026-12-10 | `vivarium-mock-agent` 17 unit + 43 integration (워커 보고, PM 재실행 예정) | 워커 PASS | `v02-mock-agent/` |
+| bench | C | 진행 중 | 경쟁 비교 (예비 측정 진행 중, 최종은 exclusive 창) | — | `v0.2-competitors/` |

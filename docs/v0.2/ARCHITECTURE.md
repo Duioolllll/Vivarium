@@ -210,7 +210,30 @@ T3 Code와 Orca의 값은 조사 결과로 [INTEGRATION.md](INTEGRATION.md)에 �
 
 7을 할 수 없으면 Vivarium은 6에서 멈추고 상태를 `critical_unresolved`로 보고한다. 이후 조상 한도 OOM이 나면 그건 하네스 정책의 결과다.
 
+**검증 구분.** 이 절의 근거는 두 층으로 나눠 기록한다 (EVIDENCE.md): K = 커널·systemd 거동 실측 (SP-3, SP-3b; Vivarium 코드 없이), P = Vivarium 정책 구현 검증 (PL-10, Phase 2 구현 뒤). K가 통과했다고 P를 통과로 쓰지 않는다. `OOMPolicy=stop`과 `continue`의 실제 차이는 K로 기록한다.
+
 **OOM 뒤 정리.** 도메인의 `oom_kill` 증가를 보면: (a) 호스트 cgroup이 사라졌거나 `populated=0`이면 그 안 예약을 모두 해제하고 워커를 `ended_by = harness_oom_policy`로 닫는다; (b) 호스트가 살아 있고 workload leaf만 비었으면 그 워커만 `ended_by = oom`으로 닫는다; (c) 둘 다 아니면 예약 유지 + 이벤트. 해제는 v0.1 D7처럼 긍정 증거로만 한다.
+
+### 2.12 TOCTOU와 실행 중 재검증 (D80)
+
+probe 결과를 실행 순간까지 믿지 않고, 최초 결과도 실행 내내 믿지 않는다.
+
+**probe 지문.** `placement.probe`는 판정과 함께 지문을 남긴다: 호출자 cgroup에서 루트까지 각 노드의 (경로, inode, 소유 UID, `cgroup.type`), 유한 한도 조상의 `memory.max`·`memory.high`, 호스트 unit의 `Delegate`·`DelegateControllers`·`OOMPolicy`, 호스트의 `cgroup.controllers`, 호출자의 유일 프로세스 여부.
+
+**실행 직전 재검증 (prepare).**
+1. 호스트 cgroup 디렉터리를 `O_PATH|O_DIRECTORY`로 열고 `fstat` inode가 지문과 같은지 본다. 이후 모든 쓰기(`mkdir`, `cgroup.procs`, `subtree_control`, 한도)는 이 dirfd 기준 `openat`/`mkdirat`으로 한다 (경로 바꿔치기·rename 경쟁 차단).
+2. 지문 전체를 다시 읽는다. 하나라도 다르면 실행을 거부하고 `placement_changed:<항목>`으로 진단한다 (CLI 78, RPC -32015). 상위 한도가 줄어 admission이 더 이상 성립하지 않으면 `admission.on_capacity_lost` 정책(대기 또는 거절)을 따른다.
+3. 자기를 leaf로 옮긴 뒤 `/proc/self/cgroup`이 기대 경로인지 확인하고 exec한다.
+4. 남는 창(마지막 확인 ~ exec, 마이크로초 단위)에서 일어난 변경은 아래 실행 중 재검증의 첫 tick이 잡는다. 이 창을 없앴다고 주장하지 않는다.
+
+**실행 중 재검증 (매 tick, 1 s).** 조상 한도 파일·`memory.events`·호스트 cgroup inode와 소유자·leaf의 `cgroup.controllers`를 다시 읽는다. `OOMPolicy`·`Delegate`는 `systemctl show`가 fork를 요구하므로 `placement.recheck_unit_s`(기본 10 s)마다, 가능하면 D-Bus `PropertiesChanged` 구독으로 즉시 갱신한다. 변경 시:
+- 상위 한도 변경 → 도메인 A 재계산, 초과 예약이면 §2.11 압박 대응 (즉시 kill 없음), 이벤트 `policy_changed`.
+- `OOMPolicy` 변경 → `host_oom_policy` 갱신, Nested `memory.max`를 쓰고 있었다면 capability 조건(§2.11)을 다시 판정해 맞지 않으면 leaf `memory.max`를 `max`로 되돌린다.
+- 위임 해제·소유자 변경·컨트롤러 소실 → `controller_lost`, 그 워커는 관찰 전용으로 내리고 그 호스트로의 새 admission 거절.
+
+### 2.13 플랫폼 capability (D81)
+
+Platform Backend(PLATFORM_BACKEND.md)는 `BackendCapabilities`로 기능마다 `supported` / `unsupported` / `unavailable{reason}`을 보고한다. 항목: `hard_memory_limit`, `soft_memory_limit`, `memory_reclaim`, `cpu_limit`, `freeze`, `kill_tree`, `domain_pressure`, `host_pressure`, `delegated_nesting`, `process_start_identity`, `exit_notification`. Linux 기능을 모든 플랫폼이 가진다고 가정하지 않는다. 기능마다 필수 capability 집합을 정의하고, 빠지면 실행을 거부하거나 그 기능을 끄고 `platform_capability_missing:<cap>`으로 진단한다 (예: Standalone 강제 한도는 `hard_memory_limit` 필수, Nested는 `delegated_nesting` 필수). **admission만으로는 OOM 방지가 보장되지 않는다** (측정 지연, 예측 밖 급증, 관리 밖 프로세스). macOS(v0.3)는 커널 강제 메모리 한도가 없으므로 `hard_memory_limit = unsupported`이며 Vivarium은 macOS에서 메모리 상한을 강제한다고 표기하지 않는다.
 
 ## 3. 소유권 (INV-6 개정, S-1·S-2)
 

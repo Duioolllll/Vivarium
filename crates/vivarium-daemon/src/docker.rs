@@ -4,7 +4,7 @@ use std::collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{ErrorKind, Read, Seek};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -18,6 +18,7 @@ use vivarium_sys::procfs;
 
 use crate::store::Store;
 
+const DOCKER: &str = "docker";
 const GATE_LABEL: &str = "vivarium.gate";
 const AGENT_LABEL: &str = "vivarium.agent";
 const DOCKER_UNAVAILABLE_WARNING: Duration = Duration::from_secs(10 * 60);
@@ -46,7 +47,7 @@ impl Endpoint {
 
     fn capture(flags: &[String], cwd: &Path) -> Self {
         let flags = endpoint_flags(flags, cwd);
-        let mut env: BTreeMap<String, String> = ENVIRONMENT
+        let env = ENVIRONMENT
             .iter()
             .filter_map(|&key| {
                 let mut value = std::env::var(key).ok()?;
@@ -56,73 +57,101 @@ impl Endpoint {
                 Some((key.into(), value))
             })
             .collect();
-        if !flags
-            .iter()
-            .any(|flag| flag.starts_with("--context=") || flag.starts_with("--host="))
-            && !["DOCKER_CONTEXT", "DOCKER_HOST"]
-                .iter()
-                .any(|key| env.get(*key).is_some_and(|value| !value.is_empty()))
-        {
+        let mut endpoint = Self { flags, env };
+        if endpoint.context().is_none() && endpoint.host().is_none() {
             // Pin the selected context so a later `docker context use` cannot
             // direct a probe to a different Docker server.
-            let config = flags
-                .iter()
-                .rev()
-                .find_map(|flag| flag.strip_prefix("--config="))
-                .or_else(|| env.get("DOCKER_CONFIG").map(String::as_str))
-                .filter(|path| !path.is_empty())
-                .map(std::path::PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".docker")));
-            let context = config
-                .and_then(|dir| std::fs::read(dir.join("config.json")).ok())
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .and_then(|config| config["currentContext"].as_str().map(str::to_owned))
-                .filter(|name| !name.is_empty())
+            let context = endpoint
+                .current_context()
                 .unwrap_or_else(|| "default".into());
-            env.insert("DOCKER_CONTEXT".into(), context);
+            endpoint.env.insert("DOCKER_CONTEXT".into(), context);
         }
-        Self { flags, env }
+        endpoint
+    }
+
+    fn flag(&self, prefix: &str) -> Option<&str> {
+        self.flags
+            .iter()
+            .rev()
+            .find_map(|arg| arg.strip_prefix(prefix))
+    }
+
+    fn env(&self, name: &str) -> Option<&str> {
+        self.env
+            .get(name)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    }
+
+    fn host(&self) -> Option<&str> {
+        self.flag("--host=").or_else(|| self.env("DOCKER_HOST"))
+    }
+
+    fn context(&self) -> Option<&str> {
+        if let Some(context) = self
+            .flag("--context=")
+            .filter(|context| !context.is_empty())
+        {
+            Some(context)
+        } else if self.host().is_none() {
+            self.env("DOCKER_CONTEXT")
+        } else {
+            None
+        }
+    }
+
+    fn config_dir(&self) -> Option<PathBuf> {
+        self.flag("--config=")
+            .or_else(|| self.env("DOCKER_CONFIG"))
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".docker")))
+    }
+
+    fn current_context(&self) -> Option<String> {
+        let config = read_context_json(&self.config_dir()?.join("config.json"))?;
+        config["currentContext"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn named_context(&self) -> Option<String> {
+        match self.context() {
+            Some(context) => Some(context.to_owned()),
+            None if self.host().is_none() => self.current_context(),
+            None => None,
+        }
+        .filter(|context| context != "default")
     }
 
     // The host's cgroups can only provide evidence for a local Docker endpoint.
     fn uses_local_cgroups(&self) -> bool {
-        self.unix_socket().is_some()
+        self.context().map_or(true, |context| context == "default")
+            && unix_socket(self.host()).is_some()
     }
 
-    fn unix_socket(&self) -> Option<&Path> {
-        let flag = |name: &str| {
-            self.flags
-                .iter()
-                .rev()
-                .find_map(|arg| arg.strip_prefix(name))
-        };
-        let env = |name: &str| {
-            self.env
-                .get(name)
-                .map(String::as_str)
-                .filter(|value| !value.is_empty())
-        };
-        let host = flag("--host=");
-        let context = flag("--context=").or_else(|| {
-            if host.is_none() {
-                env("DOCKER_CONTEXT")
-            } else {
-                None
-            }
-        });
-        if context.is_some_and(|context| context != "default") {
+    fn direct_socket(&self) -> Option<PathBuf> {
+        if self.named_context().is_some() {
             return None;
         }
-        let host = host.or_else(|| env("DOCKER_HOST"));
-        match host {
-            None | Some("unix://") => Some(Path::new("/var/run/docker.sock")),
-            Some(host) => host.strip_prefix("unix://").map(Path::new),
-        }
+        canonical_unix_socket(self.host())
     }
 
-    fn canonical_socket(&self) -> Option<PathBuf> {
-        let path = self.unix_socket().filter(|path| path.is_absolute())?;
-        fs::canonicalize(path).ok()
+    fn context_socket(&self, program: &Path) -> Option<PathBuf> {
+        let context = self.named_context()?;
+        let mut command = self.probe(program);
+        command.args([
+            "context",
+            "inspect",
+            "--format",
+            "{{json .Endpoints.docker.Host}}",
+            "--",
+            &context,
+        ]);
+        let bytes = output(command).ok()?;
+        let host: String = serde_json::from_slice(&bytes).ok()?;
+        canonical_unix_socket(Some(&host))
     }
 
     fn probe(&self, program: &Path) -> Command {
@@ -133,6 +162,38 @@ impl Endpoint {
         command.args(&self.flags).envs(&self.env);
         command
     }
+}
+
+fn unix_socket(host: Option<&str>) -> Option<&Path> {
+    match host {
+        None | Some("unix://") => Some(Path::new("/var/run/docker.sock")),
+        Some(host) => host.strip_prefix("unix://").map(Path::new),
+    }
+}
+
+fn canonical_unix_socket(host: Option<&str>) -> Option<PathBuf> {
+    let path = unix_socket(host).filter(|path| path.is_absolute())?;
+    fs::canonicalize(path).ok()
+}
+
+fn read_context_json(path: &Path) -> Option<serde_json::Value> {
+    const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -616,7 +677,7 @@ fn docker_memory(text: &str) -> Option<u64> {
 }
 
 fn observe(endpoint: &Endpoint, tracked: &[(String, Reservation)]) -> Result<Vec<Container>> {
-    let docker = Path::new("docker");
+    let docker = Path::new(DOCKER);
     let mut events = endpoint.probe(docker);
     let now = chrono::Utc::now();
     let until = (now + chrono::Duration::milliseconds(200)).to_rfc3339();
@@ -781,48 +842,74 @@ pub(crate) struct UnreachableEndpoint {
 pub(crate) struct Tracker {
     reservations: BTreeMap<String, Reservation>,
     cgroup_root: PathBuf,
+    context_sockets: BTreeMap<Endpoint, PathBuf>,
     connected: BTreeSet<String>,
-    probes: BTreeMap<Endpoint, Receiver<Scan>>,
+    probes: BTreeMap<Endpoint, Receiver<(Option<PathBuf>, Scan)>>,
     unavailable: BTreeMap<Endpoint, Outage>,
     unmeasured: BTreeSet<Endpoint>,
+}
+
+fn socket_duplicates(
+    reservations: &BTreeMap<String, Reservation>,
+    context_sockets: &BTreeMap<Endpoint, PathBuf>,
+) -> (Vec<String>, BTreeMap<String, Reservation>) {
+    let mut paths = BTreeMap::new();
+    let mut keys = BTreeMap::new();
+    let mut remove = Vec::new();
+    let mut upsert: BTreeMap<String, Reservation> = BTreeMap::new();
+    for (key, record) in reservations {
+        if !matches!(record.kind, Kind::Container { .. }) {
+            continue;
+        }
+        let socket = paths
+            .entry(&record.endpoint)
+            .or_insert_with(|| socket_for(&record.endpoint, context_sockets));
+        let Some(socket) = socket else {
+            continue;
+        };
+        let original = *keys
+            .entry((socket.clone(), container_id(key)))
+            .or_insert(key);
+        if original != key {
+            let kept = upsert
+                .entry(original.clone())
+                .or_insert_with(|| reservations[original].clone());
+            kept.bytes = kept.bytes.max(record.bytes);
+            if kept.remaining().is_none() && record.remaining().is_some() {
+                kept.endpoint = record.endpoint.clone();
+                kept.kind = record.kind.clone();
+            }
+            remove.push(key.clone());
+        }
+    }
+    (remove, upsert)
+}
+
+fn socket_for(
+    endpoint: &Endpoint,
+    context_sockets: &BTreeMap<Endpoint, PathBuf>,
+) -> Option<PathBuf> {
+    context_sockets
+        .get(endpoint)
+        .cloned()
+        .or_else(|| endpoint.direct_socket())
 }
 
 impl Tracker {
     pub fn recover(store: &mut Store, admission: &mut Admission) -> Result<Self> {
         let mut reservations = store.docker_reservations()?;
-        let mut socket_keys = BTreeMap::new();
-        let mut duplicates = Vec::new();
-        for (key, record) in &mut reservations {
-            let Kind::Container { usage, .. } = &mut record.kind else {
-                continue;
-            };
-            // Host usage is current, but this saved sample predates startup.
-            *usage = None;
-            if let Some(socket) = record.endpoint.canonical_socket() {
-                let original = socket_keys
-                    .entry((socket, container_id(key).to_owned()))
-                    .or_insert_with(|| key.clone());
-                if original != key {
-                    duplicates.push((key.clone(), original.clone()));
-                }
+        for record in reservations.values_mut() {
+            if let Kind::Container { usage, .. } = &mut record.kind {
+                // Host usage is current, but this saved sample predates startup.
+                *usage = None;
             }
         }
-        let mut remove = Vec::new();
-        let mut upsert = BTreeMap::new();
-        for (key, original) in duplicates {
-            let duplicate = reservations.remove(&key).expect("duplicate reservation");
-            let kept = reservations
-                .get_mut(&original)
-                .expect("original reservation");
-            kept.bytes = kept.bytes.max(duplicate.bytes);
-            if kept.remaining().is_none() && duplicate.remaining().is_some() {
-                kept.endpoint = duplicate.endpoint;
-                kept.kind = duplicate.kind;
-            }
-            remove.push(key);
-            upsert.insert(original, kept.clone());
-        }
+        let (remove, upsert) = socket_duplicates(&reservations, &BTreeMap::new());
         store.update_docker(&remove, &upsert)?;
+        for key in remove {
+            reservations.remove(&key);
+        }
+        reservations.extend(upsert);
         for (key, record) in &reservations {
             if let Some(remaining) = record.remaining() {
                 admission.set_external_reservation(key.clone(), remaining);
@@ -831,6 +918,7 @@ impl Tracker {
         Ok(Self {
             reservations,
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+            context_sockets: BTreeMap::new(),
             connected: BTreeSet::new(),
             probes: BTreeMap::new(),
             unavailable: BTreeMap::new(),
@@ -913,8 +1001,8 @@ impl Tracker {
             .collect();
         for (endpoint, result) in finished {
             self.probes.remove(&endpoint);
-            if let Some(scan) = result {
-                self.reconcile(store, admission, endpoint, scan, Instant::now())?;
+            if let Some((socket, scan)) = result {
+                self.reconcile_observation(store, admission, endpoint, socket, scan)?;
             }
         }
         let mut endpoints: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -927,6 +1015,9 @@ impl Tracker {
                 .or_default()
                 .push((key.clone(), record.clone()));
         }
+        self.context_sockets.retain(|endpoint, _| {
+            endpoints.contains_key(endpoint) || self.probes.contains_key(endpoint)
+        });
         for (endpoint, records) in endpoints {
             let active_at_start = records.iter()
                 .filter(|(key, record)| {
@@ -940,17 +1031,46 @@ impl Tracker {
             std::thread::Builder::new()
                 .name("vivarium-docker".into())
                 .spawn(move || {
+                    let socket = target.context_socket(Path::new(DOCKER));
                     let result = observe(&target, &records);
                     let keys = records.into_iter().map(|(key, _)| key).collect();
-                    let _ = send.send(Scan {
-                        keys,
-                        active_at_start,
-                        result,
-                    });
+                    let _ = send.send((
+                        socket,
+                        Scan {
+                            keys,
+                            active_at_start,
+                            result,
+                        },
+                    ));
                 })?;
             self.probes.insert(endpoint, receive);
         }
         Ok(())
+    }
+
+    fn reconcile_observation(
+        &mut self,
+        store: &mut Store,
+        admission: &mut Admission,
+        endpoint: Endpoint,
+        socket: Option<PathBuf>,
+        scan: Scan,
+    ) -> Result<()> {
+        if let Some(socket) = socket {
+            if self.context_sockets.get(&endpoint) != Some(&socket) {
+                self.context_sockets.insert(endpoint.clone(), socket);
+                // Recover legacy aliases and any duplicate created while a
+                // context's socket was unavailable to an earlier scan.
+                let (remove, upsert) = socket_duplicates(&self.reservations, &self.context_sockets);
+                self.update_reservations(store, admission, remove, upsert)
+                    .inspect_err(|_| {
+                        self.context_sockets.remove(&endpoint);
+                    })?;
+            }
+        } else {
+            self.context_sockets.remove(&endpoint);
+        }
+        self.reconcile(store, admission, endpoint, scan, Instant::now())
     }
 
     fn cgroup(&self, endpoint: &Endpoint, id: &str) -> CgroupProbe {
@@ -1068,11 +1188,13 @@ impl Tracker {
                         let scoped = format!("docker:{}:{}", endpoint.diagnostic_id(), item.id);
                         let lookup =
                             |id: &str| upsert.get(id).or_else(|| self.reservations.get(id));
-                        let socket = socket.get_or_insert_with(|| endpoint.canonical_socket());
+                        let socket = socket
+                            .get_or_insert_with(|| socket_for(&endpoint, &self.context_sockets));
                         let same_endpoint = |row: &Reservation| {
                             row.endpoint == endpoint
                                 || socket.as_ref().is_some_and(|socket| {
-                                    row.endpoint.canonical_socket().as_ref() == Some(socket)
+                                    socket_for(&row.endpoint, &self.context_sockets).as_ref()
+                                        == Some(socket)
                                 })
                         };
                         // Preserve scoped IDs even if the reservation that originally
@@ -1194,15 +1316,35 @@ impl Tracker {
                 }
             }
         }
-        store.update_docker(&remove, &upsert)?;
-        for key in remove {
-            self.reservations.remove(&key);
-            admission.release_external(&key);
-        }
+        self.update_reservations(store, admission, remove, upsert)?;
         for key in released {
             eprintln!(
                 "vivarium: releasing Docker reservation {key} because its observed cgroup is gone"
             );
+        }
+        if let Some(outage) = self.unavailable.get_mut(&endpoint) {
+            if !outage.warned && now.duration_since(outage.started) >= DOCKER_UNAVAILABLE_WARNING {
+                outage.warned = true;
+                eprintln!("vivarium: Docker endpoint {} has been unreachable for 10 minutes. Check Docker discovery and retained reservations in the daemon doctor status.", endpoint.diagnostic_id());
+            }
+        }
+        Ok(())
+    }
+
+    fn update_reservations(
+        &mut self,
+        store: &mut Store,
+        admission: &mut Admission,
+        remove: Vec<String>,
+        upsert: BTreeMap<String, Reservation>,
+    ) -> Result<()> {
+        if remove.is_empty() && upsert.is_empty() {
+            return Ok(());
+        }
+        store.update_docker(&remove, &upsert)?;
+        for key in remove {
+            self.reservations.remove(&key);
+            admission.release_external(&key);
         }
         for (key, record) in upsert {
             if let Some(remaining) = record.remaining() {
@@ -1211,12 +1353,6 @@ impl Tracker {
                 admission.release_external(&key);
             }
             self.reservations.insert(key, record);
-        }
-        if let Some(outage) = self.unavailable.get_mut(&endpoint) {
-            if !outage.warned && now.duration_since(outage.started) >= DOCKER_UNAVAILABLE_WARNING {
-                outage.warned = true;
-                eprintln!("vivarium: Docker endpoint {} has been unreachable for 10 minutes. Check Docker discovery and retained reservations in the daemon doctor status.", endpoint.diagnostic_id());
-            }
         }
         Ok(())
     }
@@ -1538,7 +1674,7 @@ mod tests {
     }
 
     #[test]
-    fn unix_socket_aliases_share_a_reservation_and_recover_legacy_duplicates() {
+    fn unix_socket_and_context_aliases_share_a_reservation_and_recover_legacy_duplicates() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("docker.sock");
         let alias = directory.path().join("alias.sock");
@@ -1553,12 +1689,87 @@ mod tests {
             flags: Vec::new(),
             env: BTreeMap::from([("DOCKER_HOST".into(), host(&alias))]),
         };
+        let context = "vivarium-fixture";
+        let config = directory.path().join("docker-config");
+        fs::create_dir(&config).unwrap();
+        let docker = directory.path().join("docker");
+        fs::write(
+            &docker,
+            r#"#!/bin/sh
+set -eu
+config=${DOCKER_CONFIG-}
+selected=${DOCKER_CONTEXT-}
+case "$1" in --config=*) config=${1#*=}; shift;; esac
+case "$1" in --context=*) selected=${1#*=}; shift;; esac
+[ "$1" = context ]
+[ "$2" = inspect ]
+[ "$3" = --format ]
+[ "$4" = '{{json .Endpoints.docker.Host}}' ]
+[ "$5" = -- ]
+[ -f "$config/config.json" ]
+case "$6" in
+    vivarium-fixture)
+        [ "$selected" = "$6" ] || [ -z "$selected" ]
+        cat "$config/host.json"
+        ;;
+    remote) printf '%s\n' '"ssh://fixture"' ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            config.join("host.json"),
+            serde_json::to_vec(&host(&alias)).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            config.join("config.json"),
+            serde_json::json!({"currentContext": context}).to_string(),
+        )
+        .unwrap();
+        let via_flag = Endpoint {
+            flags: vec![
+                format!("--config={}", config.display()),
+                format!("--context={context}"),
+            ],
+            env: BTreeMap::from([("DOCKER_CONTEXT".into(), "missing".into())]),
+        };
+        let via_current = Endpoint {
+            flags: Vec::new(),
+            env: BTreeMap::from([("DOCKER_CONFIG".into(), config.to_str().unwrap().into())]),
+        };
+        let mut via_env = via_current.clone();
+        via_env.env.insert("DOCKER_CONTEXT".into(), context.into());
+        let mut unresolved = via_current.clone();
+        unresolved
+            .env
+            .insert("DOCKER_CONTEXT".into(), "missing".into());
+        assert_eq!(unresolved.context_socket(&docker), None);
+        assert_eq!(unresolved.direct_socket(), None);
+        let mut remote = via_current.clone();
+        remote.env.insert("DOCKER_CONTEXT".into(), "remote".into());
+        assert_eq!(remote.context_socket(&docker), None);
+        assert_eq!(remote.direct_socket(), None);
+        let socket = socket.canonicalize().unwrap();
+        for endpoint in [&via_flag, &via_env, &via_current] {
+            assert_eq!(endpoint.context_socket(&docker), Some(socket.clone()));
+        }
+
         let mut store = Store::open(&directory.path().join("db")).unwrap();
         let mut admission = Admission::new(Config::default().admission);
         let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
         tracker.cgroup_root = directory.path().join("cgroups");
         let id = format!("docker:{}", "a".repeat(64));
-        for (endpoint, bytes) in [(direct.clone(), 40), (via_alias.clone(), 30)] {
+        for (endpoint, bytes) in [
+            (direct.clone(), 40),
+            (via_alias, 30),
+            (via_flag, 30),
+            (via_env, 30),
+            (via_current.clone(), 30),
+        ] {
             let discovery = Discovery {
                 endpoint: endpoint.clone(),
                 selector: Selector::Run,
@@ -1568,16 +1779,16 @@ mod tests {
             let mut container = fake_container('a', &key, "");
             container.usage = Some(10);
             tracker
-                .reconcile(
+                .reconcile_observation(
                     &mut store,
                     &mut admission,
-                    endpoint,
+                    endpoint.clone(),
+                    endpoint.context_socket(&docker),
                     Scan {
                         keys: vec![key],
                         active_at_start: BTreeSet::new(),
                         result: Ok(vec![container]),
                     },
-                    Instant::now(),
                 )
                 .unwrap();
         }
@@ -1595,7 +1806,21 @@ mod tests {
             .update_docker(&[], &BTreeMap::from([(scoped, old_duplicate)]))
             .unwrap();
         let mut admission = Admission::new(Config::default().admission);
-        Tracker::recover(&mut store, &mut admission).unwrap();
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+        assert_eq!(reservations(&mut admission).len(), 2);
+        tracker
+            .reconcile_observation(
+                &mut store,
+                &mut admission,
+                via_current.clone(),
+                via_current.context_socket(&docker),
+                Scan {
+                    keys: vec![id.clone()],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(vec![fake_container('a', "", "")]),
+                },
+            )
+            .unwrap();
         assert_eq!(
             reservations(&mut admission)
                 .into_values()

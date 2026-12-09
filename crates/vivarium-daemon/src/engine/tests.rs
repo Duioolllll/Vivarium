@@ -29,6 +29,7 @@ struct FakeState {
     normal_exit: Option<bool>,
     fail_after_launch: bool,
     fail_before_spawn: bool,
+    never_started: bool,
     fail_restore: bool,
     restore_index_locked: bool,
     restore_recovery_attempts: usize,
@@ -94,6 +95,9 @@ impl Platform for FakePlatform {
     }
     fn exited_normally(&self, _: &OwnershipRecord) -> Option<bool> {
         self.0.lock().unwrap().normal_exit
+    }
+    fn never_started(&self, _: &OwnershipRecord) -> bool {
+        self.0.lock().unwrap().never_started
     }
     fn host_memory(&self) -> Result<HostMemory, PlatformError> {
         Ok(HostMemory {
@@ -676,6 +680,36 @@ fn restart_reverifies_before_terminating_and_hides_ownership() {
         AgentState::Done
     );
     assert_eq!(backend.0.lock().unwrap().terminated, 1);
+}
+
+#[test]
+fn restart_ends_a_never_started_recovered_agent() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let mut agent = row(dir.path());
+    agent.state = AgentState::Starting;
+    agent.reason = Some("launch_prepared".into());
+    let backend = FakePlatform::default();
+    {
+        let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+        engine.put(agent.clone(), None).unwrap();
+    }
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.owned = true;
+        state.never_started = true;
+    }
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    engine.await_work();
+    let recovered = engine.get(&agent.id).unwrap();
+    assert_eq!(recovered.state, AgentState::Error);
+    assert_eq!(recovered.reason.as_deref(), Some("launch_never_started"));
+    assert_eq!(recovered.ownership, None);
+    assert_eq!(backend.0.lock().unwrap().terminated, 1);
+    assert!(!engine
+        .admission
+        .update_usage(&agent.id, Metric::Unavailable));
 }
 
 #[test]

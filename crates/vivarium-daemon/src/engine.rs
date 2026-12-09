@@ -574,6 +574,26 @@ impl<B: Backend> Engine<B> {
         for agent in agents.iter().filter(|agent| agent.ownership.is_some()) {
             if agent.stop_intent.is_some() {
                 self.queue_stop(agent.clone(), &mut Vec::new())?;
+            } else if self
+                .backend
+                .platform()
+                .never_started(agent.ownership.as_ref().expect("ownership checked"))
+            {
+                // The previous daemon died after persisting ownership but
+                // before writing the pane GO marker, so no workload ever
+                // spawned and the launch spec is gone. Ending the agent
+                // through the normal stop path reaps the gated pane and
+                // releases its reservation instead of recovering it as a
+                // Running agent with no workload.
+                let mut stopping = agent.clone();
+                stopping.stop_intent = Some(StopIntent {
+                    state: AgentState::Error,
+                    reason: "launch_never_started".into(),
+                    checkpoint: None,
+                    started: false,
+                });
+                self.put(stopping.clone(), None)?;
+                self.queue_stop(stopping, &mut Vec::new())?;
             } else {
                 self.start_monitor(agent.clone()).or_else(skip_busy)?;
             }

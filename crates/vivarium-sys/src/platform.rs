@@ -918,6 +918,17 @@ impl Platform for LinuxPlatform {
             .map(|status| libc::WIFEXITED(status))
     }
 
+    fn never_started(&self, record: &OwnershipRecord) -> bool {
+        let Ok(dir) = self.slot_dir(&record.agent) else {
+            return false;
+        };
+        let Ok(slot) = load_owned(&dir, &record.agent) else {
+            return false;
+        };
+        ownership::record_matches(&dir, &slot, record).is_ok()
+            && ownership::never_started(&dir).unwrap_or(false)
+    }
+
     fn pressure_controls(&self, agent: &AgentId) -> Result<PressureControls, PlatformError> {
         let _guard = self.lock(agent)?;
         let (_, slot, _) = self.verified(agent, None)?;
@@ -1136,6 +1147,20 @@ impl Platform for LinuxPlatform {
             if !send_signals(&mut || ownership::signal(main, libc::SIGINT))? {
                 return Ok(None);
             }
+        } else if ownership::never_started(&dir)? {
+            // The pane is still gated on a GO marker that will never arrive
+            // (the launching daemon died after persisting ownership). There
+            // is no workload main member to SIGINT, and the pane root is
+            // excluded from the child signals below, so signal the verified
+            // pane root itself. It has not installed its reaper yet.
+            if conditional && ownership::agent_exited(&dir, &slot, expected)? {
+                return Ok(Some(0));
+            }
+            if let Some(pane) = members.get(&slot.record.root_pid) {
+                if !send_signals(&mut || ownership::signal(pane, libc::SIGTERM))? {
+                    return Ok(None);
+                }
+            }
         }
         settle(&dir, &slot, grace)?;
         if !ownership::agent_exited(&dir, &slot, &slot.record)? {
@@ -1164,7 +1189,13 @@ impl Platform for LinuxPlatform {
             members = current;
             observe(&mut seen, &members);
             if !send_signals(&mut || {
-                if !kill_tasks(agent, &slot)? {
+                if ownership::never_started(&dir)? {
+                    // cgroup.kill on the workload group and child signals
+                    // both exclude the gated pane root; kill it directly.
+                    if let Some(pane) = members.get(&slot.record.root_pid) {
+                        ownership::signal(pane, libc::SIGKILL)?;
+                    }
+                } else if !kill_tasks(agent, &slot)? {
                     signal_children(&members, slot.record.root_pid, libc::SIGKILL)?;
                 }
                 Ok(())

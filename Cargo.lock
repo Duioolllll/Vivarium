@@ -1113,6 +1113,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vivarium-mock-agent"
+version = "0.1.0-dev"
+dependencies = [
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "signal-hook",
+]
+
+[[package]]
 name = "vivarium-sys"
 version = "0.1.0-dev"
 dependencies = [

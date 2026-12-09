@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/vivarium-core", "crates/vivarium-sys", "crates/vivarium-daemon", "crates/vivarium-cli"]
+members = ["crates/vivarium-core", "crates/vivarium-sys", "crates/vivarium-daemon", "crates/vivarium-cli", "crates/vivarium-mock-agent"]
 
 [workspace.package]
 version = "0.1.0-dev"

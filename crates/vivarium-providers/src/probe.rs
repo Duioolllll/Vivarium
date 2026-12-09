@@ -1,0 +1,261 @@
+//! Shared bounded detection helpers for adapters with a known CLI shape.
+//!
+//! Locating mirrors the v0.1 probes exactly (init stat check in
+//! `vivarium-cli/src/init/detect.rs:54-64`, daemon `executable()` in
+//! `vivarium-daemon/src/integration.rs:309-315`): a path-like name is
+//! checked directly, a bare name is searched in the given directories, and
+//! only a regular file with an execute bit counts — locating never runs
+//! the candidate.
+//!
+//! Version probing is the one deliberate extension over the v0.1 init
+//! probes (which never execute anything): ARCHITECTURE §5 requires
+//! `detect` to report a bounded version. It runs `<exe> --version` with a
+//! hard deadline, kills the child on expiry, caps the output read, and
+//! treats a non-zero exit, a timeout, or unparsable output as
+//! `version = None` (the executable itself is still reported found).
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::{Capability, CapabilityKey, CapabilitySet, DetectEnv};
+
+/// Default budget for one `--version` probe. The installed Codex/OpenCode
+/// CLIs answer in ~0.05-0.15 s locally (research/providers-a §1.2/§4.2);
+/// this leaves wide headroom for a cold cache while staying bounded.
+pub(crate) const DEFAULT_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Read at most this many bytes of version output.
+const MAX_VERSION_OUTPUT: u64 = 64 * 1024;
+
+/// True when `path` is a regular file with any execute bit (unix).
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Locate `env.executable_name` without executing it. A name containing a
+/// path separator (absolute or multi-component) is checked directly;
+/// otherwise `env.path_dirs` are searched in order.
+pub(crate) fn locate(env: &DetectEnv) -> Option<PathBuf> {
+    let candidate = Path::new(&env.executable_name);
+    if candidate.is_absolute() || candidate.components().count() > 1 {
+        return is_executable_file(candidate).then(|| candidate.to_path_buf());
+    }
+    env.path_dirs
+        .iter()
+        .map(|dir| dir.join(&env.executable_name))
+        .find(|path| is_executable_file(path))
+}
+
+/// Run `<exe> --version` bounded by `timeout`; return the parsed version.
+/// Any failure (spawn error, non-zero exit, timeout, garbage output)
+/// yields `None`.
+pub(crate) fn probe_version(exe: &Path, timeout: Duration) -> Option<String> {
+    let mut child = Command::new(exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut text = String::new();
+    let out = child.stdout.take()?;
+    let _ = out
+        .take(MAX_VERSION_OUTPUT)
+        .read_to_string(&mut text)
+        .ok()?;
+    parse_version(&text)
+}
+
+/// Extract a dotted version (`0.172.0`, `2.3.2`) from CLI banner text such
+/// as `codex-cli 0.172.0` or `opencode v2.3.2`. The first token that is an
+/// optional `v` followed by digits-and-dots (with at least one dot) wins;
+/// a leading `v` is stripped. Returns `None` when no token qualifies.
+pub(crate) fn parse_version(text: &str) -> Option<String> {
+    text.split_whitespace().find_map(|token| {
+        let token = token.trim_end_matches(|ch: char| !(ch.is_ascii_digit() || ch == '.'));
+        let token = token
+            .strip_prefix('v')
+            .or_else(|| token.strip_prefix('V'))
+            .unwrap_or(token);
+        let valid = !token.is_empty()
+            && token.contains('.')
+            && !token.starts_with('.')
+            && !token.ends_with('.')
+            && token
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+        valid.then(|| token.to_owned())
+    })
+}
+
+/// Capability claims shared by the named adapters: L1 (generic runtime)
+/// works for any executable that was found; every L2 item is documented
+/// upstream (PROVIDER_COMPATIBILITY §3) but unverified here, so it stays
+/// `unverified` (P-3) until a verification run proves it. When nothing was
+/// found, everything is `unavailable` on this host.
+pub(crate) fn l1_supported_l2_unverified(found: bool) -> CapabilitySet {
+    let mut set = CapabilitySet::new();
+    for key in CapabilityKey::ALL {
+        let claim = if !found {
+            Capability::Unavailable
+        } else if key.is_l2() {
+            Capability::Unverified
+        } else {
+            Capability::Supported
+        };
+        set.insert(key, claim);
+    }
+    set
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Unique temp dir per call (same pattern as the lib.rs tests).
+    fn tempdir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("vv-providers-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn locate_searches_path_dirs_in_order_without_executing() {
+        let dir = tempdir("locate");
+        let exe = script(&dir, "codex", "#!/bin/sh\nexit 99\n");
+        let env = DetectEnv {
+            path_dirs: vec![dir.clone()],
+            executable_name: "codex".into(),
+        };
+        assert_eq!(locate(&env), Some(exe.clone()));
+        // A non-executable file and a directory do not count (v0.1 rule).
+        fs::write(dir.join("claude"), "no exec bit").unwrap();
+        fs::create_dir(dir.join("gemini")).unwrap();
+        for name in ["claude", "gemini", "missing"] {
+            let env = DetectEnv {
+                path_dirs: vec![dir.clone()],
+                executable_name: name.into(),
+            };
+            assert_eq!(locate(&env), None, "{name}");
+        }
+        // Path-like names are checked directly, PATH is not consulted.
+        let env = DetectEnv {
+            path_dirs: vec![dir.clone()],
+            executable_name: exe.to_string_lossy().into_owned(),
+        };
+        assert_eq!(locate(&env), Some(exe.clone()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_version_parses_banner_and_bounds_slow_binaries() {
+        let dir = tempdir("version");
+        let fast = script(&dir, "codex", "#!/bin/sh\necho 'codex-cli 0.172.0'\n");
+        assert_eq!(
+            probe_version(&fast, Duration::from_secs(5)).as_deref(),
+            Some("0.172.0")
+        );
+        let slow = script(&dir, "slow", "#!/bin/sh\nexec sleep 30\n");
+        let started = Instant::now();
+        assert_eq!(probe_version(&slow, Duration::from_millis(100)), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "slow probe must be killed at the deadline, took {:?}",
+            started.elapsed()
+        );
+        let garbage = script(&dir, "garbage", "#!/bin/sh\necho 'hello world'\n");
+        assert_eq!(probe_version(&garbage, Duration::from_secs(5)), None);
+        let failing = script(
+            &dir,
+            "failing",
+            "#!/bin/sh\necho 'codex-cli 9.9.9'\nexit 3\n",
+        );
+        assert_eq!(probe_version(&failing, Duration::from_secs(5)), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_version_extracts_dotted_versions() {
+        for (text, want) in [
+            ("codex-cli 0.172.0\n", Some("0.172.0")),
+            ("opencode v2.3.2", Some("2.3.2")),
+            ("2.1.339 (Claude Code)", Some("2.1.339")),
+            ("cargo 1.80.0 (abc123 2024-01-01)", Some("1.80.0")),
+            ("tool version 1.2", Some("1.2")),
+            ("hello world", None),
+            ("", None),
+            ("no digits at all", None),
+            ("tool 2024", None),
+            ("tool v1.", None),
+        ] {
+            assert_eq!(parse_version(text).as_deref(), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn capability_helper_claims_no_l2_without_evidence() {
+        let found = l1_supported_l2_unverified(true);
+        assert!(found.l1_fully_supported());
+        for key in CapabilityKey::ALL {
+            let want = if key.is_l2() {
+                Capability::Unverified
+            } else {
+                Capability::Supported
+            };
+            assert_eq!(found.get(key), want, "{}", key.as_str());
+        }
+        let missing = l1_supported_l2_unverified(false);
+        assert!(!missing.l1_fully_supported());
+        for key in CapabilityKey::ALL {
+            assert_eq!(
+                missing.get(key),
+                Capability::Unavailable,
+                "{}",
+                key.as_str()
+            );
+        }
+    }
+}

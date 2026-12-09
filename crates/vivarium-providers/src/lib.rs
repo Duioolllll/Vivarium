@@ -1,8 +1,9 @@
 //! Provider adapters (ARCHITECTURE §5, D50): the only crate that may branch
 //! on a provider name.
 //!
-//! Phase 1 ships the [`ProviderAdapter`] contract and the `generic` skeleton
-//! only; real adapters (codex, claude, opencode, …) are later tasks. Core,
+//! Phase 1 ships the [`ProviderAdapter`] contract plus the `generic`,
+//! `codex` and `opencode` adapters reproducing v0.1 launch behaviour
+//! exactly (later adapters such as claude follow the same pattern). Core,
 //! daemon and sys never learn provider names — they call this trait.
 //!
 //! Commands are argv arrays only (never shell strings, R-2). Capability
@@ -14,6 +15,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use vivarium_core::runtime_model::IoMode;
+
+pub mod codex;
+pub mod opencode;
+pub(crate) mod probe;
+pub mod registry;
+pub mod shell_words;
+
+pub use codex::CodexAdapter;
+pub use opencode::OpencodeAdapter;
 
 /// Support level of one capability on this host/provider version (§5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -402,10 +412,13 @@ pub trait ProviderAdapter: Send + Sync {
     fn stop_plan(&self) -> StopPlan;
 }
 
-/// The `generic` adapter skeleton for user-defined CLIs (P-5, D50):
-/// L1 works (launch any executable), every L2 capability is
+/// The `generic` adapter for user-defined CLIs (P-5, D50): L1 works
+/// (launch any executable), every L2 capability is
 /// [`Capability::Unsupported`], no events, no sessions, signal stop plan.
-/// Real adapters are later tasks; this skeleton only fixes the contract.
+/// The program comes from the v0.1 `cmd` string, split with shell-words
+/// (ARCHITECTURE §5; no shell is ever involved). Registration remains a
+/// trusted-global-config act (D30) — this adapter adds no registration
+/// path of its own.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GenericAdapter;
 
@@ -491,8 +504,13 @@ impl ProviderAdapter for GenericAdapter {
         if request.program.trim().is_empty() {
             return Err(ProviderError::InvalidRequest("empty program".to_string()));
         }
-        let mut argv = Vec::with_capacity(request.args.len() + 1);
-        argv.push(request.program.clone());
+        // The v0.1 `cmd` string is split with shell-words (ARCH §5/§6):
+        // a single-token cmd — everything v0.1 can launch — splits to
+        // itself, preserving v0.1 argv exactly.
+        let mut argv = shell_words::split_shell_words(&request.program)?;
+        if argv.is_empty() {
+            return Err(ProviderError::InvalidRequest("empty program".to_string()));
+        }
         argv.extend(request.args.iter().cloned());
         Ok(LaunchPlan {
             argv,
@@ -589,6 +607,29 @@ mod tests {
         };
         assert!(matches!(
             adapter.build(&empty),
+            Err(ProviderError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn generic_build_splits_cmd_string_with_shell_words() {
+        // The v0.1 `cmd` string is split (ARCH §5), never passed to a shell:
+        // a single token stays one argv[0] (v0.1 equivalence), a multi-word
+        // cmd becomes separate argv entries, quotes group.
+        let adapter = GenericAdapter::new();
+        let multi = LaunchRequest {
+            program: "mycli --flag 'a b'".into(),
+            args: vec!["tail".into()],
+            ..request()
+        };
+        let plan = adapter.build(&multi).unwrap();
+        assert_eq!(plan.argv, vec!["mycli", "--flag", "a b", "tail"]);
+        let bad = LaunchRequest {
+            program: "mycli 'unterminated".into(),
+            ..request()
+        };
+        assert!(matches!(
+            adapter.build(&bad),
             Err(ProviderError::InvalidRequest(_))
         ));
     }

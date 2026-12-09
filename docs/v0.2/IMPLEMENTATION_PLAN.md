@@ -7,7 +7,7 @@
 - 단일 릴리스 범위, 단계별 구현. 각 Phase는 **종료 조건**을 통과해야 다음으로 넘어간다.
 - 작업 브랜치: `feat/v0.2` (통합 브랜치, `origin/main` `e363c1b`에서 시작). 워커는 각자 독립 worktree·브랜치에서 일하고 PM이 `feat/v0.2`로 합친다. main 병합, upstream PR, 릴리스는 사용자 승인 뒤 (V-10).
 - 하네스 통합 코드(T3 Code, Orca 쪽)는 Vivarium 저장소가 아니라 각 하네스의 **별도 통합 브랜치**(로컬 clone)에서 한다 (I-4).
-- 워커 동시 실행 수: 실행 시점 `MemAvailable`로 정한다 (D60). 무거운 작업은 모두 `memgate`로 예약 (D79) — build lock은 빌드끼리의 직렬화일 뿐 메모리 안전 보장이 아니다. 현재 호스트 7.6 GiB 중 가용 약 5.7 GiB → 구현 워커 최대 3, 조사·리뷰 워커는 빌드하지 않으므로 추가 가능. Rust 빌드는 memgate로만 직렬화한다(동시 1개, `CARGO_BUILD_JOBS=2`, 예약 1100 MiB, 공유 target). memgate 대기 중에 build lock을 잡는 방식(`flock` + memgate)은 교착을 두 번 일으켜 폐지했다 (2026-12-10).
+- 워커 동시 실행 수: 실행 시점 `MemAvailable`로 정한다 (D60). 무거운 작업은 모두 `memgate`로 예약 (D79) — build lock은 빌드끼리의 직렬화일 뿐 메모리 안전 보장이 아니다. 현재 호스트 7.6 GiB 중 가용 약 5.7 GiB → 구현 워커 최대 3, 조사·리뷰 워커는 빌드하지 않으므로 추가 가능. Rust 빌드는 memgate로만 직렬화한다(동시 1개, `CARGO_BUILD_JOBS=2`, 예약 1100 MiB, 공유 target). memgate 대기 중에 build lock을 잡는 방식(`flock` + memgate)은 교착을 두 번 일으켜 폐지했다 (2026-12-10). 공유 target은 worktree마다 같은 산출물 해시를 쓰고 mtime으로 신선도를 판단하므로, 다른 worktree의 소스로 만든 테스트 바이너리가 실행될 수 있다(2026-12-10 관찰: A가 없는 트리에서 A의 core 테스트 수가 나옴). 그래서 모든 cargo 빌드·테스트·clippy는 같은 memgate 작업 안에서 그 worktree의 추적 파일을 먼저 touch한다 (`git ls-files -z -- crates Cargo.toml Cargo.lock | xargs -0 touch`). 이 규칙 없이 얻은 테스트 수는 완료 근거로 쓰지 않는다.
 - 완료 판정은 테스트·타입체크·lint·재현 가능한 실험으로만 한다. 같은 검증에 2~3회 실패하면 PM이 인수하고 설계를 다시 본다 (V-7).
 - 워커 지시 형식(O-0): `TASK_ID | OBJECTIVE | FILES | SYMBOLS | INVARIANTS | ACCEPTANCE_TESTS | OUTPUT_SCHEMA`, 반환 `STATUS | PATCH_SUMMARY | TESTS | EVIDENCE | RISKS | BLOCKERS`.
 

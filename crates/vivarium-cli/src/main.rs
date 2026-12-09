@@ -212,6 +212,11 @@ fn execute(action: Action) -> Result<i32> {
                 "restored cp-{cp}. Previous state archived as cp-{}",
                 result["saved"]
             );
+            if let Some(paths) = result["preserved"].as_array() {
+                for path in paths {
+                    eprintln!("Preserved local changes in {path}");
+                }
+            }
         }
         action => return execute_rpc(action, Client::connect(&paths.socket)?),
     }

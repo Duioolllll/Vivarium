@@ -29,7 +29,9 @@ use vivarium_core::{
     Metric, OwnershipRecord, Platform, Priority, MIB,
 };
 
-use vivarium_sys::worktree::{self, CheckpointRegistration, RestorePlan};
+use vivarium_sys::worktree::{
+    self, CheckpointRegistration, RestoreOutcome, RestorePlan, RestoreUpdate,
+};
 
 use crate::integration::{
     binary_identity, executable, load_config, prepare_command, retire_shims, Paths, RETIRED_SHIMS,
@@ -117,21 +119,37 @@ pub trait Backend: Send + Sync + 'static {
         cp: u64,
         copy: &[String],
         registration: &dyn CheckpointRegistration,
-        prepare: impl FnOnce(&RestorePlan) -> Result<()>,
-    ) -> Result<u64> {
+        mut journal: impl FnMut(RestoreUpdate<'_>) -> Result<()>,
+    ) -> Result<RestoreOutcome> {
         Ok(worktree::restore_registered(
             worktree,
             id,
             cp,
             copy,
             registration,
-            |plan| {
-                prepare(plan).map_err(|err| vivarium_core::PlatformError::Other(err.to_string()))
+            |update| {
+                journal(update).map_err(|err| vivarium_core::PlatformError::Other(err.to_string()))
             },
         )?)
     }
-    fn recover_restore(&self, worktree: &Path, id: &AgentId, plan: &RestorePlan) -> Result<()> {
-        Ok(worktree::recover_restore(worktree, id, plan)?)
+    fn recover_restore(
+        &self,
+        worktree: &Path,
+        id: &AgentId,
+        cp: u64,
+        plan: &RestorePlan,
+        checkout_ready: impl FnOnce(&RestoreOutcome) -> Result<()>,
+    ) -> Result<RestoreOutcome> {
+        Ok(worktree::recover_restore(
+            worktree,
+            id,
+            cp,
+            plan,
+            |result| {
+                checkout_ready(result)
+                    .map_err(|err| vivarium_core::PlatformError::Other(err.to_string()))
+            },
+        )?)
     }
     fn swap_room(&self, _record: &OwnershipRecord) -> Metric<u64> {
         Metric::Unavailable
@@ -558,8 +576,8 @@ impl<B: Backend> Engine<B> {
         }
         for mut agent in agents.into_iter().filter(|a| a.ownership.is_none()) {
             if let Some(pending) = self.store.pending_restore(&agent.id)? {
-                if let Err(err) = self.recover_restore(&agent, &pending.plan) {
-                    eprintln!("vivarium: cannot finish restore for {}: {err}", agent.id);
+                if let Err(err) = self.recover_restore(&agent, pending.target, &pending.plan) {
+                    eprintln!("vivarium: cannot finish restore for {}: {err:#}", agent.id);
                     continue;
                 }
                 agent = self.get(&agent.id)?;
@@ -587,7 +605,7 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    fn recover_restore(&mut self, agent: &Agent, plan: &RestorePlan) -> Result<()> {
+    fn recover_restore(&mut self, agent: &Agent, cp: u64, plan: &RestorePlan) -> Result<()> {
         let path = agent.worktree.as_deref().context("no worktree")?;
         self.backend.verify_worktree(
             &agent.repo,
@@ -595,19 +613,23 @@ impl<B: Backend> Engine<B> {
             path,
             agent.worktree_setup_required,
         )?;
-        self.backend.recover_restore(path, &agent.id, plan)?;
-        self.record_restore(agent.clone(), plan.saved)
+        let result = self
+            .backend
+            .recover_restore(path, &agent.id, cp, plan, |result| {
+                self.store.record_restore_checkout(&agent.id, result)
+            })?;
+        self.record_restore(agent.clone(), &result)
     }
 
-    fn record_restore(&mut self, agent: Agent, saved: u64) -> Result<()> {
+    fn record_restore(&mut self, agent: Agent, result: &RestoreOutcome) -> Result<()> {
         let state = agent.state;
         self.change_with_history(
             agent,
             state,
             "checkpoint_restored",
-            Some(saved),
+            Some(result.saved),
             None,
-            Some(saved),
+            Some(result),
         )
     }
 
@@ -676,7 +698,7 @@ impl<B: Backend> Engine<B> {
         reason: &str,
         cp: Option<u64>,
         history: Option<FinishedSample>,
-        restored: Option<u64>,
+        restored: Option<&RestoreOutcome>,
     ) -> Result<()> {
         let from = agent.state;
         if !(from.can_transition_to(state)
@@ -703,7 +725,15 @@ impl<B: Backend> Engine<B> {
             admission_memory: None,
             admission_total: None,
             admission_fallback_reason: None,
-            diagnostic: None,
+            diagnostic: restored
+                .as_ref()
+                .filter(|result| !result.preserved.is_empty())
+                .map(|result| {
+                    format!(
+                        "Restore preserved paths with local changes: {:?}",
+                        result.preserved
+                    )
+                }),
         };
         agent.state = state;
         agent.reason = Some(reason.into());
@@ -728,7 +758,12 @@ impl<B: Backend> Engine<B> {
         };
         let history_error = self
             .store
-            .save_agent(&agent, Some(&event), history, restored)
+            .save_agent(
+                &agent,
+                Some(&event),
+                history,
+                restored.map(|result| result.saved),
+            )
             .context("failed to save agent")?;
         if let (Some((launch, sample)), Some(err)) = (history, history_error) {
             self.retry_finished_history(&id, launch, sample, &err);

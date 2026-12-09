@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -10,7 +12,7 @@ use vivarium_core::history::{BinaryIdentity, BoundSample, SampleOutcome};
 use vivarium_core::{
     AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, PlatformError, Priority,
 };
-use vivarium_sys::worktree::{CheckpointRegistration, RestorePlan};
+use vivarium_sys::worktree::{CheckpointRegistration, RestoreOutcome, RestorePlan, RestoreUpdate};
 
 use crate::docker::Reservation;
 
@@ -202,9 +204,45 @@ pub(crate) struct PendingRestore {
 pub(crate) struct CheckpointRow<'a> {
     store: &'a Store,
     agent: &'a AgentId,
+    restore: Option<(&'a str, u64)>,
 }
 
 impl CheckpointRegistration for CheckpointRow<'_> {
+    fn reserved(&self) -> Result<Option<(u64, String)>, PlatformError> {
+        let Some((request_id, target)) = self.restore else {
+            return Ok(None);
+        };
+        let lookup = || -> Result<_> {
+            let saved = self
+                .store
+                .0
+                .query_row(
+                    "SELECT s.number, s.oid, r.target FROM restore_snapshots r
+                 JOIN snapshots s ON (s.agent, s.number) = (r.agent, r.saved)
+                 WHERE r.agent = ?1 AND r.request_id = ?2",
+                    params![self.agent.0, request_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, u64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, u64>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((number, oid, requested)) = saved {
+                anyhow::ensure!(
+                    target == requested,
+                    "request ID already used for a different checkpoint"
+                );
+                return Ok(Some((number, oid)));
+            }
+            Ok(None)
+        };
+        lookup()
+            .map_err(|err| PlatformError::Other(format!("recover pre-restore checkpoint: {err}")))
+    }
+
     fn prepare(&self, minimum: u64, commit: &str) -> Result<u64, PlatformError> {
         let register = || -> Result<u64> {
             let tx = self.store.0.unchecked_transaction()?;
@@ -216,6 +254,13 @@ impl CheckpointRegistration for CheckpointRow<'_> {
                 params![self.agent.0, minimum, crate::engine::timestamp(), commit],
                 |row| row.get(0),
             )?;
+            if let Some((request_id, target)) = self.restore {
+                tx.execute(
+                    "INSERT INTO restore_snapshots (agent, request_id, target, saved)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![self.agent.0, request_id, target, number],
+                )?;
+            }
             tx.commit()?;
             Ok(number)
         };
@@ -359,6 +404,22 @@ impl Store {
                  UPDATE restore_operations SET completion_seq = seq WHERE complete;",
             )?;
             tx.pragma_update(None, "user_version", 4)?;
+            tx.commit()?;
+        }
+        if version < 5 {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE restore_operations ADD COLUMN after_index TEXT;
+                 ALTER TABLE restore_operations ADD COLUMN preserved TEXT;
+                 CREATE TABLE restore_snapshots (
+                     agent TEXT NOT NULL,
+                     request_id TEXT NOT NULL,
+                     target INTEGER NOT NULL,
+                     saved INTEGER NOT NULL,
+                     PRIMARY KEY (agent, request_id)
+                 );",
+            )?;
+            tx.pragma_update(None, "user_version", 5)?;
             tx.commit()?;
         }
         Ok(Self(db))
@@ -619,7 +680,8 @@ impl Store {
             let changed = tx.execute(
                 "UPDATE restore_operations SET complete = 1,
                      completion_seq = (SELECT COALESCE(MAX(completion_seq), 0) + 1 FROM restore_operations)
-                 WHERE agent = ?1 AND saved = ?2 AND NOT complete",
+                 WHERE agent = ?1 AND saved = ?2 AND NOT complete
+                   AND (after_index IS NULL OR preserved IS NOT NULL)",
                 params![agent.id.0, saved],
             )?;
             anyhow::ensure!(changed == 1, "restore journal entry is missing");
@@ -799,6 +861,35 @@ impl Store {
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
+    pub fn journal_restore(
+        &self,
+        agent: &AgentId,
+        request_id: Option<&str>,
+        target: u64,
+        update: RestoreUpdate<'_>,
+    ) -> Result<()> {
+        match update {
+            RestoreUpdate::Prepared(plan) => self.prepare_restore(agent, request_id, target, plan),
+            RestoreUpdate::CheckoutReady(result) => self.record_restore_checkout(agent, result),
+        }
+    }
+
+    pub fn record_restore_checkout(&self, agent: &AgentId, result: &RestoreOutcome) -> Result<()> {
+        // Git paths can contain arbitrary non-NUL bytes. Preserve them across a restart.
+        let paths: Vec<_> = result
+            .preserved
+            .iter()
+            .map(|path| path.as_os_str().as_bytes())
+            .collect();
+        let changed = self.0.execute(
+            "UPDATE restore_operations SET preserved = ?3
+             WHERE agent = ?1 AND saved = ?2 AND NOT complete AND preserved IS NULL",
+            params![agent.0, result.saved, serde_json::to_string(&paths)?],
+        )?;
+        anyhow::ensure!(changed == 1, "restore checkout journal entry is missing");
+        Ok(())
+    }
+
     pub fn prepare_restore(
         &self,
         agent: &AgentId,
@@ -806,50 +897,114 @@ impl Store {
         target: u64,
         plan: &RestorePlan,
     ) -> Result<()> {
-        self.0.execute(
-            "INSERT INTO restore_operations (agent, request_id, target, saved, before_tree, after_tree)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![agent.0, request_id, target, plan.saved, plan.before, plan.after],
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO restore_operations
+                (agent, request_id, target, saved, before_tree, after_tree, after_index)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                agent.0,
+                request_id,
+                target,
+                plan.saved,
+                plan.before,
+                plan.after,
+                plan.after_index
+            ],
         )?;
+        tx.execute(
+            "DELETE FROM restore_snapshots WHERE agent = ?1 AND request_id = ?2 AND saved = ?3",
+            params![agent.0, request_id, plan.saved],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn pending_restore(&self, agent: &AgentId) -> Result<Option<PendingRestore>> {
-        Ok(self
+        let row = self
             .0
             .query_row(
-                "SELECT request_id, target, saved, before_tree, after_tree FROM restore_operations
-             WHERE agent = ?1 AND NOT complete",
+                "SELECT request_id, target, saved, before_tree, after_tree, after_index, preserved
+                 FROM restore_operations WHERE agent = ?1 AND NOT complete",
                 [&agent.0],
                 |row| {
-                    Ok(PendingRestore {
-                        request_id: row.get(0)?,
-                        target: row.get(1)?,
-                        plan: RestorePlan {
-                            saved: row.get(2)?,
-                            before: row.get(3)?,
-                            after: row.get(4)?,
+                    Ok((
+                        PendingRestore {
+                            request_id: row.get(0)?,
+                            target: row.get(1)?,
+                            plan: RestorePlan {
+                                saved: row.get(2)?,
+                                before: row.get(3)?,
+                                after: row.get(4)?,
+                                after_index: row.get(5)?,
+                                checkout_ready: None,
+                            },
                         },
-                    })
+                        row.get::<_, Option<String>>(6)?,
+                    ))
                 },
             )
-            .optional()?)
+            .optional()?;
+        row.map(|(mut pending, paths)| {
+            pending.plan.checkout_ready =
+                paths.as_deref().map(Self::preserved_paths).transpose()?;
+            Ok(pending)
+        })
+        .transpose()
     }
 
-    pub fn restore_result(&self, agent: &AgentId, request_id: &str) -> Result<Option<(u64, u64)>> {
-        Ok(self
+    fn preserved_paths(paths: &str) -> Result<Vec<PathBuf>> {
+        let paths: Vec<Vec<u8>> = serde_json::from_str(paths)?;
+        Ok(paths
+            .into_iter()
+            .map(|path| OsString::from_vec(path).into())
+            .collect())
+    }
+
+    pub fn restore_result(
+        &self,
+        agent: &AgentId,
+        request_id: &str,
+    ) -> Result<Option<(u64, RestoreOutcome)>> {
+        let row = self
             .0
             .query_row(
-                "SELECT target, saved FROM restore_operations
-             WHERE agent = ?1 AND request_id = ?2 AND complete",
+                "SELECT target, saved, preserved FROM restore_operations
+                 WHERE agent = ?1 AND request_id = ?2 AND complete",
                 params![agent.0, request_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?)),
             )
-            .optional()?)
+            .optional()?;
+        row.map(|(target, saved, paths)| {
+            let preserved = paths
+                .as_deref()
+                .map(Self::preserved_paths)
+                .transpose()?
+                .unwrap_or_default();
+            Ok((target, RestoreOutcome { saved, preserved }))
+        })
+        .transpose()
     }
 
     pub fn checkpoint_registration<'a>(&'a self, agent: &'a AgentId) -> CheckpointRow<'a> {
-        CheckpointRow { store: self, agent }
+        CheckpointRow {
+            store: self,
+            agent,
+            restore: None,
+        }
+    }
+
+    pub fn restore_registration<'a>(
+        &'a self,
+        agent: &'a AgentId,
+        request_id: Option<&'a str>,
+        target: u64,
+    ) -> CheckpointRow<'a> {
+        CheckpointRow {
+            store: self,
+            agent,
+            restore: request_id.map(|id| (id, target)),
+        }
     }
 
     pub fn reconcile_checkpoints(
@@ -1141,10 +1296,18 @@ mod tests {
             "state": "Done", "priority": "interactive", "estimate": 100, "memory_max": 100
         }))
         .unwrap();
+        let receipt = |store: &Store, agent: &AgentId, request: &str| {
+            store
+                .restore_result(agent, request)
+                .unwrap()
+                .map(|(target, result)| (target, result.saved))
+        };
         let mut plan = RestorePlan {
             saved: 1,
             before: "before".into(),
             after: "after".into(),
+            after_index: None,
+            checkout_ready: None,
         };
         let interrupted = AgentId("interrupted".into());
         store
@@ -1160,8 +1323,8 @@ mod tests {
                 .unwrap();
         }
 
-        assert!(store.restore_result(&agent.id, "0").unwrap().is_none());
-        assert_eq!(store.restore_result(&agent.id, "1").unwrap(), Some((1, 3)));
+        assert!(receipt(&store, &agent.id, "0").is_none());
+        assert_eq!(receipt(&store, &agent.id, "1"), Some((1, 3)));
         assert_eq!(
             store
                 .pending_restore(&interrupted)
@@ -1174,9 +1337,9 @@ mod tests {
         let mut late = agent.clone();
         late.id = interrupted;
         store.save_agent(&late, None, None, Some(1)).unwrap();
-        assert_eq!(store.restore_result(&late.id, "pending").unwrap(), Some((1, 1)));
-        assert!(store.restore_result(&agent.id, "1").unwrap().is_none());
-        assert_eq!(store.restore_result(&agent.id, "2").unwrap(), Some((1, 4)));
+        assert_eq!(receipt(&store, &late.id, "pending"), Some((1, 1)));
+        assert!(receipt(&store, &agent.id, "1").is_none());
+        assert_eq!(receipt(&store, &agent.id, "2"), Some((1, 4)));
     }
 
     #[test]
@@ -1307,6 +1470,36 @@ mod tests {
                 .unwrap(),
             102
         );
+
+        let request_id = "restore-with-reserved-checkpoint";
+        {
+            let registration = Interrupted {
+                row: store.restore_registration(&id, Some(request_id), 1),
+                before_publish: true,
+            };
+            assert!(
+                worktree::restore_registered(&path, &id, 1, &[], &registration, |_| {
+                    panic!("restore journal must follow checkpoint publication")
+                })
+                .is_err()
+            );
+        }
+        assert!(!store.has_snapshot(&id, 103).unwrap());
+        assert!(store.pending_restore(&id).unwrap().is_none());
+        drop(store);
+
+        let store = Store::open(&db).unwrap();
+        let registration = store.restore_registration(&id, Some(request_id), 1);
+        let outcome = worktree::restore_registered(&path, &id, 1, &[], &registration, |update| {
+            store
+                .journal_restore(&id, Some(request_id), 1, update)
+                .map_err(|err| PlatformError::Other(err.to_string()))
+        })
+        .unwrap();
+        assert_eq!(outcome.saved, 103);
+        assert!(store.has_snapshot(&id, 103).unwrap());
+        assert!(!store.has_snapshot(&id, 104).unwrap());
+        assert!(registration.reserved().unwrap().is_none());
     }
 
     #[test]
@@ -1495,7 +1688,7 @@ mod tests {
         let path = directory.path().join("db");
         let previous = Store::open(&path).unwrap().0;
         previous
-            .execute_batch("DROP TABLE restore_operations")
+            .execute_batch("DROP TABLE restore_operations; DROP TABLE restore_snapshots;")
             .unwrap();
         previous.pragma_update(None, "user_version", 0).unwrap();
         let binary = BinaryIdentity {
@@ -1528,7 +1721,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            4
+            5
         );
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": "test", "provider": "test-agent", "repo": "/repo",

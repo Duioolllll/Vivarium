@@ -29,6 +29,7 @@ struct FakeState {
     fail_after_launch: bool,
     fail_before_spawn: bool,
     fail_restore: bool,
+    preserved_restore_paths: Vec<PathBuf>,
     restores: usize,
     verified: usize,
     registered: usize,
@@ -374,25 +375,50 @@ impl Backend for FakePlatform {
         _: u64,
         _: &[String],
         registration: &dyn CheckpointRegistration,
-        prepare: impl FnOnce(&RestorePlan) -> Result<()>,
-    ) -> Result<u64> {
-        let saved = registration.prepare(2, "fixture")?;
+        mut journal: impl FnMut(RestoreUpdate<'_>) -> Result<()>,
+    ) -> Result<RestoreOutcome> {
+        let saved = match registration.reserved()? {
+            Some((saved, _)) => saved,
+            None => registration.prepare(2, "fixture")?,
+        };
         registration.complete(saved)?;
         if self.0.lock().unwrap().fail_restore {
             bail!("fixture blocked the restore after its snapshot");
         }
-        prepare(&RestorePlan {
+        journal(RestoreUpdate::Prepared(&RestorePlan {
             saved,
             before: "before".into(),
             after: "after".into(),
-        })?;
-        self.0.lock().unwrap().restores += 1;
-        Ok(saved)
+            after_index: Some("after-index".into()),
+            checkout_ready: None,
+        }))?;
+        let mut state = self.0.lock().unwrap();
+        state.restores += 1;
+        let result = RestoreOutcome {
+            saved,
+            preserved: state.preserved_restore_paths.clone(),
+        };
+        journal(RestoreUpdate::CheckoutReady(&result))?;
+        Ok(result)
     }
-    fn recover_restore(&self, _: &Path, _: &AgentId, _: &RestorePlan) -> Result<()> {
+    fn recover_restore(
+        &self,
+        _: &Path,
+        _: &AgentId,
+        _: u64,
+        plan: &RestorePlan,
+        checkout_ready: impl FnOnce(&RestoreOutcome) -> Result<()>,
+    ) -> Result<RestoreOutcome> {
         // In this fixture the staged index was already installed.
         assert_eq!(self.0.lock().unwrap().restores, 1);
-        Ok(())
+        let result = RestoreOutcome {
+            saved: plan.saved,
+            preserved: plan.checkout_ready.clone().unwrap_or_default(),
+        };
+        if plan.checkout_ready.is_none() {
+            checkout_ready(&result)?;
+        }
+        Ok(result)
     }
     fn attach(&self, _: &OwnershipRecord, _: &str) -> Command {
         Command::new("true")
@@ -2767,6 +2793,7 @@ fn restart_finishes_a_restore_whose_worker_applied_it_before_receipt_commit() {
     let paths = paths(&dir);
     paths.prepare().unwrap();
     let backend = FakePlatform::default();
+    backend.0.lock().unwrap().preserved_restore_paths = vec![PathBuf::from("late-edit")];
     let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
     let mut agent = row(dir.path());
     agent.ownership = None;
@@ -2784,10 +2811,10 @@ fn restart_finishes_a_restore_whose_worker_applied_it_before_receipt_commit() {
             1,
             &[],
             &engine.store.checkpoint_registration(&agent.id),
-            |plan| {
+            |update| {
                 engine
                     .store
-                    .prepare_restore(&agent.id, Some(request_id), 1, plan)
+                    .journal_restore(&agent.id, Some(request_id), 1, update)
             },
         )
         .unwrap();
@@ -2800,7 +2827,7 @@ fn restart_finishes_a_restore_whose_worker_applied_it_before_receipt_commit() {
     for _ in 0..2 {
         assert_eq!(
             call(&mut engine, 1, "restore", params.clone()),
-            json!({"saved":2})
+            json!({"saved":2,"preserved":["late-edit"]})
         );
     }
     assert!(request(
@@ -2815,6 +2842,12 @@ fn restart_finishes_a_restore_whose_worker_applied_it_before_receipt_commit() {
     let events = engine.store.events(0).unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].1.reason.as_deref(), Some("checkpoint_restored"));
+    assert!(events[0]
+        .1
+        .diagnostic
+        .as_deref()
+        .unwrap()
+        .contains("late-edit"));
 }
 
 #[test]
@@ -2849,18 +2882,25 @@ fn restore_failure_keeps_autosnapshot_in_sqlite() {
     paths.prepare().unwrap();
     let backend = FakePlatform::default();
     backend.0.lock().unwrap().fail_restore = true;
-    let mut engine = Engine::new(backend, paths.clone()).unwrap();
+    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
     let mut agent = row(dir.path());
     agent.ownership = None;
     agent.state = AgentState::Done;
     engine.put(agent.clone(), None).unwrap();
     engine.store.snapshot(&agent.id, 1, &timestamp()).unwrap();
 
-    assert!(request(&mut engine, "restore", json!({"id": agent.id, "cp": 1})).is_err());
+    let params = json!({"id": agent.id, "cp": 1, "request_id": "before-journal"});
+    assert!(request(&mut engine, "restore", params.clone()).is_err());
     drop(engine);
     let reopened = Store::open(&paths.state.join("vivarium.sqlite3")).unwrap();
     assert!(reopened.has_snapshot(&agent.id, 2).unwrap());
     assert!(reopened.events(0).unwrap().is_empty());
+    drop(reopened);
+
+    backend.0.lock().unwrap().fail_restore = false;
+    let mut engine = Engine::new(backend, paths).unwrap();
+    assert_eq!(call(&mut engine, 1, "restore", params), json!({"saved": 2}));
+    assert!(!engine.store.has_snapshot(&agent.id, 3).unwrap());
 }
 
 pub(super) fn blocked_launch(

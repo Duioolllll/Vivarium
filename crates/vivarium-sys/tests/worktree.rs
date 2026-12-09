@@ -442,28 +442,33 @@ fn checkpoint_preserves_staged_and_untracked_files_and_restore_snapshots_first()
     assert_eq!(fs::read_to_string(root.join(".env")).unwrap(), "user env\n");
 }
 
-#[test]
-fn interrupted_restore_finishes_partial_checkout_and_consumes_staged_index_once() {
-    use vivarium_core::PlatformError;
-    use worktree::{CheckpointRegistration, RestorePlan};
+struct RestoreRegistration;
 
-    struct Registration;
-    impl CheckpointRegistration for Registration {
-        fn prepare(&self, minimum: u64, _: &str) -> Result<u64, PlatformError> {
-            Ok(minimum)
-        }
-
-        fn complete(&self, _: u64) -> Result<(), PlatformError> {
-            Ok(())
-        }
+impl worktree::CheckpointRegistration for RestoreRegistration {
+    fn prepare(&self, minimum: u64, _: &str) -> Result<u64, vivarium_core::PlatformError> {
+        Ok(minimum)
     }
 
+    fn complete(&self, _: u64) -> Result<(), vivarium_core::PlatformError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn interrupted_restore_finishes_partial_checkout_and_consumes_staged_index_once() {
     let repo = Repo::new();
     let agent = AgentId("interrupted".into());
     let path = worktree::create(&repo.0, &agent, &[]).unwrap();
     let tracked = path.join("tracked");
     let env = path.join(".env");
-    let listed = [".env".to_owned()];
+    let added = path.join("added");
+    let edited = path.join("edited");
+    let nested = path.join("nested");
+    let listed = [".env".to_owned(), "added".to_owned(), "nested".to_owned()];
+    fs::write(&added, "target added file").unwrap();
+    fs::write(&edited, "target tracked file").unwrap();
+    fs::write(&nested, "target file").unwrap();
+    git(&path, &["add", "edited"], None);
     fs::write(&tracked, "target index").unwrap();
     git(&path, &["add", "tracked"], None);
     fs::write(&tracked, "target working files").unwrap();
@@ -472,35 +477,88 @@ fn interrupted_restore_finishes_partial_checkout_and_consumes_staged_index_once(
     fs::write(&tracked, "before").unwrap();
     git(&path, &["add", "tracked"], None);
     fs::write(&env, "before env").unwrap();
+    fs::remove_file(&added).unwrap();
+    fs::write(&edited, "before edit").unwrap();
+    fs::remove_file(&nested).unwrap();
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("child"), "before child").unwrap();
 
-    let mut journal: Option<RestorePlan> = None;
+    let mut journal = None;
     let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        worktree::restore_registered(&path, &agent, 1, &listed, &Registration, |plan| {
+        worktree::restore_registered(&path, &agent, 1, &listed, &RestoreRegistration, |update| {
+            let worktree::RestoreUpdate::Prepared(plan) = update else {
+                panic!("checkout should be interrupted before it is recorded");
+            };
             journal = Some(plan.clone());
             fs::write(&tracked, "target working files").unwrap();
+            fs::write(&added, "late untracked file").unwrap();
+            fs::write(&edited, "late tracked edit").unwrap();
             panic!("crash after one working file was updated");
         })
         .unwrap();
     }));
     assert!(interrupted.is_err());
-    let journal = journal.unwrap();
+    let mut journal = journal.unwrap();
     assert_eq!(git(&path, &["show", ":tracked"], None), "before");
     assert_eq!(fs::read_to_string(&env).unwrap(), "before env");
 
-    worktree::recover_restore(&path, &agent, &journal).unwrap();
+    let gitdir = git(&path, &["rev-parse", "--absolute-git-dir"], None);
+    let stage = Path::new(&gitdir).join(format!("vivarium-restore-{}.index", journal.saved));
+    // Simulate a journal that survived while the staged index rename did not.
+    let staged_index = fs::read(&stage).unwrap();
+    fs::remove_file(&stage).unwrap();
+    assert!(
+        worktree::recover_restore(&path, &agent, 1, &journal, |_| panic!("stage is missing"))
+            .is_err()
+    );
+    assert_eq!(git(&path, &["show", ":tracked"], None), "before");
+    assert_eq!(fs::read_to_string(&env).unwrap(), "before env");
+    fs::write(&stage, staged_index).unwrap();
+
+    let mut recorded = None;
+    assert!(
+        worktree::recover_restore(&path, &agent, 1, &journal, |result| {
+            assert!(stage.is_file());
+            assert_eq!(git(&path, &["show", ":tracked"], None), "before");
+            assert_eq!(fs::read_to_string(&env).unwrap(), "target env");
+            recorded = Some(result.preserved.clone());
+            Err(vivarium_core::PlatformError::Other(
+                "interrupted after recording checkout".into(),
+            ))
+        })
+        .is_err()
+    );
+    journal.checkout_ready = recorded;
+    assert_eq!(
+        journal.checkout_ready.as_deref().unwrap(),
+        [PathBuf::from("added"), PathBuf::from("edited")]
+    );
+    assert!(stage.is_file());
+
+    assert_eq!(fs::read_to_string(&added).unwrap(), "late untracked file");
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "late tracked edit");
+    assert_eq!(fs::read_to_string(&nested).unwrap(), "target file");
     assert_eq!(
         fs::read_to_string(&tracked).unwrap(),
         "target working files"
     );
     assert_eq!(fs::read_to_string(&env).unwrap(), "target env");
+    // An editor may write the old contents after checkout has finished.
+    fs::write(&tracked, "before").unwrap();
+    let installed = worktree::recover_restore(&path, &agent, 1, &journal, |_| {
+        panic!("checkout is already recorded")
+    })
+    .unwrap();
+    assert!(!stage.exists());
     assert_eq!(git(&path, &["show", ":tracked"], None), "target index");
+    assert_eq!(fs::read_to_string(&tracked).unwrap(), "before");
 
-    fs::write(&tracked, "edit after index install").unwrap();
-    worktree::recover_restore(&path, &agent, &journal).unwrap();
-    assert_eq!(
-        fs::read_to_string(&tracked).unwrap(),
-        "edit after index install"
-    );
+    let replay = worktree::recover_restore(&path, &agent, 1, &journal, |_| {
+        panic!("checkout is already recorded")
+    })
+    .unwrap();
+    assert_eq!(fs::read_to_string(&tracked).unwrap(), "before");
+    assert_eq!(replay.preserved, installed.preserved);
     assert_eq!(
         git(
             &path,
@@ -511,6 +569,54 @@ fn interrupted_restore_finishes_partial_checkout_and_consumes_staged_index_once(
         .count(),
         2
     );
+}
+
+#[test]
+fn missing_restore_stage_cannot_succeed_on_index_content_match_alone() {
+    let repo = Repo::new();
+    let agent = AgentId("matching-index".into());
+    let path = worktree::create(&repo.0, &agent, &[]).unwrap();
+    let tracked = path.join("tracked");
+    fs::write(&tracked, "target working files").unwrap();
+    assert_eq!(worktree::snapshot(&path, &agent, &[]).unwrap(), 1);
+    fs::write(&tracked, "before").unwrap();
+    let mut journal = None;
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        worktree::restore_registered(&path, &agent, 1, &[], &RestoreRegistration, |update| {
+            let worktree::RestoreUpdate::Prepared(plan) = update else {
+                panic!("checkout should be interrupted before it is recorded");
+            };
+            journal = Some(plan.clone());
+            panic!("crash before updating the checkout");
+        })
+        .unwrap();
+    }));
+    assert!(interrupted.is_err());
+    let mut journal = journal.unwrap();
+    assert_eq!(
+        git(&path, &["write-tree"], None),
+        *journal.after_index.as_ref().unwrap()
+    );
+    let gitdir = git(&path, &["rev-parse", "--absolute-git-dir"], None);
+    fs::remove_file(Path::new(&gitdir).join(format!("vivarium-restore-{}.index", journal.saved)))
+        .unwrap();
+
+    assert!(worktree::recover_restore(&path, &agent, 1, &journal, |_| {
+        panic!("equal index contents do not prove that checkout ran")
+    })
+    .is_err());
+    assert_eq!(fs::read_to_string(&tracked).unwrap(), "before");
+
+    // A legacy journal with an equal index has to actually finish checkout.
+    journal.after_index = None;
+    worktree::recover_restore(&path, &agent, 1, &journal, |_| {
+        assert_eq!(
+            fs::read_to_string(&tracked).unwrap(),
+            "target working files"
+        );
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]

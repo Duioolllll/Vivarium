@@ -289,6 +289,10 @@ fn worktree_registered(root: &Path, path: &Path, branch: &str) -> Result<bool, P
 /// The daemon reserves a number and records the expected object before Git
 /// publishes the ref. Both callbacks run under the checkpoint lock.
 pub trait CheckpointRegistration {
+    fn reserved(&self) -> Result<Option<(u64, String)>, PlatformError> {
+        Ok(None)
+    }
+
     fn prepare(&self, minimum: u64, commit: &str) -> Result<u64, PlatformError>;
     fn complete(&self, number: u64) -> Result<(), PlatformError>;
 }
@@ -412,8 +416,9 @@ pub fn restore_with_registration(
         copy_untracked,
         &Unregistered,
         register,
-        None::<fn(&RestorePlan) -> Result<(), PlatformError>>,
+        None::<fn(RestoreUpdate<'_>) -> Result<(), PlatformError>>,
     )
+    .map(|result| result.saved)
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +426,20 @@ pub struct RestorePlan {
     pub saved: u64,
     pub before: String,
     pub after: String,
+    /// Recorded for journals with durable stage publication.
+    pub after_index: Option<String>,
+    /// The paths preserved by a finished, durable working-tree checkout.
+    pub checkout_ready: Option<Vec<PathBuf>>,
+}
+
+pub enum RestoreUpdate<'a> {
+    Prepared(&'a RestorePlan),
+    CheckoutReady(&'a RestoreOutcome),
+}
+
+pub struct RestoreOutcome {
+    pub saved: u64,
+    pub preserved: Vec<PathBuf>,
 }
 
 pub fn restore_registered(
@@ -429,8 +448,8 @@ pub fn restore_registered(
     target: u64,
     copy_untracked: &[String],
     registration: &dyn CheckpointRegistration,
-    prepare: impl FnOnce(&RestorePlan) -> Result<(), PlatformError>,
-) -> Result<u64, PlatformError> {
+    journal: impl FnMut(RestoreUpdate<'_>) -> Result<(), PlatformError>,
+) -> Result<RestoreOutcome, PlatformError> {
     restore_inner(
         worktree,
         agent,
@@ -438,7 +457,7 @@ pub fn restore_registered(
         copy_untracked,
         registration,
         |_| Ok(()),
-        Some(prepare),
+        Some(journal),
     )
 }
 
@@ -449,21 +468,32 @@ fn restore_inner(
     copy_untracked: &[String],
     registration: &dyn CheckpointRegistration,
     register: impl FnOnce(u64) -> Result<(), PlatformError>,
-    prepare: Option<impl FnOnce(&RestorePlan) -> Result<(), PlatformError>>,
-) -> Result<u64, PlatformError> {
+    journal: Option<impl FnMut(RestoreUpdate<'_>) -> Result<(), PlatformError>>,
+) -> Result<RestoreOutcome, PlatformError> {
     let worktree = Managed::open(worktree, agent)?;
     let held_index = IndexLock::take(&worktree)?;
-    let reference = format!("{}{target}", ref_prefix(agent));
-    let commit = text(git(&worktree.path).args([
-        "rev-parse",
-        "--verify",
-        &format!("{reference}^{{commit}}"),
-    ]))?;
-    let target_tree =
-        text(git(&worktree.path).args(["rev-parse", "--verify", &format!("{commit}^{{tree}}")]))?;
-    let target_index =
-        text(git(&worktree.path).args(["rev-parse", "--verify", &format!("{commit}^2^{{tree}}")]))?;
-    let prior = save(&worktree, agent, copy_untracked, &held_index, registration)?;
+    let (target_tree, target_index) = checkpoint_trees(&worktree.path, agent, target)?;
+    let reserved = registration.reserved()?;
+    let prior = if let Some((number, commit)) = &reserved {
+        let tree = text(git(&worktree.path).args([
+            "rev-parse",
+            "--verify",
+            &format!("{commit}^{{tree}}"),
+        ]))?;
+        let refs = checkpoint_refs(&worktree.path, agent)?;
+        match refs.get(number) {
+            Some(oid) if oid == commit => {}
+            Some(_) => return Err(other("reserved checkpoint ref has changed")),
+            None => publish_checkpoint(&worktree.path, agent, &held_index, *number, commit)?,
+        }
+        registration.complete(*number)?;
+        Checkpoint {
+            number: *number,
+            tree,
+        }
+    } else {
+        save(&worktree, agent, copy_untracked, &held_index, registration)?
+    };
     register(prior.number)?;
     let scratch = Scratch::new(&worktree.gitdir)?;
     let stage = scratch.0.join("staged");
@@ -473,40 +503,51 @@ fn restore_inner(
     sync_path(&stage)?;
 
     let update = scratch.0.join("update");
-    checked_worktree(index_git(&worktree.path, &update).args(["read-tree", &prior.tree]))?;
-    protect_untracked(&worktree.path, &update, &prior.tree, &target_tree, false)?;
-    checked_worktree(index_git(&worktree.path, &update).args(["update-index", "--refresh"]))?;
-    checked_worktree(index_git(&worktree.path, &update).args([
-        "read-tree",
-        "-n",
-        "-m",
-        "-u",
-        &prior.tree,
-        &target_tree,
-    ]))?;
-    let journaled = prepare.is_some();
+    if reserved.is_none() {
+        checked_worktree(index_git(&worktree.path, &update).args(["read-tree", &prior.tree]))?;
+        protect_untracked(&worktree.path, &update, &prior.tree, &target_tree)?;
+        checked_worktree(index_git(&worktree.path, &update).args(["update-index", "--refresh"]))?;
+        checked_worktree(index_git(&worktree.path, &update).args([
+            "read-tree",
+            "-n",
+            "-m",
+            "-u",
+            &prior.tree,
+            &target_tree,
+        ]))?;
+    }
     let plan = RestorePlan {
         saved: prior.number,
         before: prior.tree,
         after: target_tree,
+        after_index: Some(target_index),
+        checkout_ready: None,
     };
-    let stage = if let Some(prepare) = prepare {
+    if let Some(mut journal) = journal {
         let durable = worktree.restore_stage(plan.saved);
         fs::rename(&stage, &durable).map_err(|err| io_error(&durable, err))?;
-        if let Err(err) = prepare(&plan) {
-            let _ = fs::remove_file(&durable);
-            return Err(err);
-        }
-        durable
-    } else {
-        stage
-    };
+        sync_path(&worktree.gitdir)?;
+        journal(RestoreUpdate::Prepared(&plan))?;
+        let result = RestoreOutcome {
+            saved: plan.saved,
+            preserved: finish_checkout(&worktree, &held_index, &scratch, &plan)?,
+        };
+        journal(RestoreUpdate::CheckoutReady(&result))?;
+        held_index.install(&worktree, &durable)?;
+        sync_path(&worktree.gitdir)?;
+        held_index.release()?;
+        return Ok(result);
+    }
 
-    update_worktree(&worktree, &held_index, &update, &plan, "-m")?;
+    update_worktree(
+        &worktree,
+        &held_index,
+        &update,
+        &plan.before,
+        &plan.after,
+        plan.saved,
+    )?;
     if let Err(err) = held_index.install(&worktree, &stage) {
-        if journaled {
-            return Err(err);
-        }
         let rollback = checked_worktree(index_git(&worktree.path, &update).args([
             "read-tree",
             "-m",
@@ -520,52 +561,364 @@ fn restore_inner(
         });
     }
     held_index.release()?;
-    Ok(prior.number)
+    Ok(RestoreOutcome {
+        saved: plan.saved,
+        preserved: Vec::new(),
+    })
 }
 
-/// Finish a journaled restore. The staged index is consumed by the atomic
-/// install after Git finishes updating the working files.
+/// Finish a journaled restore, tolerating a partially applied checkout.
 pub fn recover_restore(
     worktree: &Path,
     agent: &AgentId,
+    target: u64,
     plan: &RestorePlan,
-) -> Result<(), PlatformError> {
+    checkout_ready: impl FnOnce(&RestoreOutcome) -> Result<(), PlatformError>,
+) -> Result<RestoreOutcome, PlatformError> {
     let worktree = Managed::open(worktree, agent)?;
     let held_index = IndexLock::take(&worktree)?;
     let stage = worktree.restore_stage(plan.saved);
-    match fs::symlink_metadata(&stage) {
-        Ok(meta) if meta.is_file() => {}
+    let has_stage = match fs::symlink_metadata(&stage) {
+        Ok(meta) if meta.is_file() => true,
         Ok(_) => return Err(other("expected a staged restore index")),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return held_index.release(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(io_error(&stage, err)),
+    };
+    if has_stage && plan.checkout_ready.is_none() && plan.after_index.is_none() {
+        sync_path(&stage)?;
+        sync_path(&worktree.gitdir)?;
     }
-    let scratch = Scratch::new(&worktree.gitdir)?;
-    let update = scratch.0.join("update");
-    checked_worktree(index_git(&worktree.path, &update).args(["read-tree", &plan.before]))?;
-    protect_untracked(&worktree.path, &update, &plan.before, &plan.after, true)?;
-    // Two-tree reset tolerates files Git already replaced before the crash.
-    update_worktree(&worktree, &held_index, &update, plan, "--reset")?;
-    held_index.install(&worktree, &stage)?;
-    held_index.release()
+    let result = if let Some(preserved) = &plan.checkout_ready {
+        // The journal records that checkout and stage publication were synced.
+        // Only the atomic index install consumes the published stage.
+        RestoreOutcome {
+            saved: plan.saved,
+            preserved: preserved.clone(),
+        }
+    } else {
+        if !has_stage {
+            if plan.after_index.is_some() {
+                return Err(other(
+                    "staged restore index is missing before checkout was recorded",
+                ));
+            }
+            // Legacy journals did not sync stage publication. A matching index
+            // lets us safely finish the checkout, even when the stage was lost.
+            verify_legacy_restore_index(&worktree, agent, target, plan)?;
+        }
+        let scratch = Scratch::new(&worktree.gitdir)?;
+        let result = RestoreOutcome {
+            saved: plan.saved,
+            preserved: finish_checkout(&worktree, &held_index, &scratch, plan)?,
+        };
+        checkout_ready(&result)?;
+        result
+    };
+    if has_stage {
+        held_index.install(&worktree, &stage)?;
+    }
+    sync_path(&worktree.gitdir)?;
+    held_index.release()?;
+    Ok(result)
+}
+
+fn verify_legacy_restore_index(
+    worktree: &Managed,
+    agent: &AgentId,
+    target: u64,
+    plan: &RestorePlan,
+) -> Result<(), PlatformError> {
+    let (tree, staged_tree) = checkpoint_trees(&worktree.path, agent, target)?;
+    if tree != plan.after {
+        return Err(other("restore checkpoint no longer matches the journal"));
+    }
+    require_checkout_index(worktree)?;
+    if !run_bounded(
+        git(&worktree.path).env("GIT_OPTIONAL_LOCKS", "0").args([
+            "diff-index",
+            "--cached",
+            "--quiet",
+            "--ignore-submodules=none",
+            &staged_tree,
+            "--",
+        ]),
+        GIT_WORKTREE_TIMEOUT,
+    )?
+    .status
+    .success()
+    {
+        return Err(other(
+            "staged restore index is missing and the installed index does not match the checkpoint",
+        ));
+    }
+    sync_path(&worktree.gitdir.join("index"))?;
+    sync_path(&worktree.gitdir)
+}
+
+fn checkpoint_trees(
+    path: &Path,
+    agent: &AgentId,
+    target: u64,
+) -> Result<(String, String), PlatformError> {
+    let reference = format!("{}{target}", ref_prefix(agent));
+    let commit =
+        text(git(path).args(["rev-parse", "--verify", &format!("{reference}^{{commit}}")]))?;
+    let tree = text(git(path).args(["rev-parse", "--verify", &format!("{commit}^{{tree}}")]))?;
+    let index = text(git(path).args(["rev-parse", "--verify", &format!("{commit}^2^{{tree}}")]))?;
+    Ok((tree, index))
+}
+
+struct CheckoutTree {
+    entries: BTreeMap<PathBuf, Vec<u8>>,
+    dirty: BTreeSet<PathBuf>,
+}
+
+impl CheckoutTree {
+    fn inspect(path: &Path, index: &Path, tree: &str) -> Result<Self, PlatformError> {
+        let output = checked_worktree(git(path).args(["ls-tree", "-r", "-z", tree]))?;
+        let entries = nul_fields(&output.stdout)
+            .map(|entry| {
+                let name = entry
+                    .splitn(2, |byte| *byte == b'\t')
+                    .nth(1)
+                    .ok_or_else(|| other("invalid git tree entry"))?;
+                Ok((PathBuf::from(OsStr::from_bytes(name)), entry.to_vec()))
+            })
+            .collect::<Result<_, PlatformError>>()?;
+        let mut command = index_git(path, index);
+        command.args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.sparseCheckout=false",
+        ]);
+        checked_worktree(command.args(["read-tree", tree]))?;
+        // Refresh a fresh index to compare contents using Git's filters and
+        // mode rules. Status 1 denotes entries that need an update.
+        let refresh = run_bounded(
+            index_git(path, index).args([
+                "-c",
+                "core.fsmonitor=false",
+                "update-index",
+                "--refresh",
+            ]),
+            GIT_WORKTREE_TIMEOUT,
+        )?;
+        if !matches!(refresh.status.code(), Some(0 | 1)) {
+            return Err(other(format!(
+                "cannot refresh restore comparison: {}",
+                String::from_utf8_lossy(&refresh.stderr)
+            )));
+        }
+        let output = checked_worktree(index_git(path, index).args([
+            "-c",
+            "core.fsmonitor=false",
+            "diff-files",
+            "--name-only",
+            "--ignore-submodules=dirty",
+            "-z",
+        ]))?;
+        let dirty = nul_fields(&output.stdout)
+            .map(|name| PathBuf::from(OsStr::from_bytes(name)))
+            .collect();
+        Ok(Self { entries, dirty })
+    }
+
+    fn matches(&self, file: &Path, kind: CheckoutKind, directory_side: bool) -> bool {
+        match (kind, self.entries.get(file)) {
+            (CheckoutKind::Missing, None) => true,
+            (CheckoutKind::Directory, None) => directory_side,
+            (CheckoutKind::Directory, Some(entry)) if entry.starts_with(b"160000 ") => {
+                !self.dirty.contains(file)
+            }
+            (CheckoutKind::File, Some(_)) => !self.dirty.contains(file),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckoutKind {
+    Missing,
+    Directory,
+    File,
+    Blocked,
+}
+
+fn checkout_kind(path: &Path, file: &Path, group: &Path) -> Result<CheckoutKind, PlatformError> {
+    let mut components = file
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect::<Vec<_>>();
+    while let Some(component) = components.pop() {
+        let full = path.join(component);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if component == file && meta.is_dir() => return Ok(CheckoutKind::Directory),
+            Ok(meta) if component == file && (meta.is_file() || meta.is_symlink()) => {
+                return Ok(CheckoutKind::File);
+            }
+            Ok(meta) if meta.is_dir() => {}
+            // A file or symlink at a changed ancestor can also be the
+            // before or after side of a file/directory transition.
+            Ok(_) if component == group && component != file => return Ok(CheckoutKind::Missing),
+            Ok(_) => return Ok(CheckoutKind::Blocked),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(CheckoutKind::Missing),
+            Err(err) => return Err(io_error(&full, err)),
+        }
+    }
+    Ok(CheckoutKind::Blocked)
+}
+
+fn finish_checkout(
+    worktree: &Managed,
+    lock: &IndexLock,
+    scratch: &Scratch,
+    plan: &RestorePlan,
+) -> Result<Vec<PathBuf>, PlatformError> {
+    let path = &worktree.path;
+    let before_index = scratch.0.join("before");
+    let before = CheckoutTree::inspect(path, &before_index, &plan.before)?;
+    let after = CheckoutTree::inspect(path, &scratch.0.join("after"), &plan.after)?;
+    let affected: BTreeSet<&Path> = before
+        .entries
+        .keys()
+        .chain(after.entries.keys())
+        .map(PathBuf::as_path)
+        .filter(|file| before.entries.get(*file) != after.entries.get(*file))
+        .collect();
+    let mut groups: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
+    for file in &affected {
+        let group = file
+            .ancestors()
+            .filter(|path| affected.contains(path))
+            .last()
+            .unwrap_or(file);
+        groups.entry(group).or_default().push(file);
+    }
+
+    let mut preserved = Vec::new();
+    let mut updates = Vec::new();
+    let mut durable_paths = Vec::new();
+    for (group, files) in groups {
+        let directory_transition = files.len() > 1;
+        let mut change = Vec::new();
+        let mut conflicts = Vec::new();
+        for &file in &files {
+            let kind = checkout_kind(path, file, group)?;
+            let directory_side = file == group && directory_transition;
+            if after.matches(file, kind, directory_side) {
+                continue;
+            }
+            if !before.matches(file, kind, directory_side) {
+                conflicts.push(file.to_path_buf());
+                continue;
+            }
+            if kind == CheckoutKind::Directory && directory_side {
+                let untracked = checked_worktree(
+                    index_git(path, &before_index)
+                        .args(["--literal-pathspecs", "ls-files", "--others", "-z", "--"])
+                        .arg(file),
+                )?;
+                conflicts.extend(
+                    nul_fields(&untracked.stdout)
+                        .map(|name| PathBuf::from(OsStr::from_bytes(name))),
+                );
+            }
+            change.push(file);
+        }
+        if conflicts.is_empty() {
+            updates.extend(change);
+            durable_paths.extend(files);
+        } else {
+            preserved.extend(conflicts);
+        }
+    }
+
+    if !updates.is_empty() {
+        // Use a normal two-tree merge over just the safe paths. Git rechecks
+        // those paths before writing, including untracked checkout collisions.
+        let index = scratch.0.join("checkout");
+        let old = checkout_tree(path, &index, &before, &updates)?;
+        let new = checkout_tree(path, &scratch.0.join("target"), &after, &updates)?;
+        checked_worktree(index_git(path, &index).args(["update-index", "--refresh"]))?;
+        update_worktree(worktree, lock, &index, &old, &new, plan.saved)?;
+    }
+    sync_checkout(path, &durable_paths)?;
+    Ok(preserved)
+}
+
+fn sync_checkout(root: &Path, paths: &[&Path]) -> Result<(), PlatformError> {
+    let paths: BTreeSet<_> = paths.iter().flat_map(|path| path.ancestors()).collect();
+    let mut dirs = BTreeSet::new();
+    for path in paths {
+        if path.parent().is_some_and(|parent| !dirs.contains(parent)) {
+            continue;
+        }
+        let full = root.join(path);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.is_dir() => {
+                dirs.insert(path);
+            }
+            Ok(meta) if meta.is_file() => {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&full)
+                    .and_then(|file| file.sync_all())
+                    .map_err(|err| io_error(&full, err))?;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io_error(&full, err)),
+        }
+    }
+    for dir in dirs.into_iter().rev() {
+        let full = root.join(dir);
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&full)
+            .and_then(|file| file.sync_all())
+            .map_err(|err| io_error(&full, err))?;
+    }
+    Ok(())
+}
+
+fn checkout_tree(
+    path: &Path,
+    index: &Path,
+    tree: &CheckoutTree,
+    files: &[&Path],
+) -> Result<String, PlatformError> {
+    checked_worktree(index_git(path, index).args(["read-tree", "--empty"]))?;
+    let input: Vec<_> = files
+        .iter()
+        .filter_map(|file| tree.entries.get(*file))
+        .flat_map(|entry| entry.iter().copied().chain([0]))
+        .collect();
+    checked_input(
+        index_git(path, index).args(["update-index", "-z", "--index-info"]),
+        GIT_WORKTREE_TIMEOUT,
+        &input,
+    )?;
+    git_text(checked_worktree(index_git(path, index).arg("write-tree"))?)
 }
 
 fn update_worktree(
     worktree: &Managed,
     lock: &IndexLock,
     update: &Path,
-    plan: &RestorePlan,
-    mode: &str,
+    before: &str,
+    after: &str,
+    saved: u64,
 ) -> Result<(), PlatformError> {
     let mut command = index_git(&worktree.path, update);
     hold_checkpoint_lock(&mut command, &lock.checkpoints);
-    checked_worktree(command.args(["read-tree", mode, "-u", &plan.before, &plan.after])).map_err(
-        |err| {
-            other(format!(
-                "{err}; pre-restore checkpoint cp-{} is retained",
-                plan.saved
-            ))
-        },
-    )?;
+    checked_worktree(command.args(["read-tree", "-m", "-u", before, after])).map_err(|err| {
+        other(format!(
+            "{err}; pre-restore checkpoint cp-{saved} is retained"
+        ))
+    })?;
     Ok(())
 }
 
@@ -574,7 +927,6 @@ fn protect_untracked(
     index: &Path,
     current: &str,
     target: &str,
-    recovering: bool,
 ) -> Result<(), PlatformError> {
     let output = checked_worktree(git(path).args([
         "diff-tree",
@@ -588,13 +940,7 @@ fn protect_untracked(
     ]))?;
     let current =
         checked_worktree(git(path).args(["ls-tree", "-r", "--name-only", "-z", current]))?;
-    let mut tracked: BTreeSet<_> = nul_fields(&current.stdout).collect();
-    let restored;
-    if recovering {
-        restored =
-            checked_worktree(git(path).args(["ls-tree", "-r", "--name-only", "-z", target]))?;
-        tracked.extend(nul_fields(&restored.stdout));
-    }
+    let tracked: BTreeSet<_> = nul_fields(&current.stdout).collect();
     for file in nul_fields(&output.stdout) {
         let relative = Path::new(OsStr::from_bytes(file));
         // Walk top-down so an untracked symlink cannot redirect the lookup.
@@ -1009,12 +1355,23 @@ fn save(
         .checked_add(1)
         .ok_or_else(|| other("checkpoint number overflow"))?;
     let number = registration.prepare(minimum, &commit)?;
-    let reference = format!("{prefix}{number}");
-    let mut cmd = git(path);
-    hold_checkpoint_lock(&mut cmd, &index_lock.checkpoints);
-    checked_worktree(cmd.args(["update-ref", "--no-deref", &reference, &commit, ""]))?;
+    publish_checkpoint(path, agent, index_lock, number, &commit)?;
     registration.complete(number)?;
     Ok(Checkpoint { number, tree })
+}
+
+fn publish_checkpoint(
+    path: &Path,
+    agent: &AgentId,
+    index_lock: &IndexLock,
+    number: u64,
+    commit: &str,
+) -> Result<(), PlatformError> {
+    let reference = format!("{}{number}", ref_prefix(agent));
+    let mut cmd = git(path);
+    hold_checkpoint_lock(&mut cmd, &index_lock.checkpoints);
+    checked_worktree(cmd.args(["update-ref", "--no-deref", &reference, commit, ""]))?;
+    Ok(())
 }
 
 fn commit_tree(

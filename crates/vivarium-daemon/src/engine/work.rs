@@ -136,7 +136,7 @@ pub(super) enum Outcome {
     Launch(Result<()>, Option<OwnershipRecord>, Ownership),
     Stop(Result<Option<EndUsage>>),
     Evict(Result<u64>),
-    Restore(Result<u64>),
+    Restore(Result<RestoreOutcome>),
     Monitor(Monitor),
     Pressure(Vec<(Action, Result<()>)>),
 }
@@ -1290,16 +1290,26 @@ impl<B: Backend> Engine<B> {
     ) -> Result<()> {
         let agent = self.get(id)?;
         if let Some(request_id) = &request_id {
-            let result = self
-                .store
-                .restore_result(id, request_id)?
-                .or_else(|| agent.restore_requests.get(request_id).copied());
-            if let Some((requested, saved)) = result {
+            let result = self.store.restore_result(id, request_id)?.or_else(|| {
+                agent
+                    .restore_requests
+                    .get(request_id)
+                    .map(|&(requested, saved)| {
+                        (
+                            requested,
+                            RestoreOutcome {
+                                saved,
+                                preserved: Vec::new(),
+                            },
+                        )
+                    })
+            });
+            if let Some((requested, result)) = result {
                 anyhow::ensure!(
                     cp == requested,
                     "request ID already used for a different checkpoint"
                 );
-                let _ = reply.send(Ok(Reply::Value(json!({"saved": saved}))));
+                let _ = reply.send(Ok(restore_response(&result)));
                 return Ok(());
             }
             if let Some(flight) = self.flights.get_mut(id) {
@@ -1344,20 +1354,25 @@ impl<B: Backend> Engine<B> {
                     &worktree,
                     agent.worktree_setup_required,
                 )?;
+                let store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
                 if let Some(pending) = pending {
-                    backend.recover_restore(&worktree, &target, &pending.plan)?;
-                    return Ok(pending.plan.saved);
+                    return backend.recover_restore(
+                        &worktree,
+                        &target,
+                        cp,
+                        &pending.plan,
+                        |result| store.record_restore_checkout(&target, result),
+                    );
                 }
                 let config = load_config(&paths.config, Some(&agent.repo))?;
-                let store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
                 backend
                     .restore(
                         &worktree,
                         &target,
                         cp,
                         &config.worktree.copy_untracked,
-                        &store.checkpoint_registration(&target),
-                        |plan| store.prepare_restore(&target, operation.as_deref(), cp, plan),
+                        &store.restore_registration(&target, operation.as_deref(), cp),
+                        |update| store.journal_restore(&target, operation.as_deref(), cp, update),
                     )
                     .context("failed to restore the checkpoint")
             })())
@@ -1463,7 +1478,7 @@ impl<B: Backend> Engine<B> {
         }
         for reply in flight.replies {
             let response = match &result {
-                Ok(Some(saved)) => Ok(Reply::Value(json!({"saved": saved}))),
+                Ok(Some(result)) => Ok(restore_response(result)),
                 Ok(None) => self.agent_response(id),
                 Err(err) => Err(work_error(err)),
             };
@@ -1488,7 +1503,7 @@ impl<B: Backend> Engine<B> {
         id: &AgentId,
         flight: &mut Flight,
         outcome: Outcome,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<RestoreOutcome>> {
         let current = self.get(id)?;
         let durable = self.store.agent(id)?;
         anyhow::ensure!(
@@ -1658,8 +1673,8 @@ impl<B: Backend> Engine<B> {
                 }
             }
             Outcome::Restore(result) => {
-                let saved = result?;
-                self.record_restore(agent.clone(), saved)?;
+                let result = result?;
+                self.record_restore(agent.clone(), &result)?;
                 if agent.state.treatment().requires_admission
                     && self.admission.queue_position(id).is_none()
                 {
@@ -1668,11 +1683,26 @@ impl<B: Backend> Engine<B> {
                         AdmissionSample::UNAVAILABLE,
                     )?;
                 }
-                return Ok(Some(saved));
+                return Ok(Some(result));
             }
         }
         Ok(None)
     }
+}
+
+fn restore_response(result: &RestoreOutcome) -> Reply {
+    let mut response = json!({"saved": result.saved});
+    if !result.preserved.is_empty() {
+        response["preserved"] = json!(result
+            .preserved
+            .iter()
+            .map(|path| {
+                path.to_str()
+                    .map_or_else(|| format!("{path:?}"), str::to_owned)
+            })
+            .collect::<Vec<_>>());
+    }
+    Reply::Value(response)
 }
 
 fn log_eviction_manifest(record: &OwnershipRecord) {

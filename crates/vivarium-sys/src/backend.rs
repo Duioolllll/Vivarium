@@ -10,13 +10,15 @@
 //! Unavailable readings are `Metric::Unavailable`, never 0 and never
 //! "unlimited" guessed from a missing file (§2.11).
 
+pub mod adapter;
+
 use std::path::PathBuf;
 
 use vivarium_core::admission::MemoryControl;
 use vivarium_core::runtime_model::{CapabilityStatus, PlatformCapabilities};
 use vivarium_core::{AgentId, Capabilities, HostMemory, MemoryEvents, Metric, PlatformError, Psi};
 
-use crate::platform::LinuxPlatform;
+use crate::platform::LinuxBackend;
 
 /// Opaque resource-domain identity. On Linux this is the cgroup path
 /// relative to the cgroup2 mount, with a leading `/`
@@ -468,7 +470,7 @@ fn signal_of(sig: ProcessSignal) -> i32 {
     }
 }
 
-impl ResourceDomainBackend for LinuxPlatform {
+impl ResourceDomainBackend for LinuxBackend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             core: self.core_capabilities(),
@@ -621,7 +623,7 @@ impl ResourceDomainBackend for LinuxPlatform {
     }
 }
 
-impl ProcessCatalog for LinuxPlatform {
+impl ProcessCatalog for LinuxBackend {
     fn boot_id(&self) -> Result<String, PlatformError> {
         ownership::boot_id()
     }
@@ -683,7 +685,7 @@ impl ProcessCatalog for LinuxPlatform {
     }
 }
 
-impl PlacementProber for LinuxPlatform {
+impl PlacementProber for LinuxBackend {
     fn probe(&self, ctx: &PlacementContext) -> Result<PlacementPlan, Vec<Diagnostic>> {
         let diag = |code: &str| vec![Diagnostic { code: code.to_owned() }];
         // The v0.1 Linux backend has no Nested placement: creating the
@@ -751,7 +753,7 @@ impl PlacementProber for LinuxPlatform {
     }
 }
 
-impl TerminalBackend for LinuxPlatform {
+impl TerminalBackend for LinuxBackend {
     fn create_session(
         &self,
         req: &CreateTerminalRequest,
@@ -797,18 +799,15 @@ impl TerminalBackend for LinuxPlatform {
 
     fn destroy_session(&self, session: &TerminalSessionId) -> Result<(), PlatformError> {
         let (dir, slot) = self.find_slot_by_session(&session.0)?;
-        let _ = crate::run_bounded(
-            tmux::command(&dir)
-                .args(["kill-session", "-t", &session.0])
-                .as_mut(),
-            crate::TMUX_TIMEOUT,
-        );
+        let mut command = tmux::command(&dir);
+        command.args(["kill-session", "-t", &session.0]);
+        let _ = crate::run_bounded(&mut command, crate::TMUX_TIMEOUT);
         let _ = slot;
         Ok(())
     }
 }
 
-impl LaunchBackend for LinuxPlatform {
+impl LaunchBackend for LinuxBackend {
     fn spawn(&self, req: &SpawnRequest) -> Result<LaunchedWorkload, PlatformError> {
         match req.kind {
             LaunchKind::Terminal => {
@@ -905,7 +904,7 @@ impl LaunchBackend for LinuxPlatform {
     }
 }
 
-impl PlatformBackend for LinuxPlatform {
+impl PlatformBackend for LinuxBackend {
     fn resources(&self) -> &dyn ResourceDomainBackend {
         self
     }

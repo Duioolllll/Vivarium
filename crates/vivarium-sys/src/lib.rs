@@ -9,8 +9,12 @@ pub mod supervise;
 pub mod tmux;
 pub mod worktree;
 
-pub use platform::LinuxPlatform;
+pub use backend::adapter::CorePlatformAdapter;
+pub use platform::LinuxBackend;
 pub use tmux::pane_entrypoint;
+
+/// v0.1 surface name for the Linux backend behind the core adapter.
+pub type LinuxPlatform = CorePlatformAdapter<LinuxBackend>;
 
 mod platform;
 

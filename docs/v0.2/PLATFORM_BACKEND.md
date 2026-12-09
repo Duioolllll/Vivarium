@@ -333,7 +333,7 @@ v0.3에서 추가되는 것은 sys 안의 `backend/macos_*.rs`와 진입점 선�
 
 | trait 메서드 | macOS 구현 | 상태 |
 |---|---|---|
-| `create_domain` / `apply_limits` | process group + `setrlimit(RLIMIT_AS)` 최선 노력(best-effort). 커널 강제 한도는 없음. | 근사. admission이 1차 방어, 한도는 사후 감지. |
+| `create_domain` / `apply_limits` | process group만. macOS 커널은 `RLIMIT_AS`/`RLIMIT_RSS`를 메모리 한도로 강제하지 않으므로(UNCONFIRMED 항목이 아니라 한도 수단으로 쓰지 않음) 메모리 한도는 `unsupported`로 보고. | 미가용. admission이 유일한 방어, 초과는 사후 감지만. |
 | `usage.memory_current` | `libproc`/`proc_pidinfo`의 RSS 합 | 근사(`approximate`). §2.10 규칙대로 근사값은 admission의 U로 쓰지 않는다(U=0). |
 | `admission_snapshot` | 호스트 도메인만(A = `host_statistics` 기반 가용치). cgroup 도메인 없음 | 부분. Nested 도메인 트리는 미지원. |
 | `pressure` (호스트) | PSI 없음. `Metric::Unavailable` (0으로 대체 금지) | 미가용. |

@@ -134,7 +134,7 @@ T3에는 플러그인 메커니즘이 없으므로 Tier B는 **T3 fork의 통합
 
 | ID | 내용 | 영향 |
 |---|---|---|
-| SP-3 | 위임 scope 안에서 payload가 `cgroup.subtree_control`을 켜고 하위 cgroup을 만들 수 있는지, systemd가 되돌리지 않는지 (관찰한 T3 scope의 `subtree_control`은 비어 있었음). 실행 중인 T3 scope가 아니라 **직접 만든 테스트용 위임 scope**로 실측 | **통과 (2026-12-10, L3)**: 컨트롤러 활성화·한도·부모 한도 우선·leaf kill·속성 변경 뒤 유지·하네스 stop 시 정리 모두 확인. 단 `OOMPolicy=stop`이면 leaf OOM이 scope 전체를 멈춤 → Nested 한도는 기본 `memory.high` (D77) |
+| SP-3 | 위임 scope 안에서 payload가 `cgroup.subtree_control`을 켜고 하위 cgroup을 만들 수 있는지, systemd가 되돌리지 않는지 (관찰한 T3 scope의 `subtree_control`은 비어 있었음). 실행 중인 T3 scope가 아니라 **직접 만든 테스트용 위임 scope**로 실측 | **통과 (2026-12-10, L3, L5)**. T3의 `OOMPolicy`는 provider마다 다름(L4: claude=stop, opencode=continue) → 실행마다 probe: 컨트롤러 활성화·한도·부모 한도 우선·leaf kill·속성 변경 뒤 유지·하네스 stop 시 정리 모두 확인. 단 `OOMPolicy=stop`이면 leaf OOM이 scope 전체를 멈춤 → Nested 한도는 기본 `memory.high` (D77) |
 | SP-5 | 드라이버별 `T3CODE_THREAD_ID` 존재, 공유 서버의 최초 실행 cwd, 드라이버별 probe argv 목록 | 세션 매핑과 probe 통과 규칙 |
 | SP-6 | Orca 플러그인 워커의 소켓 접근 | Orca GUI 범위 |
 | — | `systemd-run --user --scope`가 같은 PID로 exec하는지 | **확인됨** (LOCAL 2026-12-09: `bash` PID 33949 → scope 안 `sh` PID 33949, cgroup `app.slice/vivarium-sp0c-33949.scope`) |

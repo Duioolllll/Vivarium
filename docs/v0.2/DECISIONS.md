@@ -58,6 +58,8 @@
 | L1 | LOCAL 2026-12-09 | `systemd-run --user --scope`는 같은 PID로 명령을 실행 (PID 33949 유지, `app.slice/vivarium-sp0c-33949.scope`) → InPlaceExec Standalone 가능 |
 | L3 | LOCAL 2026-12-10 SP-3 (`.vivarium/evidence/v0.2-sp3/`) | 직접 만든 위임 scope(`Delegate=yes`, 부모 slice `MemoryMax=400M`·swap 0)에서 payload가 내부 프로세스일 때 `subtree_control` 쓰기는 EBUSY, 자기를 `vivarium/supervisor` leaf로 옮긴 뒤 `+cpu +memory +pids` 활성화·`memory.max`·`memory.swap.max`·`cpu.max` 쓰기 성공. 워크로드 OOM은 leaf 안에서, leaf 한도를 풀어도 부모 slice 한도가 이김(우회 불가). `workload/cgroup.kill`은 supervisor를 살림. 하네스 쪽 `set-property`(CPUWeight·MemoryHigh) 뒤에도 위임 하위 트리 설정 유지. 하네스가 scope를 멈추면 중첩 `vivarium/`까지 제거. `OOMPolicy=stop`이면 leaf OOM이 scope 전체 종료 → D77 |
 | L2 | LOCAL 2026-12-09 | 현재 T3 scope: `cgroup.type=domain`, `controllers=cpu memory pids`, `subtree_control` 비어 있음, `Delegate=yes`, 소유자 본인 UID, xattr 보이지 않음 → D63, SP-3(컨트롤러 활성화 실측) |
+| L4 | LOCAL 2026-12-10 (`systemctl --user show -p OOMPolicy`, 읽기만) | 실행 중 T3 scope의 `OOMPolicy`가 provider마다 다름: `t3code-claude-*.scope` = `stop`, `t3code-opencode-*.scope` = `continue` (user manager `DefaultOOMPolicy=stop`). → OOMPolicy를 하네스 단위로 가정하지 않고 **실행마다 호스트 unit에서 읽는다** (D77 probe `host_oom_policy`) |
+| L5 | LOCAL 2026-12-10 SP-5 (`.vivarium/evidence/v0.2-sp5/`) | probe가 6개 경우를 기대 코드로 판정: 유한 조상 없음 → Standalone, 300M slice 아래 → `parent_limit_escape`, 위임 scope 유일 프로세스 → Nested(도메인 [slice, host]), `Delegate=no` → `not_delegated`, 두 프로세스 → `not_sole_process`, threaded → `threaded_cgroup`. 도메인 회계 12개 검사가 cgroup 실측과 일치, 조상·자손 예약 `accounting_overlap` 표시. scope 안 호출자는 Nested가 아니면 거절(Standalone으로 빼내지 않음, D61) |
 
 ## 사용자 결정 (2026-12-10 승인)
 

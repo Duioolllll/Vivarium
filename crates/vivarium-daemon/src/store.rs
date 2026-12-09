@@ -924,6 +924,7 @@ impl Store {
 
     pub fn record_restore_checkout(&self, agent: &AgentId, result: &RestoreOutcome) -> Result<()> {
         // Git paths can contain arbitrary non-NUL bytes. Preserve them across a restart.
+        // Recovery can add staged paths to a previously recorded checkout.
         let paths: Vec<_> = result
             .preserved
             .iter()
@@ -931,7 +932,7 @@ impl Store {
             .collect();
         let changed = self.0.execute(
             "UPDATE restore_operations SET preserved = ?3
-             WHERE agent = ?1 AND saved = ?2 AND NOT complete AND preserved IS NULL",
+             WHERE agent = ?1 AND saved = ?2 AND NOT complete",
             params![agent.0, result.saved, serde_json::to_string(&paths)?],
         )?;
         anyhow::ensure!(changed == 1, "restore checkout journal entry is missing");
@@ -1392,6 +1393,152 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_restore_preserves_staging_and_replays_its_receipt() {
+        use std::process::Command;
+        use vivarium_sys::worktree;
+
+        for checkout_recorded in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let git = |cwd: &Path, args: &[&str]| {
+                let output = Command::new("git")
+                    .current_dir(cwd)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            };
+            git(root, &["init", "--template=", "-q"]);
+            std::fs::write(root.join("staged"), "base").unwrap();
+            std::fs::write(root.join("working"), "base").unwrap();
+            git(root, &["add", "staged", "working"]);
+            git(
+                root,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.org",
+                    "commit",
+                    "-qm",
+                    "initial",
+                ],
+            );
+
+            let id = AgentId("restore".into());
+            let path = worktree::create(root, &id, &[]).unwrap();
+            let staged = path.join("staged");
+            let working = path.join("working");
+            std::fs::write(&working, "target working").unwrap();
+            let db = root.join("db");
+            let store = Store::open(&db).unwrap();
+            let target =
+                worktree::snapshot_registered(&path, &id, &[], &store.checkpoint_registration(&id))
+                    .unwrap();
+            std::fs::write(&working, "before working").unwrap();
+            let request = Some("interrupted");
+            let failed = worktree::restore_registered(
+                &path,
+                &id,
+                target,
+                &[],
+                &store.restore_registration(&id, request, target),
+                |update| {
+                    if matches!(update, RestoreUpdate::CheckoutReady(_)) {
+                        assert_eq!(std::fs::read_to_string(&working).unwrap(), "target working");
+                        if checkout_recorded {
+                            store.journal_restore(&id, request, target, update).unwrap();
+                        }
+                        return Err(PlatformError::Other("interrupted at CheckoutReady".into()));
+                    }
+                    store.journal_restore(&id, request, target, update).unwrap();
+                    Ok(())
+                },
+            );
+            assert!(matches!(
+                failed,
+                Err(PlatformError::Other(message)) if message == "interrupted at CheckoutReady"
+            ));
+            drop(store);
+
+            // Git is free to stage a blob after the restore releases index.lock.
+            std::fs::write(&staged, "newly staged blob").unwrap();
+            git(&path, &["add", "staged"]);
+            let blob = git(&path, &["rev-parse", ":staged"]);
+            std::fs::write(&staged, "later unstaged edit").unwrap();
+            std::fs::write(&working, "later working edit").unwrap();
+
+            let store = Store::open(&db).unwrap();
+            let pending = store.pending_restore(&id).unwrap().unwrap();
+            assert_eq!(pending.plan.checkout_ready.is_some(), checkout_recorded);
+            let gitdir = git(&path, &["rev-parse", "--absolute-git-dir"]);
+            let stage =
+                Path::new(&gitdir).join(format!("vivarium-restore-{}.index", pending.plan.saved));
+            assert!(stage.is_file());
+            let mut expected = vec![PathBuf::from("staged")];
+            if !checkout_recorded {
+                expected.push(PathBuf::from("working"));
+            }
+            let interrupted =
+                worktree::recover_restore(&path, &id, target, &pending.plan, |result| {
+                    assert_eq!(result.preserved, expected);
+                    store.record_restore_checkout(&id, result).unwrap();
+                    Err(PlatformError::Other(
+                        "interrupted before consuming stage".into(),
+                    ))
+                });
+            assert!(matches!(
+                interrupted,
+                Err(PlatformError::Other(message)) if message == "interrupted before consuming stage"
+            ));
+            assert!(stage.is_file());
+            drop(store);
+
+            let mut store = Store::open(&db).unwrap();
+            let pending = store.pending_restore(&id).unwrap().unwrap();
+            assert_eq!(pending.plan.checkout_ready.as_ref(), Some(&expected));
+            for _ in 0..2 {
+                let result = worktree::recover_restore(&path, &id, target, &pending.plan, |_| {
+                    panic!("the preservation report is already durable")
+                })
+                .unwrap();
+                assert!(!stage.exists());
+                assert_eq!(result.preserved, expected);
+                assert_eq!(git(&path, &["rev-parse", ":staged"]), blob);
+                assert_eq!(git(&path, &["show", ":staged"]), "newly staged blob");
+                assert_eq!(
+                    std::fs::read_to_string(&staged).unwrap(),
+                    "later unstaged edit"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&working).unwrap(),
+                    "later working edit"
+                );
+            }
+            let agent: Agent = serde_json::from_value(serde_json::json!({
+                "id": id, "provider": "test-agent", "repo": root, "worktree": path,
+                "state": "Done", "priority": "interactive", "estimate": 100, "memory_max": 100
+            }))
+            .unwrap();
+            store
+                .save_agent(&agent, None, None, Some(pending.plan.saved))
+                .unwrap();
+            drop(store);
+
+            let store = Store::open(&db).unwrap();
+            assert!(store.pending_restore(&id).unwrap().is_none());
+            let (requested, receipt) = store.restore_result(&id, "interrupted").unwrap().unwrap();
+            assert_eq!(requested, target);
+            assert_eq!(receipt.preserved, expected);
+        }
+    }
+
+    #[test]
     fn reconciles_interrupted_checkpoint_publication_and_legacy_refs() {
         use std::process::Command;
         use vivarium_sys::worktree;
@@ -1537,6 +1684,12 @@ mod tests {
         assert!(store.pending_restore(&id).unwrap().is_none());
         drop(store);
 
+        std::fs::write(path.join("added"), "staged after the reservation").unwrap();
+        assert!(git(&["-C", path.to_str().unwrap(), "add", "added"])
+            .status
+            .success());
+        std::fs::write(path.join("added"), "later unstaged edit").unwrap();
+
         let store = Store::open(&db).unwrap();
         let registration = store.restore_registration(&id, Some(request_id), 1);
         let outcome = worktree::restore_registered(&path, &id, 1, &[], &registration, |update| {
@@ -1546,6 +1699,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(outcome.saved, 103);
+        assert_eq!(outcome.preserved, [PathBuf::from("added")]);
+        let staged = git(&["-C", path.to_str().unwrap(), "show", ":added"]);
+        assert!(staged.status.success());
+        assert_eq!(staged.stdout, b"staged after the reservation");
         assert!(store.has_snapshot(&id, 103).unwrap());
         assert!(!store.has_snapshot(&id, 104).unwrap());
         assert!(registration.reserved().unwrap().is_none());

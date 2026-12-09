@@ -433,7 +433,7 @@ pub struct RestorePlan {
     pub after: String,
     /// Recorded for journals with durable stage publication.
     pub after_index: Option<String>,
-    /// The paths preserved by a finished, durable working-tree checkout.
+    /// Paths durably reported after checkout, including any staged changes preserved on retry.
     pub checkout_ready: Option<Vec<PathBuf>>,
 }
 
@@ -533,15 +533,15 @@ fn restore_inner(
         fs::rename(&stage, &durable).map_err(|err| io_error(&durable, err))?;
         sync_path(&worktree.gitdir)?;
         journal(RestoreUpdate::Prepared(&plan))?;
-        let result = RestoreOutcome {
-            saved: plan.saved,
-            preserved: finish_checkout(&worktree, &held_index, &scratch, &plan)?,
-        };
-        journal(RestoreUpdate::CheckoutReady(&result))?;
-        held_index.install(&worktree, &durable)?;
-        sync_path(&worktree.gitdir)?;
-        held_index.release()?;
-        return Ok(result);
+        return finish_journaled_restore(
+            &worktree,
+            agent,
+            held_index,
+            &plan,
+            Some(&durable),
+            reserved.is_some(),
+            |result| journal(RestoreUpdate::CheckoutReady(result)),
+        );
     }
 
     update_worktree(
@@ -589,19 +589,13 @@ pub fn recover_restore(
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(io_error(&stage, err)),
     };
-    if has_stage && plan.checkout_ready.is_none() && plan.after_index.is_none() {
-        sync_path(&stage)?;
-        sync_path(&worktree.gitdir)?;
-    }
-    let result = if let Some(preserved) = &plan.checkout_ready {
-        // The journal records that checkout and stage publication were synced.
-        // Only the atomic index install consumes the published stage.
-        RestoreOutcome {
-            saved: plan.saved,
-            preserved: preserved.clone(),
-        }
-    } else {
-        if !has_stage {
+    if plan.checkout_ready.is_none() {
+        if has_stage {
+            if plan.after_index.is_none() {
+                sync_path(&stage)?;
+                sync_path(&worktree.gitdir)?;
+            }
+        } else {
             if plan.after_index.is_some() {
                 return Err(other(
                     "staged restore index is missing before checkout was recorded",
@@ -611,20 +605,90 @@ pub fn recover_restore(
             // lets us safely finish the checkout, even when the stage was lost.
             verify_legacy_restore_index(&worktree, agent, target, plan)?;
         }
-        let scratch = Scratch::new(&worktree.gitdir)?;
-        let result = RestoreOutcome {
-            saved: plan.saved,
-            preserved: finish_checkout(&worktree, &held_index, &scratch, plan)?,
-        };
-        checkout_ready(&result)?;
-        result
+    }
+    finish_journaled_restore(
+        &worktree,
+        agent,
+        held_index,
+        plan,
+        has_stage.then_some(stage.as_path()),
+        true,
+        checkout_ready,
+    )
+}
+
+fn finish_journaled_restore(
+    worktree: &Managed,
+    agent: &AgentId,
+    held_index: IndexLock,
+    plan: &RestorePlan,
+    stage: Option<&Path>,
+    check_index: bool,
+    record_checkout: impl FnOnce(&RestoreOutcome) -> Result<(), PlatformError>,
+) -> Result<RestoreOutcome, PlatformError> {
+    // Checkout only writes scratch indexes. A resumed restore may have
+    // released index.lock since the pre-restore checkpoint captured the index.
+    let index_changes = if check_index && stage.is_some() {
+        restore_index_changes(worktree, agent, plan)?
+    } else {
+        Vec::new()
     };
-    if has_stage {
-        held_index.install(&worktree, &stage)?;
+    let preserve_index = !index_changes.is_empty();
+    let mut preserved = if let Some(preserved) = &plan.checkout_ready {
+        preserved.clone()
+    } else {
+        let scratch = Scratch::new(&worktree.gitdir)?;
+        finish_checkout(worktree, &held_index, &scratch, plan)?
+    };
+    if preserve_index {
+        preserved.extend(index_changes);
+        preserved.sort_unstable();
+        preserved.dedup();
+    }
+    let result = RestoreOutcome {
+        saved: plan.saved,
+        preserved,
+    };
+    if plan.checkout_ready.as_ref() != Some(&result.preserved) {
+        record_checkout(&result)?;
+    }
+    if let Some(stage) = stage {
+        if preserve_index {
+            // The report must survive a restart after the stage is removed.
+            fs::remove_file(stage).map_err(|err| io_error(stage, err))?;
+        } else {
+            held_index.install(worktree, stage)?;
+        }
     }
     sync_path(&worktree.gitdir)?;
     held_index.release()?;
     Ok(result)
+}
+
+fn restore_index_changes(
+    worktree: &Managed,
+    agent: &AgentId,
+    plan: &RestorePlan,
+) -> Result<Vec<PathBuf>, PlatformError> {
+    let (before, before_index) = checkpoint_trees(&worktree.path, agent, plan.saved)?;
+    if before != plan.before {
+        return Err(other(
+            "pre-restore checkpoint no longer matches the journal",
+        ));
+    }
+    let output = checked_worktree(git(&worktree.path).env("GIT_OPTIONAL_LOCKS", "0").args([
+        "diff-index",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        &before_index,
+        "--",
+    ]))?;
+    Ok(nul_fields(&output.stdout)
+        .map(|name| PathBuf::from(OsStr::from_bytes(name)))
+        .collect())
 }
 
 fn verify_legacy_restore_index(

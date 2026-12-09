@@ -1,5 +1,6 @@
 //! Linux/WSL2 implementation of Vivarium's host operations.
 
+pub mod backend;
 pub mod cgroup;
 pub mod doctor;
 pub mod ownership;
@@ -8,8 +9,12 @@ pub mod supervise;
 pub mod tmux;
 pub mod worktree;
 
-pub use platform::LinuxPlatform;
+pub use backend::adapter::CorePlatformAdapter;
+pub use platform::LinuxBackend;
 pub use tmux::pane_entrypoint;
+
+/// v0.1 surface name for the Linux backend behind the core adapter.
+pub type LinuxPlatform = CorePlatformAdapter<LinuxBackend>;
 
 mod platform;
 
@@ -55,6 +60,64 @@ pub(crate) fn unavailable(message: impl Display) -> PlatformError {
 pub(crate) fn uid() -> u32 {
     // SAFETY: geteuid reads only the effective user ID of the calling process.
     unsafe { libc::geteuid() }
+}
+
+/// Effective UID of the calling process.
+pub fn current_uid() -> u32 {
+    uid()
+}
+
+/// UID of the process on the other end of a Unix stream socket
+/// (`SO_PEERCRED`). `None` when the peer credential cannot be read.
+pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut peer = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: peer and length are initialized, writable, and sized
+    // for SO_PEERCRED on this socket descriptor.
+    unsafe {
+        (libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut length,
+        ) == 0)
+            .then_some(peer.uid)
+    }
+}
+
+/// Poll one descriptor for readability/hangup. Returns whether any
+/// event fired; an interrupted poll reports `false` (matching the
+/// daemon RPC loop's previous inline behaviour).
+pub fn wait_readable(fd: std::os::fd::RawFd, timeout_ms: i32) -> io::Result<bool> {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN | libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: pollfd points to one initialized descriptor, valid for this call.
+    if unsafe { libc::poll(&mut pollfd, 1, timeout_ms) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(pollfd.revents != 0)
+}
+
+/// Try to take an exclusive non-blocking `flock` on an open file.
+pub fn try_flock(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: flock operates on the open descriptor; closing it releases the lock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_id(id: &AgentId) -> Result<(), PlatformError> {

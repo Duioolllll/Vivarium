@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use vivarium_core::admission::CgroupMemoryLimit;
 use vivarium_core::{
     AgentId, Capabilities, CgroupUsage, HostMemory, Limits, MemoryEvents, Metric, OwnershipRecord,
-    Platform, PlatformError, PressureControls, Psi, PsiResource,
+    PlatformError, PressureControls, Psi, PsiResource,
 };
 
 use crate::ownership::{self, refused, OrphanReport, Scope, Slot};
@@ -25,7 +25,7 @@ use crate::{
 type Members = BTreeMap<u32, Evidence>;
 
 /// Linux host integration. The runtime directory is kept across daemon restarts.
-pub struct LinuxPlatform {
+pub struct LinuxBackend {
     state: PathBuf,
     namespace: String,
     executable: PathBuf,
@@ -34,7 +34,7 @@ pub struct LinuxPlatform {
     records: Mutex<BTreeMap<AgentId, OwnershipRecord>>,
 }
 
-impl LinuxPlatform {
+impl LinuxBackend {
     /// Use an owned, private runtime directory with a short absolute path. A
     /// missing directory is created with mode 0700 if its parent exists.
     pub fn new(state_dir: impl AsRef<Path>) -> Result<Self, PlatformError> {
@@ -83,6 +83,78 @@ impl LinuxPlatform {
     pub fn with_process_group_fallback(mut self) -> Self {
         self.capabilities = doctor::fallback(self.capabilities);
         self
+    }
+
+    /// The v0.1 core capability flags detected at construction.
+    pub(crate) fn core_capabilities(&self) -> Capabilities {
+        self.capabilities.clone()
+    }
+
+    /// The frozen §2.13 capability report derived from the same flags.
+    pub(crate) fn platform_capabilities(
+        &self,
+    ) -> vivarium_core::runtime_model::PlatformCapabilities {
+        use vivarium_core::runtime_model::{
+            CapabilityStatus, PlatformCapabilities, PlatformCapability as Cap,
+        };
+        let caps = &self.capabilities;
+        let status = |on: bool| {
+            if on {
+                CapabilityStatus::Supported
+            } else {
+                CapabilityStatus::Unsupported
+            }
+        };
+        PlatformCapabilities::new()
+            .with(Cap::HardMemoryLimit, status(caps.delegated_memory))
+            .with(Cap::SoftMemoryLimit, status(caps.delegated_memory))
+            .with(Cap::MemoryReclaim, status(caps.memory_reclaim))
+            .with(Cap::CpuLimit, status(caps.delegated_cpu))
+            .with(Cap::Freeze, status(caps.cgroup_freeze))
+            .with(Cap::KillTree, status(caps.cgroup_kill))
+            .with(
+                Cap::DomainPressure,
+                status(caps.psi && caps.delegated_memory),
+            )
+            .with(Cap::HostPressure, status(caps.psi))
+            .with(Cap::DelegatedNesting, status(caps.delegated_memory))
+            .with(Cap::ProcessStartIdentity, CapabilityStatus::Supported)
+            .with(Cap::ExitNotification, CapabilityStatus::Supported)
+    }
+
+    pub(crate) fn manager_group_path(&self) -> Option<PathBuf> {
+        self.manager_group.clone()
+    }
+
+    /// Locate a live slot by its tmux session name (backend trait path).
+    pub(crate) fn find_slot_by_session(
+        &self,
+        session: &str,
+    ) -> Result<(PathBuf, Slot), PlatformError> {
+        for entry in fs::read_dir(&self.state).map_err(|e| io_error(&self.state, e))? {
+            let entry = entry.map_err(|e| io_error(&self.state, e))?;
+            let Ok(slot) = ownership::load(&entry.path()) else {
+                continue;
+            };
+            if slot.record.tmux_session == session {
+                return Ok((entry.path(), slot));
+            }
+        }
+        Err(other(format!("no slot for terminal session {session}")))
+    }
+
+    /// Locate a slot by its recorded pane root pid (backend trait path).
+    pub(crate) fn find_slot_by_root_pid(&self, pid: u32) -> Result<(PathBuf, Slot), PlatformError> {
+        for entry in fs::read_dir(&self.state).map_err(|e| io_error(&self.state, e))? {
+            let entry = entry.map_err(|e| io_error(&self.state, e))?;
+            let Ok(slot) = ownership::load(&entry.path()) else {
+                continue;
+            };
+            if slot.record.root_pid == pid {
+                return Ok((entry.path(), slot));
+            }
+        }
+        Err(other(format!("no slot for root pid {pid}")))
     }
 
     /// Supply the daemon's persisted SQLite record. Control checks it again
@@ -432,7 +504,7 @@ impl LinuxPlatform {
                 }
                 // A workload can hit its limit before the pane writes STARTED.
                 if self
-                    .memory_events(&slot.record)
+                    .platform_memory_events(&slot.record)
                     .is_some_and(|events| events.oom_kill > 0 || events.oom_group_kill > 0)
                 {
                     return Ok(slot.record);
@@ -959,30 +1031,35 @@ fn scope_of(agent: &AgentId, relative: Option<&str>) -> Result<PathBuf, Platform
     Ok(group)
 }
 
-impl Platform for LinuxPlatform {
-    fn capabilities(&self) -> Capabilities {
-        self.capabilities.clone()
-    }
-
-    fn host_memory(&self) -> Result<HostMemory, PlatformError> {
+impl LinuxBackend {
+    pub(crate) fn platform_host_memory(&self) -> Result<HostMemory, PlatformError> {
         procfs::host_memory()
     }
 
-    fn admission_cgroup_limits(&self) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
+    pub(crate) fn platform_admission_limits(
+        &self,
+    ) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
         cgroup::admission_memory_limits(self.manager_group.as_deref())
     }
 
-    fn host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError> {
+    pub(crate) fn platform_host_psi(
+        &self,
+        resource: PsiResource,
+    ) -> Result<Metric<Psi>, PlatformError> {
         Ok(procfs::host_psi(resource))
     }
 
-    fn create_agent_scope(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError> {
+    pub(crate) fn platform_create_agent_scope(
+        &self,
+        agent: &AgentId,
+        limits: &Limits,
+    ) -> Result<(), PlatformError> {
         let _guard = self.lock(agent)?;
         self.prepare(agent, &self.slot_dir(agent)?, limits)
             .map(|_| ())
     }
 
-    fn usage(&self, agent: &AgentId) -> Result<CgroupUsage, PlatformError> {
+    pub(crate) fn platform_usage(&self, agent: &AgentId) -> Result<CgroupUsage, PlatformError> {
         let dir = self.slot_dir(agent)?;
         let slot = ownership::load(&dir)?;
         if let Some(scope) = slot.scope {
@@ -996,7 +1073,7 @@ impl Platform for LinuxPlatform {
         }
     }
 
-    fn memory_events(&self, record: &OwnershipRecord) -> Option<MemoryEvents> {
+    pub(crate) fn platform_memory_events(&self, record: &OwnershipRecord) -> Option<MemoryEvents> {
         let dir = self.slot_dir(&record.agent).ok()?;
         let slot = load_owned(&dir, &record.agent).ok()?;
         ownership::record_matches(&dir, &slot, record).ok()?;
@@ -1037,12 +1114,12 @@ impl Platform for LinuxPlatform {
         })
     }
 
-    fn exited_normally(&self, record: &OwnershipRecord) -> Option<bool> {
+    pub(crate) fn platform_exited_normally(&self, record: &OwnershipRecord) -> Option<bool> {
         self.workload_exit_status(record)
             .map(|status| libc::WIFEXITED(status))
     }
 
-    fn never_started(&self, record: &OwnershipRecord) -> bool {
+    pub(crate) fn platform_never_started(&self, record: &OwnershipRecord) -> bool {
         let Ok(dir) = self.slot_dir(&record.agent) else {
             return false;
         };
@@ -1053,7 +1130,10 @@ impl Platform for LinuxPlatform {
             && ownership::never_started(&dir).unwrap_or(false)
     }
 
-    fn pressure_controls(&self, agent: &AgentId) -> Result<PressureControls, PlatformError> {
+    pub(crate) fn platform_pressure_controls(
+        &self,
+        agent: &AgentId,
+    ) -> Result<PressureControls, PlatformError> {
         let _guard = self.lock(agent)?;
         let (_, slot, _) = self.verified(agent, None)?;
         let scope = slot
@@ -1135,15 +1215,23 @@ impl Platform for LinuxPlatform {
         })
     }
 
-    fn set_limits(&self, expected: &OwnershipRecord, limits: &Limits) -> Result<(), PlatformError> {
+    pub(crate) fn platform_set_limits(
+        &self,
+        expected: &OwnershipRecord,
+        limits: &Limits,
+    ) -> Result<(), PlatformError> {
         self.control_group(expected, |group| cgroup::apply_limits(group, limits))
     }
 
-    fn reclaim(&self, expected: &OwnershipRecord, bytes: u64) -> Result<u64, PlatformError> {
+    pub(crate) fn platform_reclaim(
+        &self,
+        expected: &OwnershipRecord,
+        bytes: u64,
+    ) -> Result<u64, PlatformError> {
         self.control_group(expected, |group| cgroup::reclaim(group, bytes))
     }
 
-    fn freeze_children(
+    pub(crate) fn platform_freeze_children(
         &self,
         expected: &OwnershipRecord,
         frozen: bool,
@@ -1220,7 +1308,7 @@ impl Platform for LinuxPlatform {
         result
     }
 
-    fn terminate_if(
+    pub(crate) fn platform_terminate_if(
         &self,
         expected: &OwnershipRecord,
         grace: Duration,

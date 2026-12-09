@@ -1,6 +1,5 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::mem::size_of;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -671,20 +670,8 @@ fn follow(stream: &mut UnixStream, scheduler: &Scheduler, mut after: i64) -> Res
 }
 
 fn peer_closed(stream: &UnixStream, timeout_ms: i32) -> io::Result<bool> {
-    let mut fd = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLIN | libc::POLLRDHUP,
-        revents: 0,
-    };
-    // SAFETY: fd points to one initialized pollfd, valid for this call.
-    if unsafe { libc::poll(&mut fd, 1, timeout_ms) } < 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
     // Following and attaching dedicate a connection. Any further input ends the stream.
-    Ok(fd.revents != 0)
+    vivarium_sys::wait_readable(stream.as_raw_fd(), timeout_ms)
 }
 
 fn attach(mut command: Command, tty: &Path, stream: &UnixStream) -> Result<i32> {
@@ -733,8 +720,8 @@ impl Socket {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(lock_path)?;
-        // SAFETY: lock is an open file descriptor and remains open for our lifetime.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        // The lock file stays open for our lifetime in the Socket struct.
+        if vivarium_sys::try_flock(&lock).is_err() {
             bail!("vivarium daemon is already running");
         }
         match fs::symlink_metadata(path) {
@@ -872,23 +859,7 @@ impl Drop for Socket {
 }
 
 fn same_user(stream: &UnixStream) -> bool {
-    let mut peer = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut length = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: peer and length are initialized, writable, and sized for SO_PEERCRED.
-    unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut peer as *mut libc::ucred).cast(),
-            &mut length,
-        ) == 0
-            && peer.uid == libc::geteuid()
-    }
+    vivarium_sys::peer_uid(stream).is_some_and(|uid| uid == vivarium_sys::current_uid())
 }
 
 pub struct Client {

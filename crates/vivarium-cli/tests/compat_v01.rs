@@ -28,7 +28,7 @@ use tempfile::{tempdir, TempDir};
 use vivarium_core::config::{
     Config, ResourceSource, TimeoutPolicy, Tokens, GLOBAL_PATH, REPO_PATH,
 };
-use vivarium_core::Priority;
+use vivarium_core::{AgentId, OwnershipRecord, Priority};
 use vivarium_daemon::{RpcError, GATE_TEMPFAIL};
 
 const FIXTURE_FILES: &[&str] = &[
@@ -39,11 +39,14 @@ const FIXTURE_FILES: &[&str] = &[
     "config_global_only_keys.txt",
     "config_repo_keys.txt",
     "doctor_checks.txt",
+    "doctor_format.txt",
     "env_vars.txt",
     "exit_codes.txt",
     "names.txt",
+    "ownership_record_json.txt",
     "rpc_error_codes.txt",
     "rpc_methods.txt",
+    "rpc_response_samples.txt",
     "sqlite_v6.txt",
 ];
 
@@ -1274,4 +1277,80 @@ fn sqlite_v6_database_migrates_forward() {
         )
         .unwrap();
     assert_eq!(peak, 600, "pre-migration row must survive");
+}
+
+#[test]
+fn ownership_record_json_serialization_unchanged() {
+    let record = OwnershipRecord {
+        agent: AgentId("a3f2".into()),
+        owner_token: "0123456789abcdef0123456789abcdef-token".into(),
+        tmux_socket: "/tmp/runtime/tmux.sock".into(),
+        tmux_session: "agent-a3f2".into(),
+        root_pid: 4242,
+        root_start_ticks: 123456,
+        cgroup: "/user.slice/vivarium.slice/agent-a3f2.scope/workload/agent/pane".into(),
+        worktree: PathBuf::from("/tmp/worktrees/a3f2"),
+    };
+    let items = fixture_items("ownership_record_json.txt");
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        serde_json::to_string(&record).unwrap(),
+        items[0],
+        "OwnershipRecord JSON serialization changed (golden fixture)"
+    );
+    // The golden JSON must round-trip back to the same record.
+    let parsed: OwnershipRecord = serde_json::from_str(&items[0]).unwrap();
+    assert_eq!(parsed, record);
+}
+
+#[test]
+fn doctor_format_literals_unchanged() {
+    let linux = repo_file("crates/vivarium-cli/src/linux.rs");
+    for item in fixture_set("doctor_format.txt") {
+        let needle = format!("\"{item}\"");
+        assert!(
+            linux.contains(&needle),
+            "doctor format literal {item:?} gone from linux.rs (source pin)"
+        );
+    }
+}
+
+#[test]
+fn rpc_doctor_response_keys_unchanged() {
+    let engine = repo_file("crates/vivarium-daemon/src/engine.rs");
+    for item in fixture_set("rpc_response_samples.txt") {
+        let key = item.strip_prefix("doctor:").expect("doctor: prefix");
+        assert!(
+            engine.contains(&format!("\"{key}\":")),
+            "doctor RPC response key {key} gone from engine.rs (source pin)"
+        );
+    }
+}
+
+#[test]
+fn runtime_doctor_parses_daemon_doctor_response() {
+    let env = private_env();
+    let listener = UnixListener::bind(env.socket_path()).unwrap();
+    let server = serve_once(listener, |request| {
+        json!({"jsonrpc":"2.0","id":request["id"],"result":{
+            "platform":{"cgroup2":true,"delegated_memory":false,"delegated_pids":false,
+                        "delegated_cpu":false,"delegated_io":false,"memory_reclaim":false,
+                        "cgroup_kill":false,"cgroup_freeze":false,"psi":true,"swap":false},
+            "docker_unreachable":[],
+            "degraded_agents":["a3f2"],
+            "tmux":true,"git":true,"control":"process-group","admission":null
+        }})
+    });
+    let output = env.command().args(["doctor"]).output().unwrap();
+    let request = server
+        .join()
+        .unwrap()
+        .expect("daemon socket never contacted");
+    assert_eq!(request["method"], "doctor");
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("agent a3f2             delegated control degraded"),
+        "degraded agent line changed:\n{stdout}"
+    );
 }

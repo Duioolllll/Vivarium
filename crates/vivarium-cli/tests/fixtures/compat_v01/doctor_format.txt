@@ -1,0 +1,15 @@
+PSI                     {}	# v0.1 crates/vivarium-cli/src/linux.rs:281
+admission fallback      {reason}	# v0.1 crates/vivarium-cli/src/linux.rs:300
+admission memory        unavailable	# v0.1 crates/vivarium-cli/src/linux.rs:286
+admission memory        unavailable ({error})	# v0.1 crates/vivarium-cli/src/linux.rs:303
+admission memory        {} bytes (bound by {})	# v0.1 crates/vivarium-cli/src/linux.rs:289
+admission total         {} bytes (bound by {})	# v0.1 crates/vivarium-cli/src/linux.rs:294
+agent {id}             delegated control degraded	# v0.1 crates/vivarium-cli/src/linux.rs:321
+cgroup v2               {}	# v0.1 crates/vivarium-cli/src/linux.rs:274
+daemon socket           {}	# v0.1 crates/vivarium-cli/src/linux.rs:318
+delegated (mem/pids/cpu/io) {}/{}/{}/{}	# v0.1 crates/vivarium-cli/src/linux.rs:275
+git                     {}	# v0.1 crates/vivarium-cli/src/linux.rs:306
+inside git repo         {}	# v0.1 crates/vivarium-cli/src/linux.rs:307
+memory.reclaim          {}	# v0.1 crates/vivarium-cli/src/linux.rs:280
+process control         {}	# v0.1 crates/vivarium-cli/src/linux.rs:308
+tmux                    {}	# v0.1 crates/vivarium-cli/src/linux.rs:305

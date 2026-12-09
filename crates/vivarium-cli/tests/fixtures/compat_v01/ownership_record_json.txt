@@ -1,0 +1,1 @@
+{"agent":"a3f2","owner_token":"0123456789abcdef0123456789abcdef-token","tmux_socket":"/tmp/runtime/tmux.sock","tmux_session":"agent-a3f2","root_pid":4242,"root_start_ticks":123456,"cgroup":"/user.slice/vivarium.slice/agent-a3f2.scope/workload/agent/pane","worktree":"/tmp/worktrees/a3f2"}	# v0.1 crates/vivarium-core/src/lib.rs:276

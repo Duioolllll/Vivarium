@@ -1124,6 +1124,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vivarium-providers"
+version = "0.1.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "vivarium-core",
+]
+
+[[package]]
 name = "vivarium-sys"
 version = "0.1.0-dev"
 dependencies = [

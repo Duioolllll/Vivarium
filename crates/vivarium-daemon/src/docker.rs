@@ -876,7 +876,6 @@ fn socket_duplicates(
                 .or_insert_with(|| reservations[original].clone());
             kept.bytes = kept.bytes.max(record.bytes);
             if kept.remaining().is_none() && record.remaining().is_some() {
-                kept.endpoint = record.endpoint.clone();
                 kept.kind = record.kind.clone();
             }
             remove.push(key.clone());
@@ -1214,12 +1213,16 @@ impl Tracker {
                         let prior = lookup(&id);
                         let bytes =
                             prior.map_or(record.bytes, |prior| prior.bytes.max(record.bytes));
+                        // An alias can later point to a different server. Keep probing
+                        // the endpoint that already owns the reservation.
+                        let owner = prior.map_or(&endpoint, |prior| &prior.endpoint);
+                        let kind = self.observed_container(owner, item, prior);
                         upsert.insert(
                             id,
                             Reservation {
                                 bytes,
-                                endpoint: endpoint.clone(),
-                                kind: self.observed_container(&endpoint, item, prior),
+                                endpoint: owner.clone(),
+                                kind,
                             },
                         );
                     }
@@ -1799,9 +1802,13 @@ esac
 
         // Older versions could write separate rows for these two routes.
         let mut old_duplicate = store.docker_reservations().unwrap().remove(&id).unwrap();
-        old_duplicate.endpoint = direct.clone();
+        old_duplicate.endpoint = via_current.clone();
         old_duplicate.bytes = 55;
-        let scoped = format!("docker:{}:{}", direct.diagnostic_id(), container_id(&id));
+        let scoped = format!(
+            "docker:{}:{}",
+            via_current.diagnostic_id(),
+            container_id(&id)
+        );
         store
             .update_docker(&[], &BTreeMap::from([(scoped, old_duplicate)]))
             .unwrap();
@@ -1815,7 +1822,7 @@ esac
                 via_current.clone(),
                 via_current.context_socket(&docker),
                 Scan {
-                    keys: vec![id.clone()],
+                    keys: vec![],
                     active_at_start: BTreeSet::new(),
                     result: Ok(vec![fake_container('a', "", "")]),
                 },
@@ -1828,6 +1835,94 @@ esac
             [55]
         );
         assert_eq!(store.docker_reservations().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn repointed_context_cannot_release_a_direct_socket_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original.sock");
+        let replacement = directory.path().join("replacement.sock");
+        let _original_socket = std::os::unix::net::UnixListener::bind(&original).unwrap();
+        let _replacement_socket = std::os::unix::net::UnixListener::bind(&replacement).unwrap();
+        let original = original.canonicalize().unwrap();
+        let replacement = replacement.canonicalize().unwrap();
+        let direct = Endpoint {
+            flags: vec![format!("--host=unix://{}", original.display())],
+            env: BTreeMap::new(),
+        };
+        let context = Endpoint {
+            flags: vec!["--context=fixture".into()],
+            env: BTreeMap::new(),
+        };
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+        tracker.cgroup_root = directory.path().join("cgroups");
+
+        let id = format!("docker:{}", "a".repeat(64));
+        for (endpoint, socket, bytes) in [
+            (direct.clone(), None, 40),
+            (context.clone(), Some(original), 60),
+        ] {
+            let discovery = Discovery {
+                endpoint: endpoint.clone(),
+                selector: Selector::Run,
+            };
+            let key = tracker.watch(&mut store, &discovery, bytes, None).unwrap();
+            tracker.handoff(&mut admission, &key);
+            let item = fake_container('a', &key, "");
+            tracker
+                .reconcile_observation(
+                    &mut store,
+                    &mut admission,
+                    endpoint,
+                    socket,
+                    Scan {
+                        keys: vec![key],
+                        active_at_start: BTreeSet::new(),
+                        result: Ok(vec![item]),
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(id.clone(), 60)])
+        );
+
+        for (endpoint, socket, items, expected) in [
+            (context, Some(replacement), vec![], Some(60)),
+            (
+                direct.clone(),
+                None,
+                vec![fake_container('a', "", "")],
+                Some(60),
+            ),
+            (direct.clone(), None, vec![], None),
+        ] {
+            tracker
+                .reconcile_observation(
+                    &mut store,
+                    &mut admission,
+                    endpoint,
+                    socket,
+                    Scan {
+                        keys: vec![id.clone()],
+                        active_at_start: BTreeSet::new(),
+                        result: Ok(items),
+                    },
+                )
+                .unwrap();
+            assert_eq!(reservations(&mut admission).get(&id).copied(), expected);
+            assert_eq!(
+                store
+                    .docker_reservations()
+                    .unwrap()
+                    .get(&id)
+                    .map(|row| row.endpoint.clone()),
+                expected.map(|_| direct.clone())
+            );
+        }
     }
 
     #[test]

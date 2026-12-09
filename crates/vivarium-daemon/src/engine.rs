@@ -463,6 +463,7 @@ impl<B: Backend> Engine<B> {
         let config = load_config(&paths.config, None)?;
         let mut store = Store::open(&paths.state.join("vivarium.sqlite3"))?;
         let mut admission = Admission::new(config.admission);
+        admission.set_aging_s(config.scheduler.aging_s);
         let docker = crate::docker::Tracker::recover(&mut store, &mut admission)?;
         let cores = backend.platform().cpu_cores();
         let backend = Arc::new(backend);

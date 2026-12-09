@@ -106,6 +106,31 @@ pub struct AdmissionConfig {
     /// Maximum jobs that can bypass a head blocked by memory. Zero disables backfill.
     pub backfill_limit: usize,
     pub hard_limit_factor: f64,
+    /// A-10: what happens to a queued reservation that can no longer fit
+    /// even with nothing else running. Default `wait` keeps v0.1 behavior.
+    pub on_capacity_lost: CapacityLostPolicy,
+}
+
+/// A-10 policy for a waiting reservation whose capacity is permanently gone
+/// (`R_new > T_eff - H` of its tightest domain).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityLostPolicy {
+    /// Keep waiting (marked `capacity_lost`); returns to `queued` when
+    /// capacity comes back. This is the v0.1 behavior.
+    #[default]
+    Wait,
+    /// End the reservation (`rejected`) instead of waiting.
+    Reject,
+}
+
+impl CapacityLostPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::Reject => "reject",
+        }
+    }
 }
 
 impl Default for AdmissionConfig {
@@ -122,6 +147,7 @@ impl Default for AdmissionConfig {
             max_agents: 8,
             backfill_limit: 3,
             hard_limit_factor: 2.0,
+            on_capacity_lost: CapacityLostPolicy::Wait,
         }
     }
 }
@@ -131,11 +157,18 @@ impl Default for AdmissionConfig {
 pub struct SchedulerConfig {
     /// Maximum concurrent lifecycle jobs (launch, stop, and checkpoints).
     pub workers: usize,
+    /// A-8 aging, in seconds: a background job waiting longer than this
+    /// ranks with interactive work. Zero (the default) disables aging and
+    /// keeps the v0.1 order unchanged.
+    pub aging_s: u64,
 }
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
-        Self { workers: 4 }
+        Self {
+            workers: 4,
+            aging_s: 0,
+        }
     }
 }
 
@@ -884,6 +917,8 @@ mod tests {
         assert_eq!(config, Config::default());
         assert_eq!(config.admission.default_estimate_mb, 1500);
         assert_eq!(config.admission.backfill_limit, 3);
+        assert_eq!(config.admission.on_capacity_lost, CapacityLostPolicy::Wait);
+        assert_eq!(config.scheduler.aging_s, 0);
         assert_eq!(config.pressure.memory.throttle_max_s, 5);
         assert_eq!(config.gate.build.max_wait_s, 90);
         assert_eq!(config.worktree.copy_untracked, [".env", ".env.local"]);
@@ -950,6 +985,28 @@ mod tests {
         );
         assert_eq!(config.agents["opencode"].hooks, None);
         assert!(config.worktree.copy_untracked.is_empty());
+    }
+
+    #[test]
+    fn capacity_lost_policy_and_aging_parse_in_the_global_layer_only() {
+        let config = Config::from_toml(
+            Some("[admission]\non_capacity_lost = \"reject\"\n[scheduler]\naging_s = 120"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            config.admission.on_capacity_lost,
+            CapacityLostPolicy::Reject
+        );
+        assert_eq!(config.admission.on_capacity_lost.as_str(), "reject");
+        assert_eq!(config.scheduler.aging_s, 120);
+        for input in [
+            "[admission]\non_capacity_lost = \"drop\"",
+            "[scheduler]\naging_s = -1",
+        ] {
+            assert!(Config::from_toml(Some(input), None).is_err(), "{input}");
+            assert!(Config::from_toml(None, Some(input)).is_err(), "{input}");
+        }
     }
 
     #[test]

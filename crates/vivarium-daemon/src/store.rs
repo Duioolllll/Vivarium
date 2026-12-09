@@ -130,7 +130,8 @@ impl Store {
                  peak_bytes INTEGER NOT NULL,
                  cpu_usec INTEGER NOT NULL,
                  memory_source TEXT NOT NULL DEFAULT 'unknown',
-                 cpu_source TEXT NOT NULL DEFAULT 'unknown'
+                 cpu_source TEXT NOT NULL DEFAULT 'unknown',
+                 sample_id TEXT
              );
              CREATE INDEX IF NOT EXISTS history_signature ON history (signature, seq);
              CREATE TABLE IF NOT EXISTS docker_reservations (
@@ -148,20 +149,27 @@ impl Store {
                  PRIMARY KEY (agent, number)
              );",
         )?;
-        for column in ["memory_source", "cpu_source"] {
+        for column in ["memory_source", "cpu_source", "sample_id"] {
             if !db.query_row(
                 "SELECT EXISTS (SELECT 1 FROM pragma_table_info('history') WHERE name = ?1)",
                 [column],
                 |row| row.get::<_, bool>(0),
             )? {
+                let definition = if column == "sample_id" {
+                    "TEXT"
+                } else {
+                    "TEXT NOT NULL DEFAULT 'unknown'"
+                };
                 db.execute(
-                    &format!(
-                        "ALTER TABLE history ADD COLUMN {column} TEXT NOT NULL DEFAULT 'unknown'"
-                    ),
+                    &format!("ALTER TABLE history ADD COLUMN {column} {definition}"),
                     [],
                 )?;
             }
         }
+        db.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS history_sample_id
+             ON history (sample_id) WHERE sample_id IS NOT NULL;",
+        )?;
         Ok(Self(db))
     }
 
@@ -349,6 +357,23 @@ impl Store {
         Self::insert_sample(&self.0, signature, sample)
     }
 
+    pub fn sample_once(&self, signature: &str, sample: &Sample, sample_id: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT OR IGNORE INTO history
+             (signature, peak_bytes, cpu_usec, memory_source, cpu_source, sample_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                signature,
+                sample.peak_bytes,
+                sample.cpu_usec,
+                sample.memory_source.as_str(),
+                sample.cpu_source.as_str(),
+                sample_id,
+            ],
+        )?;
+        Ok(())
+    }
+
     fn insert_sample(db: &Connection, signature: &str, sample: &Sample) -> Result<()> {
         db.execute(
             "INSERT INTO history (signature, peak_bytes, cpu_usec, memory_source, cpu_source)
@@ -428,5 +453,31 @@ mod tests {
             assert_eq!(samples[0].memory_source, UsageSource::Unknown);
             assert_eq!(samples[0].cpu_source, UsageSource::Unknown);
         }
+    }
+
+    #[test]
+    fn sample_once_ignores_duplicate_history_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("db")).unwrap();
+        let sample = Sample {
+            peak_bytes: 600,
+            cpu_usec: 95,
+            memory_source: UsageSource::Cgroup,
+            cpu_source: UsageSource::Cgroup,
+        };
+        store.sample_once("agent", &sample, "session-1").unwrap();
+        store
+            .sample_once(
+                "agent",
+                &Sample {
+                    peak_bytes: 900,
+                    ..sample.clone()
+                },
+                "session-1",
+            )
+            .unwrap();
+        let records = store.samples("agent").unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].peak_bytes, 600);
     }
 }

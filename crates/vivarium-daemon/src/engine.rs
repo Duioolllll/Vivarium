@@ -3,7 +3,7 @@ mod enforce;
 mod gating;
 mod work;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc};
@@ -173,6 +173,9 @@ struct Engine<B> {
     deferred_stops: HashMap<AgentId, Vec<work::Responder>>,
     deferred_control: BTreeMap<u64, work::Task<B>>,
     detached_evictions: HashMap<AgentId, u64>,
+    pending_history: VecDeque<work::HistoryRecord>,
+    pending_history_ids: HashSet<String>,
+    history_failures: u64,
     checkpoint_holds: HashSet<AgentId>,
     allow_eviction_without_checkpoint: bool,
     memory_critical: bool,
@@ -186,6 +189,7 @@ struct Engine<B> {
     tickets: HashMap<u64, gating::Ticket>,
     builds: BTreeMap<PathBuf, crate::store::Build>,
     build_cleanups: HashSet<PathBuf>,
+    build_cleanup_retries: HashMap<PathBuf, work::RetryState>,
     docker: crate::docker::Tracker,
     pressure: PressureController,
     pressure_label: Option<String>,
@@ -279,6 +283,9 @@ impl<B: Backend> Engine<B> {
             deferred_stops: HashMap::new(),
             deferred_control: BTreeMap::new(),
             detached_evictions: HashMap::new(),
+            pending_history: VecDeque::new(),
+            pending_history_ids: HashSet::new(),
+            history_failures: 0,
             checkpoint_holds: HashSet::new(),
             allow_eviction_without_checkpoint: config.allow_eviction_without_checkpoint,
             memory_critical: false,
@@ -298,6 +305,7 @@ impl<B: Backend> Engine<B> {
             tickets: HashMap::new(),
             builds: BTreeMap::new(),
             build_cleanups: HashSet::new(),
+            build_cleanup_retries: HashMap::new(),
             metrics: HashMap::new(),
             observations: HashMap::new(),
             monitored: HashMap::new(),
@@ -571,7 +579,9 @@ impl<B: Backend> Engine<B> {
     fn complete_stop(&mut self, mut agent: Agent) -> Result<()> {
         let intent = agent.stop_intent.take().context("no stop record")?;
         let id = agent.id.clone();
-        let _ = self.record_agent_history(&agent);
+        if let Err(err) = self.record_agent_history(&agent) {
+            eprintln!("vivarium: cannot retain agent history: {err}");
+        }
         agent.ownership = None;
         self.change(agent, intent.state, &intent.reason, intent.checkpoint)?;
         self.metrics.remove(&id);
@@ -613,7 +623,9 @@ impl<B: Backend> Engine<B> {
             } else {
                 (AgentState::Done, "session_ended")
             };
-            let _ = self.record_agent_history(&agent);
+            if let Err(err) = self.record_agent_history(&agent) {
+                eprintln!("vivarium: cannot retain agent history: {err}");
+            }
             agent.ownership = None;
             self.change(agent, state, reason, None)?;
             self.admission.finish(&id);

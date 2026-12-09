@@ -580,9 +580,11 @@ impl<B: Backend> Engine<B> {
 
     pub(super) fn finish_build_cleanup(&mut self, cgroup: &BuildCgroup) -> Result<()> {
         let Some(build) = self.builds.get(&cgroup.path) else {
+            self.build_cleanup_retries.remove(&cgroup.path);
             return Ok(());
         };
         if build.cgroup.inode != cgroup.inode || build.cgroup.parent_inode != cgroup.parent_inode {
+            self.build_cleanup_retries.remove(&cgroup.path);
             return Ok(());
         }
         let usage = BuildUsage {
@@ -598,7 +600,44 @@ impl<B: Backend> Engine<B> {
             self.gate.release(&mut self.admission, &build.key);
         }
         self.builds.remove(&cgroup.path);
+        self.build_cleanup_retries.remove(&cgroup.path);
         Ok(())
+    }
+
+    pub(super) fn defer_build_cleanup(&mut self, path: PathBuf, now: Duration, error: &str) {
+        let retry = self
+            .build_cleanup_retries
+            .entry(path.clone())
+            .or_insert(work::RetryState {
+                attempts: 0,
+                retry_at: Duration::ZERO,
+                failed: false,
+            });
+        retry.attempts = retry
+            .attempts
+            .saturating_add(1)
+            .min(work::BUILD_CLEANUP_RETRY_LIMIT);
+        retry.failed = retry.attempts == work::BUILD_CLEANUP_RETRY_LIMIT;
+        let delay = if retry.failed {
+            work::BUILD_CLEANUP_FAILED_RETRY_DELAY
+        } else {
+            Duration::from_secs(1_u64 << (retry.attempts - 1))
+                .min(work::BUILD_CLEANUP_RETRY_MAX_DELAY)
+        };
+        retry.retry_at = now.saturating_add(delay);
+        let status = if retry.failed {
+            format!(
+                "reached {} retries; retaining reservation and continuing recovery retries",
+                work::BUILD_CLEANUP_RETRY_LIMIT
+            )
+        } else {
+            format!("attempt {}", retry.attempts)
+        };
+        eprintln!(
+            "vivarium: build cleanup for {} {status}; retrying in {}s: {error}",
+            path.display(),
+            delay.as_secs()
+        );
     }
 
     pub(super) fn lingering_builds(&self, agent: &AgentId) -> (usize, Option<u64>) {

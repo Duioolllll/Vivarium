@@ -38,6 +38,13 @@
 - `required_capabilities`의 기본 집합은 ARCHITECTURE §2.13을 기계적으로 옮긴 것(Standalone/Adopt: identity+exit, Nested: delegated_nesting + domain/host pressure 추가). 구현 중 행 조정은 위 절차로 한다.
 - `PlatformFeature`는 계약에서 새로 생긴 enum이며 ARCHITECTURE 본문에 같은 이름으로 있지 않다.
 
+## 대기 중인 변경 요청
+
+| 접수 | 요청자 | 내용 | 영향 | 상태 |
+|---|---|---|---|---|
+| 2026-12-10 | P2-C | `SessionSupport::resume_argv`가 계약 본문에서 항상 `None`을 돌려 adapter가 재개 argv를 줄 수 없음. W-4(세션 재개) 구현 전에 adapter가 채우는 형태로 바꿔야 함 | 추가 변경(기존 호출부 호환 가능) | PM 검토 대기 (W-4 착수 시) |
+| 2026-12-10 | P1-C | trait 문서의 detect "no provider execution" 문구가 ARCH §5의 bounded `--version` probe와 다름 | 문서만 | 다음 계약 PR에 포함 |
+
 ## 변경 기록
 
 | 날짜 | 커밋 | 변경 | 승인 |

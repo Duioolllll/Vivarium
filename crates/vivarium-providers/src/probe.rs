@@ -61,6 +61,19 @@ pub(crate) fn locate(env: &DetectEnv) -> Option<PathBuf> {
 /// Any failure (spawn error, non-zero exit, timeout, garbage output)
 /// yields `None`.
 pub(crate) fn probe_version(exe: &Path, timeout: Duration) -> Option<String> {
+    probe_version_with(exe, timeout, parse_version)
+}
+
+/// Like [`probe_version`], but with a caller-supplied banner parser, for
+/// CLIs whose `--version` shape the shared dotted-version grammar cannot
+/// express (e.g. Copilot's sentence-final period, `1.0.123.`). The
+/// bounding itself (deadline kill, output cap, non-zero exit) is shared,
+/// so no adapter re-implements the timeout logic.
+pub(crate) fn probe_version_with(
+    exe: &Path,
+    timeout: Duration,
+    parse: fn(&str) -> Option<String>,
+) -> Option<String> {
     let mut child = Command::new(exe)
         .arg("--version")
         .stdin(Stdio::null())
@@ -92,7 +105,7 @@ pub(crate) fn probe_version(exe: &Path, timeout: Duration) -> Option<String> {
         .take(MAX_VERSION_OUTPUT)
         .read_to_string(&mut text)
         .ok()?;
-    parse_version(&text)
+    parse(&text)
 }
 
 /// Extract a dotted version (`0.172.0`, `2.3.2`) from CLI banner text such
@@ -233,6 +246,24 @@ mod tests {
         ] {
             assert_eq!(parse_version(text).as_deref(), want, "{text:?}");
         }
+    }
+
+    #[test]
+    fn probe_version_with_uses_caller_parser_with_same_bounds() {
+        fn strip_trailing_dot(text: &str) -> Option<String> {
+            text.split_whitespace()
+                .find_map(|t| t.trim_end_matches('.').strip_prefix("ver:"))
+                .map(str::to_owned)
+        }
+        let dir = tempdir("version-with");
+        let exe = script(&dir, "tool", "#!/bin/sh\necho 'tool ver:1.0.123.'\n");
+        assert_eq!(
+            probe_version_with(&exe, Duration::from_secs(5), strip_trailing_dot).as_deref(),
+            Some("1.0.123")
+        );
+        // The shared parser still rejects the sentence-final period.
+        assert_eq!(probe_version(&exe, Duration::from_secs(5)), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

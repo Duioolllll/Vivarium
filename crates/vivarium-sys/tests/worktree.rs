@@ -1,8 +1,9 @@
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File, FileTimes, Permissions};
 use std::io::Write;
-use std::os::unix::fs::{symlink, DirBuilderExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Barrier;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vivarium_core::AgentId;
@@ -20,19 +21,26 @@ impl Repo {
         DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let repo = Self(dir);
         let path = &repo.0;
-        git(path, &["init", "-b", "primary"], None);
+        git(path, &["init", "--template=", "-b", "primary"], None);
         let tracked = git(path, &["hash-object", "-w", "--stdin"], Some(b"base\n"));
-        let ignore = git(
-            path,
-            &["hash-object", "-w", "--stdin"],
-            Some(b".env\n.vivarium/\n"),
-        );
+        let ignore = git(path, &["hash-object", "-w", "--stdin"], Some(b".env\n"));
         let tree = format!("100644 blob {ignore}\t.gitignore\n100644 blob {tracked}\ttracked\n");
         let tree = git(path, &["mktree"], Some(tree.as_bytes()));
         let commit = git(path, &["commit-tree", &tree, "-m", "fixture"], None);
         git(path, &["update-ref", "HEAD", &commit], None);
         git(path, &["read-tree", "-u", "--reset", "HEAD"], None);
         repo
+    }
+
+    fn exclude(&self) -> PathBuf {
+        self.0.join(".git/info/exclude")
+    }
+
+    fn write_exclude(&self, bytes: &[u8]) -> PathBuf {
+        let path = self.exclude();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
     }
 }
 
@@ -46,6 +54,7 @@ fn git(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> String {
     let mut command = Command::new("git");
     command
         .current_dir(cwd)
+        .args(["-c", "core.excludesFile=/dev/null"])
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -67,6 +76,156 @@ fn git(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+const MANAGED_EXCLUDE: &[u8] = b"\
+# >>> vivarium (managed) >>>\n\
+/.vivarium/worktrees/\n\
+/.vivarium/lock\n\
+/.vivarium/codex-notify-*.toml\n\
+/.vivarium/codex-notify-*.tmp\n\
+# <<< vivarium (managed) <<<\n";
+
+#[test]
+fn excludes_only_internal_paths_and_skips_rewriting_a_current_block() {
+    let repo = Repo::new();
+    let root = &repo.0;
+    let exclude = repo.exclude();
+    assert!(!exclude.parent().unwrap().exists());
+    let agent = AgentId("exclude".into());
+    let worktree = worktree::create(root, &agent, &[]).unwrap();
+    assert!(worktree.join("tracked").is_file());
+    assert_eq!(fs::read(&exclude).unwrap(), MANAGED_EXCLUDE);
+    for name in [
+        "lock",
+        "codex-notify-exclude.toml",
+        "codex-notify-exclude.tmp",
+    ] {
+        fs::write(root.join(".vivarium").join(name), "internal").unwrap();
+    }
+    fs::write(root.join(".vivarium/vivarium.toml"), "# user config").unwrap();
+    let nested = root.join("nested/.vivarium");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("lock"), "unrelated file").unwrap();
+    let status = git(
+        root,
+        &["status", "--porcelain", "--untracked-files=all"],
+        None,
+    );
+    assert_eq!(
+        status,
+        "?? .vivarium/vivarium.toml\n?? nested/.vivarium/lock"
+    );
+    git(root, &["add", ".vivarium/vivarium.toml"], None);
+    assert_eq!(fs::read(root.join(".gitignore")).unwrap(), b".env\n");
+
+    // Backdate the file so a rewrite cannot slip through timestamp granularity.
+    File::open(&exclude)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(UNIX_EPOCH))
+        .unwrap();
+    let before = fs::metadata(&exclude).unwrap();
+    assert_eq!(worktree::create(root, &agent, &[]).unwrap(), worktree);
+    let after = fs::metadata(&exclude).unwrap();
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    assert_eq!(after.ino(), before.ino());
+    assert_eq!(fs::read(&exclude).unwrap(), MANAGED_EXCLUDE);
+}
+
+#[test]
+fn preserves_user_bytes_and_a_missing_trailing_newline() {
+    let repo = Repo::new();
+    let bom = b"\xef\xbb\xbf";
+    let user_lines = b"# keep \xff exactly\r\n/private/  \r\nlast-rule";
+    let exclude = repo.write_exclude(&[bom.as_slice(), user_lines].concat());
+    worktree::create(&repo.0, &AgentId("insert".into()), &[]).unwrap();
+    assert_eq!(
+        fs::read(&exclude).unwrap(),
+        [bom.as_slice(), MANAGED_EXCLUDE, user_lines].concat()
+    );
+}
+
+#[test]
+fn replaces_only_the_stale_managed_block() {
+    let repo = Repo::new();
+    let prefix = b"# user prefix\r\n/local/\r\n";
+    let stale = b"# >>> vivarium (managed) >>>\r\n/.vivarium/\r\n# <<< vivarium (managed) <<<\r\n";
+    let suffix = b"# user suffix\nkeep-me";
+    let exclude = repo.write_exclude(&[prefix.as_slice(), stale, suffix].concat());
+    fs::set_permissions(&exclude, Permissions::from_mode(0o640)).unwrap();
+
+    worktree::create(&repo.0, &AgentId("refresh".into()), &[]).unwrap();
+    assert_eq!(
+        fs::read(&exclude).unwrap(),
+        [prefix.as_slice(), MANAGED_EXCLUDE, suffix].concat()
+    );
+    assert_eq!(fs::metadata(&exclude).unwrap().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn refuses_ambiguous_managed_markers_and_continues_worktree_creation() {
+    let repo = Repo::new();
+    let malformed = b"# >>> vivarium (managed) >>>\n/user-line";
+    let exclude = repo.write_exclude(malformed);
+    let path = worktree::create(&repo.0, &AgentId("malformed".into()), &[]).unwrap();
+    assert!(path.join("tracked").is_file());
+    assert_eq!(fs::read(&exclude).unwrap(), malformed);
+}
+
+#[test]
+fn updates_the_common_exclude_from_a_linked_worktree() {
+    let repo = Repo::new();
+    let linked = tempfile::tempdir().unwrap();
+    let root = linked.path();
+    git(
+        &repo.0,
+        &["worktree", "add", "--detach", root.to_str().unwrap()],
+        None,
+    );
+    let gitdir = git(root, &["rev-parse", "--absolute-git-dir"], None);
+    worktree::create(root, &AgentId("linked".into()), &[]).unwrap();
+    assert_eq!(fs::read(repo.exclude()).unwrap(), MANAGED_EXCLUDE);
+    assert!(!Path::new(&gitdir).join("info/exclude").exists());
+    assert!(git(root, &["status", "--porcelain", "-uall"], None).is_empty());
+}
+
+#[test]
+fn refuses_a_symlinked_exclude_and_continues_worktree_creation() {
+    let repo = Repo::new();
+    let target = repo.0.join("user-owned");
+    fs::write(&target, b"unchanged").unwrap();
+    let exclude = repo.exclude();
+    fs::create_dir(exclude.parent().unwrap()).unwrap();
+    symlink(&target, &exclude).unwrap();
+
+    let path = worktree::create(&repo.0, &AgentId("symlink".into()), &[]).unwrap();
+    assert!(path.join("tracked").is_file());
+    assert_eq!(fs::read_link(&exclude).unwrap(), target);
+    assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+}
+
+#[test]
+fn concurrent_worktree_creations_leave_one_managed_block() {
+    let repo = Repo::new();
+    let user_lines = b"# my rules\n/personal";
+    let exclude = repo.write_exclude(user_lines);
+    let barrier = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for index in 0..4 {
+            let root = &repo.0;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let agent = AgentId(format!("concurrent-{index}"));
+                barrier.wait();
+                let path = worktree::create(root, &agent, &[]).unwrap();
+                assert!(path.join("tracked").is_file());
+            });
+        }
+    });
+    assert_eq!(
+        fs::read(&exclude).unwrap(),
+        [MANAGED_EXCLUDE, user_lines].concat()
+    );
 }
 
 #[test]

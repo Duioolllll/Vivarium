@@ -20,6 +20,8 @@ use crate::{
     read_json, run_bounded, validate_id, write_json, GIT_METADATA_TIMEOUT, GIT_WORKTREE_TIMEOUT,
 };
 
+mod exclude;
+
 const INDEX_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const INDEX_LOCK_RETRY: Duration = Duration::from_millis(25);
 const WORKTREE_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -51,6 +53,9 @@ pub fn create(
         Some(0) => true,
         _ => return Err(other(format!("could not check branch {branch}: {status}"))),
     };
+    if let Err(error) = exclude::update(&common) {
+        eprintln!("vivarium: warning: could not update Git exclusions: {error}");
+    }
     let parent = ensure_dirs(&root, Path::new(".vivarium/worktrees"))?;
     let path = parent.join(&agent.0);
     let registered = worktree_registered(&root, &path, &branch_ref)?;

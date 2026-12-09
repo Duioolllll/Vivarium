@@ -126,12 +126,13 @@ fn run(state: &TempState, cfg: RunCfg) -> Output {
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("spawn mock");
-            child
-                .stdin
-                .as_mut()
-                .expect("stdin")
-                .write_all(bytes)
-                .expect("write stdin");
+            // A mock that does not read stdin (e.g. --no-stdin) may exit
+            // before the write lands; EPIPE then is expected, not a failure.
+            match child.stdin.take().expect("stdin").write_all(bytes) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(err) => panic!("write stdin: {err}"),
+            }
             child.wait_with_output().expect("wait mock")
         }
         None => cmd.stdin(Stdio::null()).output().expect("run mock"),

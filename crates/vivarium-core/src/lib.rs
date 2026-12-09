@@ -218,6 +218,23 @@ pub enum PlatformError {
 pub trait Platform: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn host_memory(&self) -> Result<HostMemory, PlatformError>;
+    /// Platform-neutral admission domains (PLATFORM_BACKEND §3).
+    /// The default derives them from the legacy cgroup-shaped list so
+    /// existing implementations keep working unchanged.
+    fn admission_domains(
+        &self,
+    ) -> Result<Vec<admission::AdmissionDomainSnapshot>, PlatformError> {
+        Ok(self
+            .admission_cgroup_limits()?
+            .iter()
+            .map(admission::AdmissionDomainSnapshot::from_cgroup_limit)
+            .collect())
+    }
+    /// Legacy cgroup-shaped admission limits. Implementations that
+    /// provide [`Platform::admission_domains`] should re-implement this
+    /// by converting those snapshots (finite, measured domains only);
+    /// the default stays empty for implementations that only override
+    /// the legacy list above.
     fn admission_cgroup_limits(&self) -> Result<Vec<admission::CgroupMemoryLimit>, PlatformError> {
         Ok(Vec::new())
     }

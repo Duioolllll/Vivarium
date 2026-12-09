@@ -863,6 +863,19 @@ fn probe_cgroup(root: &Path, id: &str) -> CgroupProbe {
     result
 }
 
+// An empty cgroup directory can outlive its container (for example after
+// `docker rm`), so presence alone is not evidence that it still runs
+// anything. Only `populated 1` in `cgroup.events` is; an unreadable or
+// unpopulated file counts as not populated.
+fn cgroup_populated(path: &Path) -> bool {
+    fs::read_to_string(path.join("cgroup.events")).is_ok_and(|events| {
+        events.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some("populated") && fields.next() == Some("1")
+        })
+    })
+}
+
 fn released_expired(released_at: Option<i64>, now: i64) -> bool {
     released_at
         .is_some_and(|released_at| now.saturating_sub(released_at) >= RELEASED_RETENTION_SECS)
@@ -1149,7 +1162,14 @@ impl Tracker {
     }
 
     fn cgroup(&self, endpoint: &Endpoint, id: &str) -> CgroupProbe {
-        if endpoint.uses_local_cgroups() {
+        // A named context is local when the socket it resolved to is a
+        // local Unix socket. `context_sockets` only gains an entry from
+        // `Endpoint::context_socket`, which canonicalizes a Unix socket
+        // and yields nothing for remote (tcp/ssh) contexts, and
+        // `socket_for` likewise only returns a direct Unix socket, so
+        // either source proves the endpoint's daemon is on this host.
+        // Remote endpoints get no local cgroup probing, as before.
+        if endpoint.uses_local_cgroups() || socket_for(endpoint, &self.context_sockets).is_some() {
             probe_cgroup(&self.cgroup_root, id)
         } else {
             CgroupProbe::Unknown
@@ -1387,12 +1407,23 @@ impl Tracker {
                         // evidence (remote daemon, or the cgroup is gone)
                         // fall through to removal, as before.
                         None => {
-                            let live = match self.cgroup(&endpoint, container_id(&key)) {
-                                CgroupProbe::Present(path) => Some(path),
-                                _ => cgroup.as_ref().and_then(|evidence| {
-                                    evidence.still_present().then(|| evidence.path.clone())
-                                }),
-                            };
+                            // Only a populated cgroup counts as live here:
+                            // an empty directory can outlive `docker rm`
+                            // and must not hold the reservation forever.
+                            // This check is local to this keep decision;
+                            // other probe uses are unchanged.
+                            let mut candidates = Vec::new();
+                            if let CgroupProbe::Present(path) =
+                                self.cgroup(&endpoint, container_id(&key))
+                            {
+                                candidates.push(path);
+                            }
+                            if let Some(evidence) = cgroup.as_ref() {
+                                if evidence.still_present() {
+                                    candidates.push(evidence.path.clone());
+                                }
+                            }
+                            let live = candidates.into_iter().find(|path| cgroup_populated(path));
                             if let Some(path) = live {
                                 let usage: Option<u64> =
                                     fs::read_to_string(path.join("memory.current"))
@@ -3194,6 +3225,208 @@ esac
             .unwrap();
         assert!(reservations(&mut admission).is_empty());
         assert!(store.docker_reservations().unwrap().is_empty());
+    }
+
+    struct ObservedFixture {
+        store: Store,
+        admission: Admission,
+        tracker: Tracker,
+        id: String,
+        row_endpoint: Endpoint,
+        group: PathBuf,
+        socket_b: PathBuf,
+        _listeners: Vec<std::os::unix::net::UnixListener>,
+        _directory: tempfile::TempDir,
+    }
+
+    impl ObservedFixture {
+        fn empty_inventory(&mut self, repointed_socket: Option<PathBuf>) {
+            self.tracker
+                .reconcile_observation(
+                    &mut self.store,
+                    &mut self.admission,
+                    self.row_endpoint.clone(),
+                    repointed_socket,
+                    Scan {
+                        keys: vec![self.id.clone()],
+                        active_at_start: BTreeSet::new(),
+                        result: Ok(Vec::new()),
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    // A container with a fake local cgroup, first observed running through
+    // the endpoint built by `make_endpoint`. `initial_socket` is the socket
+    // the observation resolves that endpoint to, as the probe thread would
+    // report it for a named context.
+    fn observed_fixture(
+        populated: &str,
+        make_endpoint: impl Fn(&Path) -> Endpoint,
+        initial_socket: impl Fn(&Path) -> Option<PathBuf>,
+    ) -> ObservedFixture {
+        let directory = tempfile::tempdir().unwrap();
+        let socket_a = directory.path().join("a.sock");
+        let listener_a = std::os::unix::net::UnixListener::bind(&socket_a).unwrap();
+        let socket_b_path = directory.path().join("b.sock");
+        let listener_b = std::os::unix::net::UnixListener::bind(&socket_b_path).unwrap();
+        let socket_b = socket_b_path.canonicalize().unwrap();
+        let endpoint = make_endpoint(&socket_a);
+        let cid = "a".repeat(64);
+        let cgroup_root = directory.path().join("cgroups");
+        let group = cgroup_root
+            .join("system.slice")
+            .join(format!("docker-{cid}.scope"));
+        fs::create_dir_all(&group).unwrap();
+        fs::write(
+            group.join("cgroup.events"),
+            format!("populated {populated}\n"),
+        )
+        .unwrap();
+        fs::write(group.join("memory.current"), "17\n").unwrap();
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+        tracker.cgroup_root = cgroup_root;
+        let discovery = Discovery {
+            endpoint: endpoint.clone(),
+            selector: Selector::Run,
+        };
+        let pending = tracker.watch(&mut store, &discovery, 50, None).unwrap();
+        tracker.handoff(&mut admission, &pending);
+        let container = fake_container('a', &pending, "");
+        tracker
+            .reconcile_observation(
+                &mut store,
+                &mut admission,
+                endpoint,
+                initial_socket(&socket_a),
+                Scan {
+                    keys: vec![pending],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(vec![container]),
+                },
+            )
+            .unwrap();
+        let id = format!("docker:{cid}");
+        let row_endpoint = tracker.reservations[&id].endpoint.clone();
+        ObservedFixture {
+            store,
+            admission,
+            tracker,
+            id,
+            row_endpoint,
+            group,
+            socket_b,
+            _listeners: vec![listener_a, listener_b],
+            _directory: directory,
+        }
+    }
+
+    #[test]
+    fn missing_from_successful_inventory_keeps_named_context_row_while_local_cgroup_populated() {
+        let mut fixture = observed_fixture(
+            "1",
+            |_| Endpoint {
+                flags: vec!["--context=fixture".into()],
+                env: BTreeMap::new(),
+            },
+            |socket| Some(socket.canonicalize().unwrap()),
+        );
+        // The container runs on a daemon reached through a named context
+        // that resolves to a local socket, so its first observation must
+        // capture the host cgroup as evidence.
+        let rows = fixture.store.docker_reservations().unwrap();
+        assert!(matches!(
+            &rows[&fixture.id].kind,
+            Kind::Container { cgroup: Some(evidence), .. } if evidence.path == fixture.group
+        ));
+        drop(rows);
+        assert_eq!(
+            reservations(&mut fixture.admission),
+            BTreeMap::from([(fixture.id.clone(), 50)])
+        );
+
+        // The context is repointed at a second local daemon whose
+        // successful inventory is empty, but the container's local cgroup
+        // is still populated: keep reserving, refreshing usage from it.
+        fixture.empty_inventory(Some(fixture.socket_b.clone()));
+        assert_eq!(
+            reservations(&mut fixture.admission),
+            BTreeMap::from([(fixture.id.clone(), 33)])
+        );
+        let rows = fixture.store.docker_reservations().unwrap();
+        assert!(matches!(
+            &rows[&fixture.id].kind,
+            Kind::Container {
+                running: true,
+                usage: Some(17),
+                cgroup: Some(_),
+                released_at: None,
+            }
+        ));
+    }
+
+    #[test]
+    fn missing_from_successful_inventory_removes_named_context_row_when_cgroup_unpopulated() {
+        let mut fixture = observed_fixture(
+            "0",
+            |_| Endpoint {
+                flags: vec!["--context=fixture".into()],
+                env: BTreeMap::new(),
+            },
+            |socket| Some(socket.canonicalize().unwrap()),
+        );
+        let rows = fixture.store.docker_reservations().unwrap();
+        assert!(matches!(
+            &rows[&fixture.id].kind,
+            Kind::Container { cgroup: Some(evidence), .. } if evidence.path == fixture.group
+        ));
+        drop(rows);
+        assert_eq!(
+            reservations(&mut fixture.admission),
+            BTreeMap::from([(fixture.id.clone(), 50)])
+        );
+
+        // As above, but the leftover cgroup directory is empty
+        // (`populated 0`, as after `docker rm`): it is no evidence of a
+        // live container, so the row must not be kept indefinitely.
+        fixture.empty_inventory(Some(fixture.socket_b.clone()));
+        assert!(reservations(&mut fixture.admission).is_empty());
+        assert!(fixture.store.docker_reservations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_from_successful_inventory_removes_direct_row_when_cgroup_unpopulated() {
+        let mut fixture = observed_fixture(
+            "0",
+            |socket| Endpoint {
+                flags: vec![format!(
+                    "--host=unix://{}",
+                    socket.canonicalize().unwrap().display()
+                )],
+                env: BTreeMap::new(),
+            },
+            |_| None,
+        );
+        let rows = fixture.store.docker_reservations().unwrap();
+        assert!(matches!(
+            &rows[&fixture.id].kind,
+            Kind::Container { cgroup: Some(evidence), .. } if evidence.path == fixture.group
+        ));
+        drop(rows);
+        assert_eq!(
+            reservations(&mut fixture.admission),
+            BTreeMap::from([(fixture.id.clone(), 50)])
+        );
+
+        // A direct socket cannot be repointed, so this empty inventory is
+        // the owning daemon's; the unpopulated cgroup directory left
+        // behind by the removed container must not hold the row.
+        fixture.empty_inventory(None);
+        assert!(reservations(&mut fixture.admission).is_empty());
+        assert!(fixture.store.docker_reservations().unwrap().is_empty());
     }
 
     #[test]

@@ -385,7 +385,8 @@ impl Admission {
     }
 
     /// Retry the queue while excluding jobs that cannot begin launch yet.
-    /// An ineligible head pauses the retry because its only blocker must be memory.
+    /// An ineligible head pauses the retry. Reservations above total capacity
+    /// keep their tickets but are skipped when selecting the head.
     pub fn retry_next_eligible(
         &mut self,
         sample: impl Into<AdmissionSample>,
@@ -554,42 +555,48 @@ impl Admission {
         requested: Option<&AgentId>,
         eligible: impl Fn(&AgentId) -> bool,
     ) -> Option<Decision> {
-        let head = self.queue.peek()?;
-        let head_id = &head.job.id;
+        let first = self.queue.peek()?;
+        let mut memory = self.check_memory(sample, None);
+        // Leave all tickets in place so a reservation that becomes possible
+        // again retains its priority and FIFO position.
+        let mut possible = self.queue.iter().enumerate().filter(|(_, pending)| {
+            !memory.exceeds_capacity(self.estimate(pending.job.expected_peak_bytes))
+        });
+        let head = possible.next();
+        let (head_index, head_pending) = head.unwrap_or((0, first));
+        let head_id = &head_pending.job.id;
         if !eligible(head_id) {
             return None;
         }
-        let mut backfill_count = self.backfills.get(head_id).copied().unwrap_or_default();
-        let mut memory = self.check_memory(sample, head.job.expected_peak_bytes);
+        let mut backfill_count = head
+            .and_then(|_| self.backfills.get(head_id))
+            .copied()
+            .unwrap_or_default();
         let active_agents = self.agents.len();
-        let head_reason = if memory.exceeds_capacity(memory.r_new_bytes) {
+        let head_estimate = self.estimate(head_pending.job.expected_peak_bytes);
+        let head_reason = if head.is_none() {
             Reason::ReservationExceedsCapacity
         } else if active_agents >= self.config.max_agents {
             Reason::MaxAgents
         } else if self.blocked {
             Reason::Pressure
-        } else if !memory.fits() {
+        } else if !memory.fits_bytes(head_estimate) {
             Reason::Memory
         } else {
             Reason::Admitted
         };
-        let backfill = if matches!(
-            head_reason,
-            Reason::Memory | Reason::ReservationExceedsCapacity
-        ) && active_agents < self.config.max_agents
-            && !self.blocked
+        let backfill = if head_reason == Reason::Memory
             && backfill_count < self.config.backfill_limit
             && memory.fits_bytes(0)
         {
-            self.queue.iter().enumerate().skip(1).find(|(_, pending)| {
+            possible.find(|(_, pending)| {
                 let estimate = self.estimate(pending.job.expected_peak_bytes);
-                !memory.exceeds_capacity(estimate)
-                    && memory.fits_bytes(estimate)
-                    && eligible(&pending.job.id)
+                memory.fits_bytes(estimate) && eligible(&pending.job.id)
             })
         } else {
             None
         };
+        drop(possible);
         let (index, pending) = if let Some(id) = requested {
             self.queue
                 .iter()
@@ -597,13 +604,13 @@ impl Admission {
                 .find(|(_, pending)| pending.job.id == *id)
                 .expect("the job has a queue ticket")
         } else {
-            backfill.unwrap_or((0, head))
+            backfill.unwrap_or((head_index, head_pending))
         };
         memory.r_new_bytes = self.estimate(pending.job.expected_peak_bytes);
-        let reason = if index == 0 {
-            head_reason
-        } else if memory.exceeds_capacity(memory.r_new_bytes) {
+        let reason = if memory.exceeds_capacity(memory.r_new_bytes) {
             Reason::ReservationExceedsCapacity
+        } else if index == head_index {
+            head_reason
         } else if backfill.is_some_and(|(position, _)| position == index) {
             backfill_count += 1;
             self.backfills.insert(head_id.clone(), backfill_count);
@@ -955,6 +962,67 @@ mod tests {
             assert!(next.admitted());
         }
         assert!(admission.retry_next(roomy).is_none());
+    }
+
+    #[test]
+    fn oversized_head_yields_without_spending_backfills_and_keeps_its_place() {
+        let mut admission = Admission::new(AdmissionConfig::default());
+        let idle = host(100, 100);
+        let oversized = job("oversized", Interactive, Some(90));
+        assert_eq!(
+            admission.submit(oversized.clone(), idle).unwrap().reason,
+            Reason::ReservationExceedsCapacity
+        );
+        for index in 0..5 {
+            let decision = admission
+                .submit(job(index, Interactive, Some(10)), host(100, 15))
+                .unwrap();
+            assert!(!decision.admitted());
+        }
+        for index in 0..5 {
+            let decision = admission.retry_next(idle).unwrap();
+            assert_eq!(decision.id.0, index.to_string());
+            assert!(decision.admitted());
+            assert_eq!(decision.backfill_count, 0);
+        }
+        let decision = admission.retry_next(idle).unwrap();
+        assert_eq!(decision.id, oversized.id);
+        assert_eq!(decision.reason, Reason::ReservationExceedsCapacity);
+        assert_eq!(decision.queue_position, 1);
+
+        let next = job("next", Interactive, Some(50));
+        assert!(!admission.submit(next.clone(), idle).unwrap().admitted());
+        let roomy = host(300, 300);
+        let decision = admission.retry_next(roomy).unwrap();
+        assert_eq!(decision.id, oversized.id);
+        assert!(decision.admitted());
+        let decision = admission.retry_next(roomy).unwrap();
+        assert_eq!(decision.id, next.id);
+        assert!(decision.admitted());
+    }
+
+    #[test]
+    fn oversized_ticket_leaves_backfill_budget_with_the_first_feasible_head() {
+        let mut admission = Admission::new(AdmissionConfig {
+            backfill_limit: 1,
+            ..AdmissionConfig::default()
+        });
+        let limited = host(100, 40);
+        for (id, bytes, reason) in [
+            ("oversized", 90, Reason::ReservationExceedsCapacity),
+            ("head", 50, Reason::Memory),
+            ("small", 10, Reason::Admitted),
+            ("waiting", 10, Reason::QueueOrder),
+        ] {
+            let decision = admission
+                .submit(job(id, Interactive, Some(bytes)), limited)
+                .unwrap();
+            assert_eq!(decision.reason, reason);
+        }
+        let decision = admission.retry_next(limited).unwrap();
+        assert_eq!(decision.id.0, "head");
+        assert_eq!(decision.reason, Reason::Memory);
+        assert_eq!(decision.backfill_count, 1);
     }
 
     #[test]

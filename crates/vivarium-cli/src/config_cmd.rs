@@ -79,11 +79,23 @@ fn repo_config() -> Result<Option<PathBuf>> {
 
 fn render_effective(global: Option<&str>, repo: Option<&str>) -> Result<String> {
     let config = Config::from_toml(global, repo)?;
+    let trusted = if repo.is_some() {
+        Some(Value::try_from(Config::from_toml(global, None)?)?)
+    } else {
+        None
+    };
     let global: Table = toml::from_str(global.unwrap_or_default())?;
     let repo: Table = toml::from_str(repo.unwrap_or_default())?;
     let table = Value::try_from(config)?.try_into::<Table>()?;
     let mut output = format!("# {APPLY_NOTE}\n# {DAEMON_NOTE}\n");
-    render_table(&mut output, &[], &table, Some(&global), Some(&repo))?;
+    render_table(
+        &mut output,
+        &[],
+        &table,
+        Some(&global),
+        Some(&repo),
+        trusted.as_ref().and_then(Value::as_table),
+    )?;
     Ok(output)
 }
 
@@ -93,6 +105,7 @@ fn render_table(
     table: &Table,
     global: Option<&Table>,
     repo: Option<&Table>,
+    trusted: Option<&Table>,
 ) -> Result<()> {
     use std::fmt::Write as _;
 
@@ -103,12 +116,19 @@ fn render_table(
         writeln!(output, "\n[{}]", path.join("."))?;
     }
     for (key, value) in table.iter().filter(|(_, value)| !value.is_table()) {
-        let source = if source_value(repo, key) {
-            "repo"
-        } else if source_value(global, key) {
+        let trusted_source = if source_value(global, key) {
             "global"
         } else {
             "default"
+        };
+        let repo_changed = source_value(repo, key)
+            && (key == "copy_untracked" || trusted.and_then(|table| table.get(key)) != Some(value));
+        let source = match (repo_changed, key.as_str()) {
+            (true, "match") if trusted_source == "global" => "global + repo",
+            (true, "match") => "default + repo",
+            (true, "memory_reserve_mb") => "repo floor",
+            (true, _) => "repo",
+            (false, _) => trusted_source,
         };
         let line = toml::to_string(&Table::from_iter([(key.clone(), value.clone())]))?;
         writeln!(output, "{} # {source}", line.trim_end())?;
@@ -137,6 +157,9 @@ fn render_table(
                 .and_then(|table| table.get(key))
                 .and_then(Value::as_table),
             repo.and_then(|table| table.get(key))
+                .and_then(Value::as_table),
+            trusted
+                .and_then(|table| table.get(key))
                 .and_then(Value::as_table),
         )?;
     }
@@ -213,21 +236,40 @@ mod tests {
     fn prints_effective_fields_with_source_comments() {
         let global =
             "[admission]\nmax_agents = 4\nheadroom = 0.25\n[agents.\"a.b\"]\ncmd = \"custom\"";
-        let repo = "[admission]\nmax_agents = 2\n[agents.codex]\npriority = \"background\"";
+        let repo = "[agents.codex]\nmemory_max_mb = 128";
         let rendered = render_effective(Some(global), Some(repo)).unwrap();
         for expected in [
-            "max_agents = 2 # repo",
+            "max_agents = 4 # global",
             "headroom = 0.25 # global",
             "backfill_limit = 3 # default",
             "cmd = \"custom\" # global",
             "hooks = \"codex-notify\" # default",
-            "priority = \"background\" # repo",
+            "memory_max_mb = 128 # repo",
         ] {
             assert!(rendered.contains(expected), "{rendered}");
         }
         let parsed = Config::from_toml(Some(&rendered), None).unwrap();
-        assert_eq!(parsed.admission.max_agents, 2);
+        assert_eq!(parsed.admission.max_agents, 4);
         assert_eq!(parsed.agents["a.b"].cmd, "custom");
+    }
+
+    #[test]
+    fn effective_config_comments_identify_clamped_values_and_repo_floors() {
+        let global = "agents.codex.memory_max_mb = 2000";
+        let repo = r#"
+            gate.build.match = ["make *"]
+            [agents.codex]
+            memory_max_mb = 3000
+            memory_reserve_mb = 500
+        "#;
+        let rendered = render_effective(Some(global), Some(repo)).unwrap();
+        for expected in [
+            "memory_max_mb = 2000 # global",
+            "memory_reserve_mb = 500 # repo floor",
+            "\"make *\"] # default + repo",
+        ] {
+            assert!(rendered.contains(expected), "{rendered}");
+        }
     }
 
     #[test]

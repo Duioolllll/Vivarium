@@ -1886,7 +1886,7 @@ fn resource_settings_resolve_each_source_and_persist_the_effective_values() {
     let mut engine = Engine::new(backend, paths).unwrap();
     let repo = dir.path().to_owned();
     let global = "[agents.codex]\nmemory_reserve_mb=1200\nmemory_max_mb=2500\ncpu_weight=700\ncpu_max=2\npriority=\"background\"";
-    let local = "[agents.codex]\nmemory_reserve_mb=1300\nmemory_max_mb=2800\ncpu_weight=600\ncpu_max=\"150%\"\npriority=\"interactive\"";
+    let local = "[agents.codex]\nmemory_reserve_mb=1300\nmemory_max_mb=2200\ncpu_max=\"150%\"";
     let partial = "[agents.codex]\nmemory_reserve_mb=1300\ncpu_max=0.5";
     let all_cli = Run {
         memory_reserve_bytes: Some(1400 * MIB),
@@ -1922,13 +1922,13 @@ fn resource_settings_resolve_each_source_and_persist_the_effective_values() {
             Some(global),
             Some(local),
             Run::default(),
-            [Repo; 5],
+            [Repo, Repo, Global, Repo, Global],
             (
                 1300 * MIB,
-                2800 * MIB,
-                Some(600),
+                2200 * MIB,
+                Some(700),
                 Some((150_000, 100_000)),
-                Priority::Interactive,
+                Priority::Background,
             ),
         ),
         (
@@ -2002,6 +2002,103 @@ fn resource_settings_resolve_each_source_and_persist_the_effective_values() {
 }
 
 #[test]
+fn repo_reserve_only_raises_the_trusted_or_automatic_estimate() {
+    use ResourceSource::*;
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(0);
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let repo = dir.path().to_owned();
+
+    for (history, global, floor, cli, expected) in [
+        (false, None, 800, None, (1500 * MB, Default)),
+        (false, None, 1600, None, (1600 * MIB, Repo)),
+        (true, None, 1600, None, (2000 * MIB, History)),
+        (true, None, 2000, None, (2000 * MIB, History)),
+        (true, None, 2200, None, (2200 * MIB, Repo)),
+        (true, None, 2200, Some(900 * MIB), (900 * MIB, Cli)),
+        (
+            true,
+            Some("agents.codex.memory_reserve_mb = 1200"),
+            800,
+            None,
+            (1200 * MIB, Global),
+        ),
+        (
+            true,
+            Some("agents.codex.memory_reserve_mb = 1200"),
+            1400,
+            None,
+            (1400 * MIB, Repo),
+        ),
+        (
+            true,
+            Some("admission.estimate_min_mb = 1600\nagents.codex.memory_reserve_mb = 1200"),
+            1400,
+            None,
+            (1600 * MB, Global),
+        ),
+    ] {
+        if history {
+            let signature = CommandSignature::new(&repo, &["codex".into()]);
+            engine
+                .store
+                .sample(
+                    &signature_string(&signature).unwrap(),
+                    &Sample {
+                        peak_bytes: 2000 * MIB,
+                        cpu_usec: 10,
+                        memory_source: UsageSource::Cgroup,
+                        cpu_source: UsageSource::Wait4,
+                    },
+                )
+                .unwrap();
+        }
+        let local = format!("agents.codex.memory_reserve_mb = {floor}");
+        let result = engine
+            .run(
+                Run {
+                    agent: "codex".into(),
+                    memory_reserve_bytes: cli,
+                    ..Run::default()
+                },
+                repo.clone(),
+                Config::from_toml(global, Some(&local)).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                result.memory_reserve_bytes,
+                result.resource_sources.memory_reserve
+            ),
+            expected
+        );
+        assert!(engine.admission.cancel(&result.id));
+    }
+
+    let config = Config::from_toml(
+        None,
+        Some("[agents.codex]\nmemory_reserve_mb = 900\nmemory_max_mb = 1000"),
+    )
+    .unwrap();
+    let capped = engine
+        .run(
+            Run {
+                agent: "codex".into(),
+                ..Run::default()
+            },
+            repo,
+            config,
+        )
+        .unwrap();
+    assert_eq!(capped.memory_reserve_bytes, 1000 * MIB);
+    assert_eq!(capped.resource_sources.memory_reserve, History);
+    assert_eq!(capped.resource_sources.memory_max, Repo);
+}
+
+#[test]
 fn manual_memory_max_caps_an_automatic_reserve_only_with_a_delegated_controller() {
     for process_group in [false, true] {
         let dir = TempDir::new().unwrap();
@@ -2060,15 +2157,15 @@ fn bad_resource_values_fail_before_getting_a_queue_ticket() {
         ),
         (
             Run {
-                memory_max_bytes: Some(0),
+                memory_max_bytes: Some(63 * MIB),
                 ..Run::default()
             },
-            "at least the memory reserve",
+            "--memory-max must be at least 64 MiB",
         ),
         (
             Run {
-                memory_reserve_bytes: Some(2 * MIB),
-                memory_max_bytes: Some(MIB),
+                memory_reserve_bytes: Some(65 * MIB),
+                memory_max_bytes: Some(64 * MIB),
                 ..Run::default()
             },
             "at least the memory reserve",
@@ -2096,10 +2193,10 @@ fn bad_resource_values_fail_before_getting_a_queue_ticket() {
         ),
         (
             Run {
-                cpu_max: Some(-0.5),
+                cpu_max: Some(0.049),
                 ..Run::default()
             },
-            "greater than zero",
+            "--cpu-max must be at least 0.05 cores",
         ),
     ] {
         let err = engine
@@ -2131,7 +2228,7 @@ fn manual_reserve_uses_the_memory_ledger_and_respects_capacity_and_pressure() {
     let backend = FakePlatform::default();
     backend.0.lock().unwrap().available = Some(1200 * MB + 2 * MIB - 1);
     let mut engine = Engine::new(backend.clone(), paths).unwrap();
-    let config = Config::from_toml(None, Some("[admission]\nestimate_min_mb=2")).unwrap();
+    let config = Config::from_toml(Some("[admission]\nestimate_min_mb=2"), None).unwrap();
     let run = || Run {
         agent: "codex".into(),
         memory_reserve_bytes: Some(2 * MIB),
@@ -2156,7 +2253,7 @@ fn manual_reserve_uses_the_memory_ledger_and_respects_capacity_and_pressure() {
     let at_capacity = engine.run(run(), repo, config).unwrap();
     assert_eq!(at_capacity.reason.as_deref(), Some("max_agents"));
 
-    let floored = Config::from_toml(None, Some("[admission]\nestimate_min_mb=3")).unwrap();
+    let floored = Config::from_toml(Some("[admission]\nestimate_min_mb=3"), None).unwrap();
     let view = engine.run(run(), dir.path().to_owned(), floored).unwrap();
     assert_eq!(view.memory_reserve_bytes, 3 * MB);
 }
@@ -2226,7 +2323,7 @@ fn resume_keeps_the_stored_resources_and_readmits_after_config_edits() {
         .unwrap();
     engine.await_work();
     assert_eq!(state_reply(&mut engine, "stop", &view.id), AgentState::Done);
-    std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n[agents.codex]\nmemory_reserve_mb=1\nmemory_max_mb=2\ncpu_weight=5\ncpu_max=0.5\npriority=\"interactive\"").unwrap();
+    std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n[agents.codex]\nmemory_reserve_mb=1\nmemory_max_mb=64\ncpu_weight=5\ncpu_max=0.5\npriority=\"interactive\"").unwrap();
     drop(engine);
 
     backend.0.lock().unwrap().available = Some(1500 * MB);
@@ -2581,7 +2678,7 @@ fn history_quantile_inflation_and_minimum_change_the_agent_estimate() {
         ),
     ] {
         let toml = format!("[admission]\n{settings}");
-        let config = Config::from_toml(None, Some(&toml)).unwrap();
+        let config = Config::from_toml(Some(&toml), None).unwrap();
         let run = Run {
             agent: "codex".into(),
             repo: repo.clone(),

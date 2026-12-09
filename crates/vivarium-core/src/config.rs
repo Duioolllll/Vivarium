@@ -2,12 +2,17 @@
 
 use crate::{Priority, MIB};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path},
+};
 use toml::Value;
 
 pub const GLOBAL_PATH: &str = ".config/vivarium/vivarium.toml";
 pub const REPO_PATH: &str = ".vivarium/vivarium.toml";
 pub const MB: u64 = 1_000_000;
+pub const MIN_MEMORY_MAX_MB: u64 = 64;
+pub const MIN_CPU_MAX_CORES: f64 = 0.05;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -21,6 +26,21 @@ pub enum ConfigError {
     Invalid(&'static str),
     #[error("gate.build.fail_open must be false")]
     FailOpen,
+    #[error("{0} can only be set in the global config")]
+    GlobalOnly(String),
+    #[error("unknown repo config key {0}")]
+    UnknownRepoKey(String),
+    #[error("invalid repo config {0}")]
+    InvalidRepo(String),
+    #[error("{key} must be at least {minimum}")]
+    BelowMinimum { key: String, minimum: String },
+    #[error("{reserve} ({reserve_source}) exceeds {max} ({max_source})")]
+    ReserveExceedsMax {
+        reserve: String,
+        reserve_source: &'static str,
+        max: String,
+        max_source: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +55,8 @@ pub struct Config {
     pub history: HistoryConfig,
     #[serde(skip)]
     agent_sources: BTreeMap<String, ResourceSources>,
+    #[serde(skip)]
+    repo_reserves_without_global: BTreeSet<String>,
     pub worktree: WorktreeConfig,
     /// Let the daemon stop a workload without a checkpoint under critical memory pressure.
     pub allow_eviction_without_checkpoint: bool,
@@ -50,6 +72,7 @@ impl Default for Config {
             external: ExternalConfig::default(),
             history: HistoryConfig::default(),
             agent_sources: BTreeMap::new(),
+            repo_reserves_without_global: BTreeSet::new(),
             agents: BTreeMap::from([(
                 "codex".into(),
                 AgentConfig {
@@ -282,22 +305,30 @@ pub enum CpuMax {
 
 impl CpuMax {
     pub fn cores(&self) -> Result<f64, &'static str> {
+        validate_cpu_cores(self.parsed_cores()?)
+    }
+
+    fn parsed_cores(&self) -> Result<f64, &'static str> {
         match self {
-            Self::Cores(cores) => validate_cpu_cores(*cores),
-            Self::Percent(value) if value.ends_with('%') => parse_cpu_cores(value),
+            Self::Cores(cores) => Ok(*cores),
+            Self::Percent(value) if value.ends_with('%') => parse_cpu_number(value),
             Self::Percent(_) => Err("a CPU max string must be a percentage"),
         }
     }
 }
 
 pub fn parse_cpu_cores(value: &str) -> Result<f64, &'static str> {
+    validate_cpu_cores(parse_cpu_number(value)?)
+}
+
+fn parse_cpu_number(value: &str) -> Result<f64, &'static str> {
     let (number, divisor) = value
         .strip_suffix('%')
         .map_or((value, 1.0), |number| (number, 100.0));
     let number = number
         .parse::<f64>()
         .map_err(|_| "CPU max must be a number of cores or a percentage")?;
-    validate_cpu_cores(number / divisor)
+    Ok(number / divisor)
 }
 
 fn validate_cpu_cores(cores: f64) -> Result<f64, &'static str> {
@@ -396,20 +427,14 @@ impl Default for WorktreeConfig {
 }
 
 impl Config {
-    /// Merge repo keys over global keys. Tables merge recursively and arrays replace.
-    /// The caller reads both optional files and passes their contents here.
+    /// Apply the trusted global config, then validate and constrain the repo layer.
     pub fn from_toml(global: Option<&str>, repo: Option<&str>) -> Result<Self, ConfigError> {
         let default = Self::default();
         let agents = Value::try_from(&default.agents).expect("default agents are TOML-compatible");
         let mut merged = Value::Table(toml::Table::from_iter([("agents".into(), agents)]));
         let mut agent_sources = BTreeMap::<String, ResourceSources>::new();
-        for (layer, input, source) in [
-            ("global", global, ResourceSource::Global),
-            ("repo", repo, ResourceSource::Repo),
-        ] {
-            let Some(input) = input else { continue };
-            let table: Value =
-                toml::from_str(input).map_err(|source| ConfigError::Parse { layer, source })?;
+        if let Some(global) = global {
+            let table: Value = parse_layer(global, "global")?;
             if table
                 .get("gate")
                 .and_then(|gate| gate.get("build"))
@@ -421,7 +446,7 @@ impl Config {
             }
             if let Some(agents) = table.get("agents").and_then(Value::as_table) {
                 for (name, agent) in agents {
-                    let sources = agent_sources.entry(name.clone()).or_default();
+                    let mut sources = ResourceSources::default();
                     for (field, slot) in [
                         ("memory_reserve_mb", &mut sources.memory_reserve),
                         ("memory_max_mb", &mut sources.memory_max),
@@ -430,26 +455,160 @@ impl Config {
                         ("priority", &mut sources.priority),
                     ] {
                         if agent.get(field).is_some() {
-                            *slot = source;
+                            *slot = ResourceSource::Global;
                         }
+                    }
+                    if sources != ResourceSources::default() {
+                        agent_sources.insert(name.clone(), sources);
                     }
                 }
             }
             merge(&mut merged, table);
         }
-        let mut config: Self = merged.try_into().map_err(|source| ConfigError::Parse {
+        let mut config = Self::decode(merged.clone())?;
+        config.agent_sources = agent_sources;
+        if let Some(repo) = repo {
+            let repo: Value = parse_layer(repo, "repo")?;
+            let table = repo.as_table().expect("a TOML document is a table");
+            validate_repo_keys(table, &config.agents, &mut Vec::new())?;
+            merge(&mut merged, repo.clone());
+            let overlay = Self::decode(merged)?;
+            config.apply_repo(&repo, overlay)?;
+        }
+        config.validate_reserves()?;
+        Ok(config)
+    }
+
+    fn decode(value: Value) -> Result<Self, ConfigError> {
+        if let Some(agents) = value.get("agents").and_then(Value::as_table) {
+            for (name, agent) in agents {
+                if agent
+                    .get("memory_max_mb")
+                    .and_then(Value::as_integer)
+                    .is_some_and(|mb| mb < MIN_MEMORY_MAX_MB as i64)
+                {
+                    return Err(ConfigError::BelowMinimum {
+                        key: config_key(&["agents", name, "memory_max_mb"]),
+                        minimum: format!("{MIN_MEMORY_MAX_MB} MiB"),
+                    });
+                }
+            }
+        }
+        let config: Self = value.try_into().map_err(|source| ConfigError::Parse {
             layer: "merged",
             source,
         })?;
-        // Omit empty entries so serializing and re-reading old configs is lossless.
-        agent_sources.retain(|_, sources| *sources != ResourceSources::default());
-        config.agent_sources = agent_sources;
         config.validate()?;
         Ok(config)
     }
 
+    fn apply_repo(&mut self, repo: &Value, overlay: Self) -> Result<(), ConfigError> {
+        let build = &mut self.gate.build;
+        if let Some(repo) = repo.get("gate").and_then(|gate| gate.get("build")) {
+            if repo.get("match").is_some() {
+                union_patterns(&mut build.patterns, overlay.gate.build.patterns);
+            }
+            if repo.get("max_wait_s").is_some() && overlay.gate.build.max_wait_s == 0 {
+                return Err(ConfigError::InvalidRepo(
+                    "gate.build.max_wait_s (must be at least 1 second)".into(),
+                ));
+            }
+        }
+        build.max_wait_s = build.max_wait_s.min(overlay.gate.build.max_wait_s);
+        let docker = &mut self.external.docker;
+        if repo
+            .get("external")
+            .and_then(|external| external.get("docker"))
+            .and_then(|docker| docker.get("match"))
+            .is_some()
+        {
+            union_patterns(&mut docker.patterns, overlay.external.docker.patterns);
+        }
+        docker.reserve_mb = docker.reserve_mb.max(overlay.external.docker.reserve_mb);
+        if repo
+            .get("worktree")
+            .and_then(|worktree| worktree.get("copy_untracked"))
+            .is_some()
+        {
+            for entry in &overlay.worktree.copy_untracked {
+                let path = Path::new(entry);
+                if path.is_absolute() || path.components().any(|part| part == Component::ParentDir)
+                {
+                    return Err(ConfigError::InvalidRepo(format!(
+                        "worktree.copy_untracked path {entry:?} must stay inside the repository"
+                    )));
+                }
+            }
+        }
+        self.worktree = overlay.worktree;
+
+        for (name, agent) in &mut self.agents {
+            let overlaid = &overlay.agents[name];
+            let mut sources = self.agent_sources.get(name).copied().unwrap_or_default();
+            if let Some(floor) = overlaid.memory_reserve_mb {
+                let reserve_bytes = |mb| self.admission.floor_bytes(mb * MIB);
+                if agent.memory_reserve_mb.map_or(true, |trusted| {
+                    reserve_bytes(floor) > reserve_bytes(trusted)
+                }) {
+                    if agent.memory_reserve_mb.is_none() {
+                        self.repo_reserves_without_global.insert(name.clone());
+                    }
+                    agent.memory_reserve_mb = Some(floor);
+                    sources.memory_reserve = ResourceSource::Repo;
+                }
+            }
+            if let Some(cap) = overlaid.memory_max_mb {
+                if agent.memory_max_mb.map_or(true, |trusted| cap < trusted) {
+                    agent.memory_max_mb = Some(cap);
+                    sources.memory_max = ResourceSource::Repo;
+                }
+            }
+            if let Some(cap) = &overlaid.cpu_max {
+                let cores = |cap: &CpuMax| cap.cores().expect("validated CPU max");
+                if agent
+                    .cpu_max
+                    .as_ref()
+                    .map_or(true, |trusted| cores(cap) < cores(trusted))
+                {
+                    agent.cpu_max = Some(cap.clone());
+                    sources.cpu_max = ResourceSource::Repo;
+                }
+            }
+            if sources != ResourceSources::default() {
+                self.agent_sources.insert(name.clone(), sources);
+            }
+        }
+        Ok(())
+    }
+
     pub fn resource_sources(&self, agent: &str) -> ResourceSources {
         self.agent_sources.get(agent).copied().unwrap_or_default()
+    }
+
+    /// The repo supplies a floor for the history/default estimate.
+    pub fn repo_reserve_needs_estimate(&self, agent: &str) -> bool {
+        self.repo_reserves_without_global.contains(agent)
+    }
+
+    fn validate_reserves(&self) -> Result<(), ConfigError> {
+        for (name, agent) in &self.agents {
+            if let (Some(reserve), Some(max)) = (agent.memory_reserve_mb, agent.memory_max_mb) {
+                if reserve > max {
+                    let sources = self.resource_sources(name);
+                    let layer = |source| match source {
+                        ResourceSource::Repo => "repo",
+                        _ => "global",
+                    };
+                    return Err(ConfigError::ReserveExceedsMax {
+                        reserve: config_key(&["agents", name, "memory_reserve_mb"]),
+                        reserve_source: layer(sources.memory_reserve),
+                        max: config_key(&["agents", name, "memory_max_mb"]),
+                        max_source: layer(sources.memory_max),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -537,7 +696,20 @@ impl Config {
                 return Err(ConfigError::Invalid(key));
             }
         }
-        for agent in self.agents.values() {
+        for (name, agent) in &self.agents {
+            if let Some(cpu_max) = &agent.cpu_max {
+                let cores = cpu_max
+                    .parsed_cores()
+                    .ok()
+                    .filter(|cores| cores.is_finite())
+                    .ok_or(ConfigError::Invalid("agents.*.cpu_max"))?;
+                if cores < MIN_CPU_MAX_CORES {
+                    return Err(ConfigError::BelowMinimum {
+                        key: config_key(&["agents", name, "cpu_max"]),
+                        minimum: format!("{MIN_CPU_MAX_CORES} cores (5%)"),
+                    });
+                }
+            }
             for (valid, key) in [
                 (
                     agent
@@ -557,13 +729,6 @@ impl Config {
                         .map_or(true, |weight| (1..=10_000).contains(&weight)),
                     "agents.*.cpu_weight",
                 ),
-                (
-                    agent
-                        .cpu_max
-                        .as_ref()
-                        .map_or(true, |max| max.cores().is_ok()),
-                    "agents.*.cpu_max",
-                ),
             ] {
                 if !valid {
                     return Err(ConfigError::Invalid(key));
@@ -572,6 +737,80 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn parse_layer(input: &str, layer: &'static str) -> Result<Value, ConfigError> {
+    toml::from_str(input).map_err(|source| ConfigError::Parse { layer, source })
+}
+
+fn config_key(path: &[&str]) -> String {
+    path.iter()
+        .map(|key| {
+            if !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+            {
+                (*key).to_owned()
+            } else {
+                format!("{key:?}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn validate_repo_keys<'a>(
+    table: &'a toml::Table,
+    agents: &BTreeMap<String, AgentConfig>,
+    path: &mut Vec<&'a str>,
+) -> Result<(), ConfigError> {
+    for (key, value) in table {
+        path.push(key);
+        match path.as_slice() {
+            ["agents", name] if !agents.contains_key(*name) => {
+                return Err(ConfigError::GlobalOnly(config_key(path)));
+            }
+            ["agents" | "gate" | "external" | "worktree"]
+            | ["agents", _]
+            | ["gate", "build"]
+            | ["external", "docker"] => {
+                let child = value
+                    .as_table()
+                    .ok_or_else(|| ConfigError::InvalidRepo(config_key(path)))?;
+                validate_repo_keys(child, agents, path)?;
+            }
+            ["admission"
+            | "scheduler"
+            | "pressure"
+            | "history"
+            | "allow_eviction_without_checkpoint"]
+            | ["agents", _, "cmd" | "hooks" | "priority" | "cpu_weight"]
+            | ["gate", "build", "tokens" | "timeout_policy" | "fail_open"] => {
+                let mut value = value;
+                while let Some((key, child)) =
+                    value.as_table().and_then(|table| table.iter().next())
+                {
+                    path.push(key);
+                    value = child;
+                }
+                return Err(ConfigError::GlobalOnly(config_key(path)));
+            }
+            ["agents", _, "memory_max_mb" | "memory_reserve_mb" | "cpu_max"]
+            | ["gate", "build", "match" | "max_wait_s"]
+            | ["external", "docker", "match" | "reserve_mb"]
+            | ["worktree", "copy_untracked"] => {}
+            _ => return Err(ConfigError::UnknownRepoKey(config_key(path))),
+        }
+        path.pop();
+    }
+    Ok(())
+}
+
+fn union_patterns(trusted: &mut Vec<String>, repo: Vec<String>) {
+    let mut seen = BTreeSet::new();
+    trusted.extend(repo);
+    trusted.retain(|pattern| seen.insert(pattern.clone()));
 }
 
 fn valid_psi(value: f64) -> bool {
@@ -654,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn repo_overrides_leaves_and_replaces_arrays() {
+    fn global_settings_are_retained_and_repo_can_replace_copy_list() {
         let config = Config::from_toml(
             Some(
                 r#"
@@ -666,8 +905,15 @@ mod tests {
                 estimate_quantile = 0.95
                 max_agents = 2
                 backfill_limit = 5
+                estimate_gamma = 1.2
+                estimate_min_mb = 1800
+                [pressure.memory]
+                psi_full_avg10 = 9
+                throttle_max_s = 8
                 [gate.build]
-                tokens = "auto"
+                tokens = 3
+                [agents.opencode]
+                cmd = "opencode"
                 [agents.codex]
                 cmd = "/usr/bin/codex"
                 [worktree]
@@ -676,18 +922,6 @@ mod tests {
             ),
             Some(
                 r#"
-                [admission]
-                estimate_gamma = 1.2
-                estimate_min_mb = 1800
-                max_agents = 3
-                backfill_limit = 0
-                [pressure.memory]
-                psi_full_avg10 = 9
-                throttle_max_s = 8
-                [gate.build]
-                tokens = 3
-                [agents.opencode]
-                cmd = "opencode"
                 [worktree]
                 copy_untracked = []
             "#,
@@ -701,8 +935,8 @@ mod tests {
         assert_eq!(config.admission.estimate_quantile, 0.95);
         assert_eq!(config.admission.estimate_gamma, 1.2);
         assert_eq!(config.admission.estimate_min_mb, 1800);
-        assert_eq!(config.admission.max_agents, 3);
-        assert_eq!(config.admission.backfill_limit, 0);
+        assert_eq!(config.admission.max_agents, 2);
+        assert_eq!(config.admission.backfill_limit, 5);
         let serialized = toml::to_string(&config).unwrap();
         assert_eq!(Config::from_toml(Some(&serialized), None).unwrap(), config);
         assert_eq!(config.pressure.memory.psi_full_avg10, 9.0);
@@ -719,17 +953,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_fail_open_in_either_file_even_if_overridden() {
+    fn rejects_global_fail_open_even_if_overridden() {
         let on = "[gate.build]\nfail_open = true";
         let off = "[gate.build]\nfail_open = false";
         assert!(matches!(
             Config::from_toml(Some(on), Some(off)),
             Err(ConfigError::FailOpen)
         ));
-        assert!(matches!(
-            Config::from_toml(Some(off), Some(on)),
-            Err(ConfigError::FailOpen)
-        ));
+        for repo in [off, on] {
+            assert_eq!(
+                Config::from_toml(Some(off), Some(repo))
+                    .unwrap_err()
+                    .to_string(),
+                "gate.build.fail_open can only be set in the global config"
+            );
+        }
         assert!(toml::from_str::<Config>(on).is_err());
     }
 
@@ -757,9 +995,9 @@ mod tests {
 
     #[test]
     fn manual_resource_values_and_history_policy_validate() {
-        let config = Config::from_toml(None, Some(
+        let config = Config::from_toml(Some(
             "[agents.codex]\ncpu_max = 2\nmemory_reserve_mb = 1\n[history]\nlimited_growth = 1.5",
-        )).unwrap();
+        ), None).unwrap();
         assert_eq!(
             config.agents["codex"].cpu_max.as_ref().unwrap().cores(),
             Ok(2.0)
@@ -787,6 +1025,279 @@ mod tests {
         ] {
             assert!(Config::from_toml(None, Some(input)).is_err(), "{input}");
         }
+    }
+
+    macro_rules! rejects_global_only {
+        ($test:ident, $repo:literal, $key:literal) => {
+            #[test]
+            fn $test() {
+                let error = Config::from_toml(None, Some($repo)).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    concat!($key, " can only be set in the global config")
+                );
+            }
+        };
+    }
+
+    rejects_global_only!(
+        rejects_repo_cmd,
+        "agents.codex.cmd = 'other'",
+        "agents.codex.cmd"
+    );
+    rejects_global_only!(
+        rejects_repo_hooks,
+        "agents.codex.hooks = 'other'",
+        "agents.codex.hooks"
+    );
+    rejects_global_only!(
+        rejects_repo_agent_definition,
+        "agents.new.memory_max_mb = 128",
+        "agents.new"
+    );
+    rejects_global_only!(
+        rejects_repo_priority,
+        "agents.codex.priority = 'background'",
+        "agents.codex.priority"
+    );
+    rejects_global_only!(
+        rejects_repo_cpu_weight,
+        "agents.codex.cpu_weight = 200",
+        "agents.codex.cpu_weight"
+    );
+    rejects_global_only!(
+        rejects_repo_admission,
+        "admission.max_agents = 2",
+        "admission.max_agents"
+    );
+    rejects_global_only!(
+        rejects_repo_scheduler,
+        "scheduler.workers = 1",
+        "scheduler.workers"
+    );
+    rejects_global_only!(
+        rejects_repo_pressure,
+        "pressure.memory.psi_full_avg10 = 1",
+        "pressure.memory.psi_full_avg10"
+    );
+    rejects_global_only!(
+        rejects_repo_history,
+        "history.limited_ttl_days = 2",
+        "history.limited_ttl_days"
+    );
+    rejects_global_only!(
+        rejects_repo_eviction,
+        "allow_eviction_without_checkpoint = true",
+        "allow_eviction_without_checkpoint"
+    );
+    rejects_global_only!(
+        rejects_repo_tokens,
+        "gate.build.tokens = 2",
+        "gate.build.tokens"
+    );
+    rejects_global_only!(
+        rejects_repo_timeout_policy,
+        "gate.build.timeout_policy = 'retryable'",
+        "gate.build.timeout_policy"
+    );
+
+    #[test]
+    fn rejects_unknown_fields_in_both_layers() {
+        let input = "agents.codex.memory_max_mib = 128";
+        let global = Config::from_toml(Some(input), None).unwrap_err();
+        let ConfigError::Parse { source, .. } = global else {
+            panic!("expected the TOML error for the unknown key");
+        };
+        assert!(source
+            .to_string()
+            .contains("unknown field `memory_max_mib`"));
+        let local = Config::from_toml(None, Some(input)).unwrap_err();
+        assert_eq!(
+            local.to_string(),
+            "unknown repo config key agents.codex.memory_max_mib"
+        );
+        assert!(Config::from_toml(None, Some("agents = []")).is_err());
+    }
+
+    #[test]
+    fn repo_patterns_union_in_trusted_order_and_deduplicate() {
+        let global = r#"
+            gate.build.match = ["cargo *", "npm install", "cargo *"]
+            external.docker.match = ["docker run *", "docker build *"]
+        "#;
+        let repo = r#"
+            gate.build.match = ["npm install", "make *", "make *", "just *"]
+            external.docker.match = ["docker build *", "podman run *", "podman run *"]
+        "#;
+        let config = Config::from_toml(Some(global), Some(repo)).unwrap();
+        assert_eq!(
+            config.gate.build.patterns,
+            ["cargo *", "npm install", "make *", "just *"]
+        );
+        assert_eq!(
+            config.external.docker.patterns,
+            ["docker run *", "docker build *", "podman run *"]
+        );
+
+        let empty = "gate.build.match = []\nexternal.docker.match = []";
+        let config = Config::from_toml(None, Some(empty)).unwrap();
+        assert_eq!(
+            config.gate.build.patterns,
+            Config::default().gate.build.patterns
+        );
+        assert_eq!(
+            config.external.docker.patterns,
+            Config::default().external.docker.patterns
+        );
+    }
+
+    #[test]
+    fn repo_resource_values_clamp_against_trusted_values() {
+        let global = r#"
+            gate.build.max_wait_s = 30
+            external.docker.reserve_mb = 3000
+            [agents.custom]
+            cmd = "custom"
+            memory_max_mb = 2000
+            cpu_max = "130%"
+        "#;
+        for (wait, docker, memory, cpu, expected, source) in [
+            (
+                50,
+                2000,
+                2200,
+                "1.5",
+                (30, 3000, 2000, 1.3),
+                ResourceSource::Global,
+            ),
+            (
+                10,
+                4000,
+                1500,
+                "1",
+                (10, 4000, 1500, 1.0),
+                ResourceSource::Repo,
+            ),
+            (
+                30,
+                3000,
+                2000,
+                "1.3",
+                (30, 3000, 2000, 1.3),
+                ResourceSource::Global,
+            ),
+        ] {
+            let repo = format!(
+                "gate.build.max_wait_s = {wait}\nexternal.docker.reserve_mb = {docker}\n[agents.custom]\nmemory_max_mb = {memory}\ncpu_max = {cpu}"
+            );
+            let config = Config::from_toml(Some(global), Some(&repo)).unwrap();
+            let agent = &config.agents["custom"];
+            assert_eq!(
+                (
+                    config.gate.build.max_wait_s,
+                    config.external.docker.reserve_mb,
+                    agent.memory_max_mb.unwrap(),
+                    agent.cpu_max.as_ref().unwrap().cores().unwrap()
+                ),
+                expected
+            );
+            let sources = config.resource_sources("custom");
+            assert_eq!((sources.memory_max, sources.cpu_max), (source, source));
+        }
+        let repo = "[agents.codex]\nmemory_max_mb = 128\ncpu_max = '5%'";
+        let config = Config::from_toml(None, Some(repo)).unwrap();
+        assert_eq!(config.agents["codex"].memory_max_mb, Some(128));
+        assert_eq!(
+            config.agents["codex"].cpu_max.as_ref().unwrap().cores(),
+            Ok(0.05)
+        );
+        let sources = config.resource_sources("codex");
+        assert_eq!(
+            (sources.memory_max, sources.cpu_max),
+            (ResourceSource::Repo, ResourceSource::Repo)
+        );
+    }
+
+    #[test]
+    fn rejects_repo_copy_paths_that_escape_the_repository() {
+        for path in ["/outside", "../outside", "nested/../file", "nested/.."] {
+            let input = format!("worktree.copy_untracked = [{path:?}]");
+            let error = Config::from_toml(None, Some(&input))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("worktree.copy_untracked") && error.contains(path),
+                "{error}"
+            );
+        }
+        let valid = "worktree.copy_untracked = ['nested/.env', 'foo..bar']";
+        let config = Config::from_toml(None, Some(valid)).unwrap();
+        assert_eq!(config.worktree.copy_untracked, ["nested/.env", "foo..bar"]);
+    }
+
+    #[test]
+    fn rejects_zero_repo_gate_wait() {
+        let error = Config::from_toml(None, Some("gate.build.max_wait_s = 0")).unwrap_err();
+        assert!(error.to_string().contains("gate.build.max_wait_s"));
+        assert_eq!(
+            Config::from_toml(Some("gate.build.max_wait_s = 0"), None)
+                .unwrap()
+                .gate
+                .build
+                .max_wait_s,
+            0
+        );
+    }
+
+    #[test]
+    fn cap_minimums_apply_to_global_and_repo_values_before_clamping() {
+        for (key, value, minimum) in [
+            ("memory_max_mb", "63", "64 MiB"),
+            ("memory_max_mb", "-1", "64 MiB"),
+            ("cpu_max", "0.049", "0.05 cores (5%)"),
+            ("cpu_max", "'4%'", "0.05 cores (5%)"),
+            ("cpu_max", "0", "0.05 cores (5%)"),
+        ] {
+            let input = format!("agents.codex.{key} = {value}");
+            let expected = format!("agents.codex.{key} must be at least {minimum}");
+            for (global, repo) in [(Some(input.as_str()), None), (None, Some(input.as_str()))] {
+                assert_eq!(
+                    Config::from_toml(global, repo).unwrap_err().to_string(),
+                    expected
+                );
+            }
+        }
+        assert!(Config::from_toml(Some("agents.codex.memory_max_mb = 64"), None).is_ok());
+    }
+
+    #[test]
+    fn explicit_reserve_conflict_identifies_both_effective_sources() {
+        let global = "[agents.codex]\nmemory_reserve_mb = 128\nmemory_max_mb = 256";
+        for (repo, reserve_source, max_source) in [
+            ("agents.codex.memory_max_mb = 64", "global", "repo"),
+            ("agents.codex.memory_reserve_mb = 512", "repo", "global"),
+        ] {
+            let error = Config::from_toml(Some(global), Some(repo)).unwrap_err();
+            assert_eq!(error.to_string(), format!(
+                "agents.codex.memory_reserve_mb ({reserve_source}) exceeds agents.codex.memory_max_mb ({max_source})"
+            ));
+        }
+        for (global, repo, source) in [(Some(global), None, "global"), (None, Some(global), "repo")]
+        {
+            let invalid = global.or(repo).unwrap().replace("256", "64");
+            let (global, repo) = (
+                global.map(|_| invalid.as_str()),
+                repo.map(|_| invalid.as_str()),
+            );
+            let error = Config::from_toml(global, repo).unwrap_err();
+            assert_eq!(error.to_string(), format!(
+                "agents.codex.memory_reserve_mb ({source}) exceeds agents.codex.memory_max_mb ({source})"
+            ));
+        }
+        let equality = "agents.codex.memory_max_mb = 128";
+        assert!(Config::from_toml(Some(global), Some(equality)).is_ok());
+        let automatic = "agents.codex.memory_max_mb = 64";
+        assert!(Config::from_toml(None, Some(automatic)).is_ok());
     }
 
     #[test]

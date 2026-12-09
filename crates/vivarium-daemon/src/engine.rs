@@ -17,7 +17,8 @@ use vivarium_core::admission::{
     Admission, AdmissionSample, AvailableMemory, Decision, Job, MemoryDecision, Reason,
 };
 use vivarium_core::config::{
-    AdmissionConfig, AgentConfig, Config, ResourceSource, ResourceSources, MB,
+    AdmissionConfig, AgentConfig, Config, ResourceSource, ResourceSources, MB, MIN_CPU_MAX_CORES,
+    MIN_MEMORY_MAX_MB,
 };
 use vivarium_core::gate::{BuildCgroup, BuildGate, BuildUsage};
 use vivarium_core::history::{
@@ -891,6 +892,12 @@ impl<B: Backend> Engine<B> {
             provider.memory_max_mb.map(|mb| mb * MIB),
             &mut sources.memory_max,
         );
+        if let Some(max) = run.memory_max_bytes {
+            anyhow::ensure!(
+                max >= MIN_MEMORY_MAX_MB * MIB,
+                "--memory-max must be at least {MIN_MEMORY_MAX_MB} MiB"
+            );
+        }
         let enforced_max = max.filter(|_| self.caps.delegated_memory);
         if max.is_some() && enforced_max.is_none() {
             eprintln!("vivarium: this host cannot enforce the requested hard memory cap");
@@ -900,20 +907,30 @@ impl<B: Backend> Engine<B> {
             provider.memory_reserve_mb.map(|mb| mb * MIB),
             &mut sources.memory_reserve,
         );
-        let uncapped_estimate = if let Some(reserve) = reserve {
-            anyhow::ensure!(reserve >= MIB, "memory reserve must be at least 1 MiB");
-            config.admission.floor_bytes(reserve)
-        } else {
-            let (bytes, source) = self.agent_estimate(
-                &run.agent,
-                &repo,
-                &config,
-                provider,
-                sample.total.bytes,
-                binary,
-            )?;
-            sources.memory_reserve = source;
-            bytes
+        let (uncapped_estimate, explicit_reserve) = match reserve {
+            Some(reserve)
+                if sources.memory_reserve != ResourceSource::Repo
+                    || !config.repo_reserve_needs_estimate(&run.agent) =>
+            {
+                anyhow::ensure!(reserve >= MIB, "memory reserve must be at least 1 MiB");
+                (config.admission.floor_bytes(reserve), true)
+            }
+            repo_floor => {
+                let (bytes, source) = self.agent_estimate(
+                    &run.agent,
+                    &repo,
+                    &config,
+                    provider,
+                    sample.total.bytes,
+                    binary,
+                )?;
+                if let Some(floor) = repo_floor.filter(|&floor| floor > bytes) {
+                    (floor, true)
+                } else {
+                    sources.memory_reserve = source;
+                    (bytes, false)
+                }
+            }
         };
         let estimate = admission_reserve(
             uncapped_estimate,
@@ -923,7 +940,7 @@ impl<B: Backend> Engine<B> {
         );
         let memory_max = if let Some(max) = max {
             anyhow::ensure!(
-                max > 0 && (max >= estimate || (reserve.is_none() && enforced_max.is_none())),
+                max > 0 && (max >= estimate || (!explicit_reserve && enforced_max.is_none())),
                 "memory max must be positive and at least the memory reserve ({estimate} bytes)"
             );
             max
@@ -941,6 +958,10 @@ impl<B: Backend> Engine<B> {
             sources.cpu_weight = ResourceSource::Default;
         }
         let cpu_cores = if let Some(cores) = run.cpu_max {
+            anyhow::ensure!(
+                cores.is_finite() && cores >= MIN_CPU_MAX_CORES,
+                "--cpu-max must be at least {MIN_CPU_MAX_CORES} cores (5%)"
+            );
             sources.cpu_max = ResourceSource::Cli;
             Some(cores)
         } else if let Some(max) = &provider.cpu_max {

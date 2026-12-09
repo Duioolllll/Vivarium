@@ -156,7 +156,7 @@ fn config_uses_the_repo_root_and_refuses_a_noninteractive_edit() {
     fs::create_dir(repo.join(".vivarium")).unwrap();
     fs::write(
         repo.join(".vivarium/vivarium.toml"),
-        "[admission]\nmax_agents = 2\n",
+        "gate.build.max_wait_s = 2\n",
     )
     .unwrap();
     let config = home.config();
@@ -166,7 +166,8 @@ fn config_uses_the_repo_root_and_refuses_a_noninteractive_edit() {
     assert!(output.status.success(), "{output:?}");
     for line in [
         "headroom = 0.25 # global",
-        "max_agents = 2 # repo",
+        "max_agents = 10 # global",
+        "max_wait_s = 2 # repo",
         "backfill_limit = 3 # default",
     ] {
         assert!(text(&output.stdout).contains(line), "{output:?}");
@@ -175,6 +176,73 @@ fn config_uses_the_repo_root_and_refuses_a_noninteractive_edit() {
     let edit = timed(home.command(&["config", "--edit"]).env("EDITOR", editor));
     assert_eq!(edit.status.code(), Some(2));
     assert!(text(&edit.stderr).contains("requires an interactive terminal"));
+}
+
+#[test]
+fn shortened_repo_gate_timeout_returns_tempfail_without_starting_the_command() {
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    let home = Home::new();
+    home.script("git", r#"printf '%s\n' "$TEST_REPO""#);
+    home.script("gated-command", "echo ran > \"$TEST_REPO/ran\"");
+    let repo = home.0.path().join("repo");
+    fs::create_dir(repo.join(".vivarium")).unwrap();
+    let config = repo.join(".vivarium/vivarium.toml");
+    fs::write(&config, "gate.build.max_wait_s = 0").unwrap();
+    let gate = || home.command(&["gate", "--class", "build", "--", "gated-command"]);
+    let output = timed(&mut gate());
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("gate.build.max_wait_s"));
+    assert!(!repo.join("ran").exists());
+
+    fs::write(config, "gate.build.max_wait_s = 1").unwrap();
+    let socket = home.0.path().join("runtime/vivarium.sock");
+    let listener = UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let start = Instant::now();
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(3) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("gate client did not connect: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for (method, result) in [
+            ("gate.acquire", json!({"status": "waiting", "position": 1})),
+            (
+                "gate.poll",
+                json!({"status": "timed_out", "stderr": "gate timed out"}),
+            ),
+        ] {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            writeln!(
+                stream,
+                "{}",
+                json!({"jsonrpc":"2.0", "id":request["id"], "result":result})
+            )
+            .unwrap();
+        }
+    });
+    let output = timed(&mut gate());
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(vivarium_daemon::GATE_TEMPFAIL));
+    assert!(text(&output.stderr).contains("gate timed out"));
+    assert!(!repo.join("ran").exists());
 }
 
 fn pty() -> (fs::File, fs::File) {

@@ -121,7 +121,9 @@ pub(super) struct PreparedRun {
 
 pub(super) fn run_binary(run: &Run, repo: &Path, config: &Config) -> Option<BinaryIdentity> {
     let provider = config.agents.get(&run.agent)?;
-    if run.memory_reserve_bytes.is_some() || provider.memory_reserve_mb.is_some() {
+    if run.memory_reserve_bytes.is_some()
+        || (provider.memory_reserve_mb.is_some() && !config.repo_reserve_needs_estimate(&run.agent))
+    {
         return None;
     }
     binary_identity(repo, &provider.cmd)

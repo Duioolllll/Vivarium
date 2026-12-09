@@ -86,6 +86,17 @@ systemctl --user daemon-reload
 systemctl --user enable --now vivarium.service
 ```
 
+Agents inherit the daemon's `PATH`. A systemd user service gets the user manager's `PATH`, which usually lacks per-user directories such as `~/.local/bin` and `~/.cargo/bin` where agent CLIs and build tools live. Give the service your shell's `PATH` (without Windows `/mnt/` directories on WSL; see [Known limits](#known-limits-in-v01)):
+
+```sh
+mkdir -p ~/.config/systemd/user/vivarium.service.d
+printf '[Service]\nEnvironment="PATH=%s"\n' \
+  "$(printf %s "$PATH" | tr ':' '\n' | grep -v '^/mnt/' | paste -sd:)" \
+  > ~/.config/systemd/user/vivarium.service.d/path.conf
+systemctl --user daemon-reload
+systemctl --user restart vivarium.service
+```
+
 **4. Run an agent**
 
 ```sh
@@ -331,6 +342,6 @@ The workspace has four crates: `vivarium-core` (scheduling logic, no I/O), `viva
 
 ### Known limits in v0.1
 
-- **WSL `PATH` shims.** At launch the daemon scans every directory on its own `PATH` and writes a shim for each matching executable — with the default `* build` and `* test` patterns, every executable it finds. If the daemon was started from an interactive WSL shell, its `PATH` usually includes Windows directories under `/mnt/c`: agent starts then scan many executables on a slow filesystem and write many shims. Run the daemon as the systemd user service, whose `PATH` has no Windows directories, or trim `PATH` before starting it. Note the trade-off: Windows executables such as `dotnet.exe` are build-gated only when their directory is on the daemon's `PATH`. Limiting the scan is planned for v0.2.
+- **WSL `PATH` shims.** At each agent launch the daemon scans every directory on its own `PATH` and writes a shim for each matching executable — with the default `* build` and `* test` patterns, every executable it finds. A daemon started from an interactive WSL shell usually has Windows directories under `/mnt/c` on its `PATH`, and checking thousands of files there is slow. On one WSL2 host this meant 6,822 shims and about 21 s per agent start, against about 1,370 shims and 0.6 s with the `/mnt/` directories removed. Start the daemon with a `PATH` that leaves out `/mnt/` but keeps the Linux directories your agents need (step 3 shows this for the systemd service). The trade-off: Windows executables such as `dotnet.exe` are then neither found nor build-gated inside agents. Limiting the scan is planned for v0.2.
 - **Reservations outliving a capacity drop.** If admission capacity drops after an agent has queued — e.g. because a cgroup limit was lowered — the reservation is neither rejected nor failed: the agent stays `Queued`, keeps its place in line, and shows the reason `reservation_exceeds_capacity (Reservation of … MiB exceeds admission capacity of … MiB. Lower memory_reserve_mb, raise the cgroup memory limit, or reduce headroom.)`. It can be admitted again only when capacity allows; stop it with `vivarium stop <id>` if you do not want to keep waiting.
-- **Stopping a starting agent.** `vivarium stop` on a `Starting` agent does not interrupt the launch step already running — shim installation included, because cancellation is checked only between launch steps. The stop takes effect when that step finishes; the stop request itself is bounded by the 240-second lifecycle deadline rather than waiting forever.
+- **Stopping a starting agent.** `vivarium stop` on a `Starting` agent does not interrupt the launch step already running — shim installation included, because cancellation is checked only between launch steps. The stop takes effect when that step finishes. With Windows directories on a WSL daemon's `PATH` this took up to about 17 s in our measurements, against well under a second with a trimmed `PATH`; the stop request itself is bounded by the 240-second lifecycle deadline.

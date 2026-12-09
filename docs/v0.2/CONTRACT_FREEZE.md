@@ -43,3 +43,4 @@
 | 날짜 | 커밋 | 변경 | 승인 |
 |---|---|---|---|
 | 2026-12-10 | `2458211` | 최초 동결 | PM |
+| 2026-12-10 | `v02/p1-c` merge | `GenericAdapter::build` 본문: `program`을 그대로 argv[0]으로 (시그니처·enum·serde 무변경). 워커가 넣은 shell-words 분해는 v0.1과 달라 PM이 되돌림. 후속 정리 후보: trait 문서의 detect "no provider execution" 문구는 ARCH §5의 bounded `--version` probe와 맞춰야 함 | PM |

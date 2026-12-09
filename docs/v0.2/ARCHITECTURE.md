@@ -314,7 +314,7 @@ trait ProviderAdapter: Send + Sync {
 ```
 
 - **capability 값:** `supported` / `unsupported`(upstream에 없음) / `unavailable`(이 호스트에서 감지·측정 불가) / `unverified`(있다고 문서에 있으나 테스트 안 됨). 항목: `headless`, `pty_required`, `structured_output`, `session_id`, `resume`, `turn_events`, `waiting_input_signal`, `protocol_cancel`, `hooks`.
-- **명령 구성은 인자 배열만** 다룬다. 셸 문자열을 만들지 않는다 (R-2). 사용자 정의 `cmd` 문자열(v0.1)은 기존처럼 shell-words로 나눠 받고 셸을 거치지 않는다.
+- **명령 구성은 인자 배열만** 다룬다. 셸 문자열을 만들지 않는다 (R-2). 사용자 정의 `cmd` 문자열(v0.1)은 v0.1과 같이 **나누지 않고 그대로 argv[0](실행 파일 경로)으로** 쓰며 셸을 거치지 않는다. v0.1은 `cmd`를 분해한 적이 없으므로(`integration.rs` `prepare_command`), 분해하면 공백이 든 경로(`/mnt/c/Program Files/...`)가 깨진다 (2026-12-10 Phase 1 리뷰에서 정정). 인자는 `args`로 따로 준다.
 - **환경 변수:** 기본은 데몬 환경의 허용 목록 + provider가 선언한 키 이름(값은 데몬/클라이언트 환경에서 그대로). 하네스가 넘긴 env는 `exec`에서는 클라이언트 프로세스의 env 전체를 기본으로 쓴다 (하네스 동작 보존). 저장소 설정은 env를 바꾸지 못한다.
 - **이벤트 변환 위치:** 데몬은 Stdio의 바이트 경로에 없다. 그래서 (1) Terminal: 기존 capture-pane, (2) 훅: `vivarium event`(모든 모드), (3) Stdio/Pty에서 Vivarium이 소비자인 경우(`vivarium run --mode stdio --output <file>` 등)만 supervisor가 stdout을 파일에 쓰고 adapter가 꼬리를 읽는다. 하네스가 소비자인 경우 하네스가 `worker.report`로 상태를 알려 준다 (L3).
 - **generic adapter:** 사용자 정의 CLI용. 모든 L2 capability가 `unsupported`. L1은 전부 동작 (P-5).
@@ -327,7 +327,7 @@ trait ProviderAdapter: Send + Sync {
 ```toml
 [agents.claude]
 adapter = "claude"              # 생략하면 이름으로 추정, 모르면 "generic"
-cmd = "claude"                  # v0.1 호환 (shell-words로 분해, 셸 없음)
+cmd = "claude"                  # v0.1 호환 (분해하지 않음, 셸 없음)
 args = []                       # cmd 뒤에 붙는 인자 배열
 mode = "terminal"               # terminal | stdio | pty (run의 기본 모드)
 memory_reserve_mb = 1024

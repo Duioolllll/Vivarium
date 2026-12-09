@@ -54,7 +54,10 @@ pub(crate) fn required(method: &str) -> bool {
 }
 
 fn overload(method: &str) -> RpcError {
-    if matches!(method, "run" | "resume" | "restore" | "gate.acquire") {
+    if matches!(
+        method,
+        "run" | "resume" | "stop" | "restore" | "gate.acquire"
+    ) {
         RpcError::busy()
     } else {
         RpcError::domain("vivarium daemon connection capacity reached")
@@ -518,7 +521,7 @@ fn refuse(mut stream: UnixStream) {
     // Refusals at accept time have no request ID. Do not stall the listener
     // while reporting overload to a client.
     if stream.set_nonblocking(true).is_ok() {
-        let _ = write_line(&mut stream, &error(Value::Null, RpcError::timeout()));
+        let _ = write_line(&mut stream, &error(Value::Null, RpcError::busy()));
     }
     let _ = stream.shutdown(Shutdown::Write);
 }
@@ -823,16 +826,27 @@ fn start_client(
     if !same_user(&stream) {
         return None;
     }
-    let Some(slot) = limits
-        .ordinary
-        .acquire()
-        .or_else(|| limits.overflow.acquire())
-        // Charge the stop pool only after parsing a valid stop request.
-        .or_else(|| limits.classifying.acquire())
-    else {
-        refuse(stream);
-        return None;
+    let deadline = accepted + 2 * CLASSIFICATION_TIMEOUT;
+    let slot = loop {
+        if let Some(slot) = limits
+            .ordinary
+            .acquire()
+            .or_else(|| limits.overflow.acquire())
+            // Charge the stop pool only after parsing a valid stop request.
+            .or_else(|| limits.classifying.acquire())
+        {
+            break slot;
+        }
+        // Keep the next connection at the head of the accept loop while a
+        // classifier expires. Later connections cannot race it for the slot.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            refuse(stream);
+            return None;
+        }
+        thread::sleep(CAPACITY_RETRY.min(remaining));
     };
+    let admitted = Instant::now();
     let scheduler = scheduler.clone();
     let limits = Arc::clone(limits);
     thread::Builder::new()
@@ -846,7 +860,7 @@ fn start_client(
                 gate: GateState::Idle,
                 timed_out: false,
             };
-            let _ = serve_connection(stream, session, accepted);
+            let _ = serve_connection(stream, session, admitted);
         })
         .ok()
 }
@@ -1318,32 +1332,22 @@ mod tests {
         drop(other);
         other_worker.unwrap().join().unwrap();
 
-        let idle: Vec<_> = (0..MAX_STOP_CLIENTS)
+        let idle: Vec<_> = (0..MAX_CLASSIFYING_CLIENTS)
             .map(|id| connect(id as u64 + 4, &scheduler, &limits))
             .collect();
         assert_eq!(
             limits.classifying.active.load(Ordering::Relaxed),
-            MAX_STOP_CLIENTS
+            MAX_CLASSIFYING_CLIENTS
         );
         assert_eq!(limits.stop.active.load(Ordering::Relaxed), 0);
 
-        let mut held_classifiers: Vec<_> = (MAX_STOP_CLIENTS..MAX_CLASSIFYING_CLIENTS)
-            .map(|_| limits.classifying.acquire().unwrap())
-            .collect();
-        let (mut refused, worker) = connect(0, &scheduler, &limits);
-        assert!(worker.is_none());
-        assert!(refused.call::<Value>("stop", json!({"id":"a1"})).is_err());
-        assert_eq!(limits.stop.active.load(Ordering::Relaxed), 0);
-        drop(held_classifiers.pop().unwrap());
-
-        let (mut client, stop_worker) = connect(3, &scheduler, &limits);
         let finish = thread::spawn(move || {
             let Message::Request {
                 method,
                 params,
                 reply,
                 ..
-            } = requests.stop.recv_timeout(Duration::from_secs(2)).unwrap()
+            } = requests.stop.recv_timeout(Duration::from_secs(3)).unwrap()
             else {
                 panic!("expected a stop request");
             };
@@ -1355,6 +1359,7 @@ mod tests {
             assert!(requests.ordinary.try_recv().is_ok());
             assert!(requests.required.try_recv().is_ok());
         });
+        let (mut client, stop_worker) = connect(3, &scheduler, &limits);
         let response = client.call::<Value>("stop", json!({"id":"a1"})).unwrap();
         assert_eq!(response["state"], "Done");
         finish.join().unwrap();

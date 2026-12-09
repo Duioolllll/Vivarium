@@ -15,6 +15,8 @@ use vivarium_daemon::docker::{Discovery, DiscoveryResult, Injection};
 use vivarium_daemon::{gate_wait_limit, Client, Paths, RpcError, GATE_TEMPFAIL};
 use vivarium_sys::cgroup;
 
+use crate::back_off;
+
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Decision {
@@ -212,16 +214,6 @@ fn server_busy(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<RpcError>()
         .is_some_and(|error| error.message == "vivarium daemon is busy, retry")
-}
-
-fn back_off(since: Instant, limit: Duration, delay: &mut Duration) -> bool {
-    let remaining = limit.saturating_sub(since.elapsed());
-    if remaining.is_zero() {
-        return false;
-    }
-    std::thread::sleep((*delay).min(remaining));
-    *delay = (*delay * 2).min(Duration::from_millis(800));
-    since.elapsed() < limit
 }
 
 fn track_process_group() -> Result<libc::pid_t> {

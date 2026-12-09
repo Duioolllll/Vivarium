@@ -8,7 +8,7 @@ use std::io::{self, IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -206,6 +206,9 @@ fn execute(action: Action) -> Result<i32> {
         Action::Resume { id } => {
             print_agent(&lifecycle_call(&paths.socket, "resume", json!({"id":id}))?)
         }
+        Action::Stop { id } => {
+            print_agent(&stop_call(&paths.socket, &id, Duration::from_secs(10))?)
+        }
         Action::Restore { id, cp } => {
             let result: Value = lifecycle_call(&paths.socket, "restore", json!({"id":id,"cp":cp}))?;
             println!(
@@ -275,10 +278,46 @@ fn execute_rpc(action: Action, mut client: Client) -> Result<i32> {
                 stdout.flush()?;
             }
         }
-        Action::Stop { id } => print_agent(&client.call("stop", json!({"id":id}))?),
         _ => unreachable!("command handled before opening RPC client"),
     }
     Ok(0)
+}
+
+fn stop_call(socket: &Path, id: &str, limit: Duration) -> Result<AgentView> {
+    let since = Instant::now();
+    let mut delay = Duration::from_millis(50);
+    loop {
+        match Client::connect(socket) {
+            Ok(mut client) => match client.call("stop", json!({"id":id})) {
+                Err(err)
+                    if err
+                        .downcast_ref::<RpcError>()
+                        .is_some_and(RpcError::is_busy) => {}
+                result => return result,
+            },
+            Err(err)
+                if err.downcast_ref::<io::Error>().is_some_and(|err| {
+                    matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::WouldBlock
+                    )
+                }) => {}
+            Err(err) => return Err(err),
+        }
+        if !back_off(since, limit, &mut delay) {
+            bail!("could not send stop for agent {id}: the Vivarium daemon stayed busy or refused connections for {limit:?}");
+        }
+    }
+}
+
+fn back_off(since: Instant, limit: Duration, delay: &mut Duration) -> bool {
+    let remaining = limit.saturating_sub(since.elapsed());
+    if remaining.is_zero() {
+        return false;
+    }
+    std::thread::sleep((*delay).min(remaining));
+    *delay = (*delay * 2).min(Duration::from_millis(800));
+    since.elapsed() < limit
 }
 
 fn lifecycle_call<T: serde::de::DeserializeOwned>(
@@ -393,6 +432,47 @@ fn terminal_name() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_retries_busy_refusals_until_the_budget_is_exhausted() {
+        use std::net::Shutdown;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("rpc.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut refusals = 0;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                if finished.try_recv().is_ok() {
+                    return refusals;
+                }
+                writeln!(
+                    stream,
+                    r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32001,"message":"busy"}}}}"#
+                )
+                .unwrap();
+                stream.shutdown(Shutdown::Write).unwrap();
+                io::copy(&mut stream, &mut io::sink()).unwrap();
+                refusals += 1;
+            }
+        });
+        let limit = Duration::from_millis(250);
+        let started = Instant::now();
+        let result = stop_call(&socket, "a1", limit);
+        let elapsed = started.elapsed();
+        done.send(()).unwrap();
+        let _wake = UnixStream::connect(&socket).unwrap();
+        assert!(server.join().unwrap() > 1);
+        assert!(elapsed >= limit);
+        assert!(elapsed < Duration::from_secs(2));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "could not send stop for agent a1: the Vivarium daemon stayed busy or refused connections for 250ms"
+        );
+    }
 
     #[test]
     fn lifecycle_retry_reuses_request_id_after_losing_the_reply() {

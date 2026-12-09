@@ -1,9 +1,9 @@
 //! The shared memory ledger for agent and build admission.
 
-use std::{collections::BTreeMap, fmt, path::PathBuf};
+use std::{collections::BTreeMap, fmt, path::PathBuf, time::Duration};
 
 use crate::{
-    config::{AdmissionConfig, MB},
+    config::{AdmissionConfig, CapacityLostPolicy, MB},
     gate::GateKey,
     queue::Queue,
     AgentId, HostMemory, Metric, PlatformError, Priority, Psi, MIB,
@@ -196,6 +196,9 @@ pub enum ReservationId {
     Agent(AgentId),
     Build(GateKey),
     LingeringBuild(String),
+    /// A daemon-side reservation (Reserved/Starting) held in the admission
+    /// ledger with `U_i = 0` until it is claimed into v0.1 agent accounting.
+    Explicit(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -287,12 +290,35 @@ impl Decision {
 pub enum AdmissionError {
     #[error("agent already known: {0}")]
     Duplicate(AgentId),
+    #[error("unknown explicit reservation: {0}")]
+    UnknownExplicit(String),
 }
 
 #[derive(Debug)]
 struct Pending {
     job: Job,
     evicted: bool,
+    /// A-10: set while this ticket exceeds total capacity
+    /// (`R_new > T_eff - H`); cleared when capacity fits it again.
+    capacity_lost: bool,
+    /// Queue-entry time on the admission clock (see [`Admission::touch`]).
+    enqueued_at: Duration,
+}
+
+/// One daemon-side reservation held as `R_i` with `U_i = 0` (Reserved or
+/// Starting). Claim flips `starting` only; it never adds a second `R_i`.
+#[derive(Debug, Clone, Copy)]
+struct ExplicitReservation {
+    reserved_bytes: u64,
+    starting: bool,
+}
+
+/// Snapshot of one queued ticket in effective queue order.
+#[derive(Debug, Clone)]
+struct OrderedPending {
+    id: AgentId,
+    priority: Priority,
+    expected_peak_bytes: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -314,7 +340,14 @@ pub struct Admission {
     builds: BTreeMap<GateKey, Reservation>,
     lingering_builds: BTreeMap<String, Reservation>,
     external: BTreeMap<String, u64>,
+    explicit: BTreeMap<String, ExplicitReservation>,
     blocked: bool,
+    /// A-8 aging threshold; zero disables aging (v0.1 order).
+    aging: Duration,
+    /// Last observed monotonic time. Tickets stamp `enqueued_at` from it,
+    /// so aging only advances when the caller reports time via
+    /// [`Self::touch`] (or the `*_at` entry points).
+    now: Duration,
 }
 
 impl Admission {
@@ -327,8 +360,121 @@ impl Admission {
             builds: BTreeMap::new(),
             lingering_builds: BTreeMap::new(),
             external: BTreeMap::new(),
+            explicit: BTreeMap::new(),
             blocked: false,
+            aging: Duration::ZERO,
+            now: Duration::ZERO,
         }
+    }
+
+    /// Report the current monotonic time (daemon: elapsed since start).
+    /// Aging compares ticket wait against this clock.
+    pub fn touch(&mut self, now: Duration) {
+        if now > self.now {
+            self.now = now;
+        }
+    }
+
+    /// Set the A-8 aging threshold (from `scheduler.aging_s`; 0 = off).
+    pub fn set_aging_s(&mut self, aging_s: u64) {
+        self.aging = Duration::from_secs(aging_s);
+    }
+
+    pub fn aging_s(&self) -> u64 {
+        self.aging.as_secs()
+    }
+
+    /// The A-10 policy from `admission.on_capacity_lost`.
+    pub fn on_capacity_lost(&self) -> CapacityLostPolicy {
+        self.config.on_capacity_lost
+    }
+
+    /// True while the queued ticket `id` cannot fit even with nothing else
+    /// running (A-10 `capacity_lost`).
+    pub fn is_capacity_lost(&self, id: &AgentId) -> bool {
+        self.queue
+            .iter()
+            .any(|pending| pending.capacity_lost && pending.job.id == *id)
+    }
+
+    /// Queued tickets currently marked capacity-lost, with their estimates.
+    pub fn capacity_lost_reservations(&self) -> impl Iterator<Item = (&AgentId, u64)> {
+        self.queue
+            .iter()
+            .filter(|pending| pending.capacity_lost)
+            .map(|pending| {
+                (
+                    &pending.job.id,
+                    self.estimate(pending.job.expected_peak_bytes),
+                )
+            })
+    }
+
+    /// Hold a daemon-side reservation as `R_i` with `U_i = 0`. Returns
+    /// false (and changes nothing) when the id is already held, so the
+    /// same bytes can never be counted twice.
+    pub fn reserve_explicit(&mut self, id: String, reserved_bytes: u64) -> bool {
+        if self.explicit.contains_key(&id) {
+            return false;
+        }
+        self.explicit.insert(
+            id,
+            ExplicitReservation {
+                reserved_bytes,
+                starting: false,
+            },
+        );
+        true
+    }
+
+    /// Claim a Reserved explicit reservation: Reserved -> Starting with
+    /// the same single `R_i` (A-4, no double counting). Returns false
+    /// when the id is unknown or was already claimed.
+    pub fn claim_explicit(&mut self, id: &str) -> bool {
+        let Some(reservation) = self.explicit.get_mut(id) else {
+            return false;
+        };
+        if reservation.starting {
+            return false;
+        }
+        reservation.starting = true;
+        true
+    }
+
+    /// Drop an explicit reservation (released/expired/rejected) from the
+    /// ledger. Returns false when it was not held.
+    pub fn release_explicit(&mut self, id: &str) -> bool {
+        self.explicit.remove(id).is_some()
+    }
+
+    /// `(reserved_bytes, starting)` for a held explicit reservation.
+    pub fn explicit(&self, id: &str) -> Option<(u64, bool)> {
+        self.explicit
+            .get(id)
+            .map(|reservation| (reservation.reserved_bytes, reservation.starting))
+    }
+
+    /// Move a claimed explicit reservation into ordinary v0.1 agent
+    /// accounting (Active), so its bytes are held exactly once.
+    pub fn activate_explicit(
+        &mut self,
+        id: &str,
+        agent: AgentId,
+        usage: Metric<u64>,
+    ) -> Result<(), AdmissionError> {
+        self.ensure_new(&agent)?;
+        let reservation = self
+            .explicit
+            .remove(id)
+            .ok_or_else(|| AdmissionError::UnknownExplicit(id.to_string()))?;
+        self.agents.insert(
+            agent,
+            Reservation {
+                expected_peak: reservation.reserved_bytes,
+                usage: Some(usage),
+            },
+        );
+        Ok(())
     }
 
     pub fn set_blocked(&mut self, blocked: bool) {
@@ -376,6 +522,8 @@ impl Admission {
             Pending {
                 job,
                 evicted: false,
+                capacity_lost: false,
+                enqueued_at: self.now,
             },
         );
         Ok(self
@@ -383,13 +531,45 @@ impl Admission {
             .expect("the submitted job has a queue ticket"))
     }
 
+    /// [`Self::submit`] at monotonic time `now` (for aging).
+    pub fn submit_at(
+        &mut self,
+        job: Job,
+        sample: impl Into<AdmissionSample>,
+        now: Duration,
+    ) -> Result<Decision, AdmissionError> {
+        self.touch(now);
+        self.submit(job, sample)
+    }
+
     pub fn recheck(&mut self, id: &AgentId, sample: AdmissionSample) -> Option<Decision> {
         self.queue_position(id)?;
         self.decide(&sample, Some(id), |_| true)
     }
 
+    /// [`Self::recheck`] at monotonic time `now` (for aging).
+    pub fn recheck_at(
+        &mut self,
+        id: &AgentId,
+        sample: AdmissionSample,
+        now: Duration,
+    ) -> Option<Decision> {
+        self.touch(now);
+        self.recheck(id, sample)
+    }
+
     pub fn retry_next(&mut self, sample: impl Into<AdmissionSample>) -> Option<Decision> {
         self.retry_next_eligible(sample, |_| true)
+    }
+
+    /// [`Self::retry_next`] at monotonic time `now` (for aging).
+    pub fn retry_next_at(
+        &mut self,
+        sample: impl Into<AdmissionSample>,
+        now: Duration,
+    ) -> Option<Decision> {
+        self.touch(now);
+        self.retry_next(sample)
     }
 
     /// Retry the queue while excluding jobs that cannot begin launch yet.
@@ -401,6 +581,17 @@ impl Admission {
         eligible: impl Fn(&AgentId) -> bool,
     ) -> Option<Decision> {
         self.decide(&sample.into(), None, eligible)
+    }
+
+    /// [`Self::retry_next_eligible`] at monotonic time `now` (for aging).
+    pub fn retry_next_eligible_at(
+        &mut self,
+        sample: impl Into<AdmissionSample>,
+        eligible: impl Fn(&AgentId) -> bool,
+        now: Duration,
+    ) -> Option<Decision> {
+        self.touch(now);
+        self.retry_next_eligible(sample, eligible)
     }
 
     pub fn has_queued(&self) -> bool {
@@ -421,7 +612,41 @@ impl Admission {
     }
 
     pub fn queue_position(&self, id: &AgentId) -> Option<usize> {
-        self.queue.position(|pending| pending.job.id == *id)
+        self.ordered_snapshot()
+            .iter()
+            .position(|pending| pending.id == *id)
+            .map(|index| index + 1)
+    }
+
+    /// Tickets in effective order: interactive first, then background,
+    /// except that a background ticket waiting longer than the aging
+    /// threshold ranks with interactive (FIFO by enqueue time within the
+    /// merged class). With aging off this is exactly the v0.1 order.
+    fn ordered_snapshot(&self) -> Vec<OrderedPending> {
+        let mut entries: Vec<(usize, &Pending)> = self.queue.iter().enumerate().collect();
+        let aging = self.aging;
+        let now = self.now;
+        let class = |pending: &Pending| match pending.job.priority {
+            Priority::Interactive => 0,
+            Priority::Background => {
+                let aged =
+                    aging > Duration::ZERO && now.saturating_sub(pending.enqueued_at) > aging;
+                if aged {
+                    0
+                } else {
+                    1
+                }
+            }
+        };
+        entries.sort_by_key(|(index, pending)| (class(pending), pending.enqueued_at, *index));
+        entries
+            .into_iter()
+            .map(|(_, pending)| OrderedPending {
+                id: pending.job.id.clone(),
+                priority: pending.job.priority,
+                expected_peak_bytes: pending.job.expected_peak_bytes,
+            })
+            .collect()
     }
 
     pub fn is_evicted(&self, id: &AgentId) -> bool {
@@ -465,8 +690,15 @@ impl Admission {
         if !self.finish(&job.id) {
             return false;
         }
-        self.queue
-            .push(job.priority, Pending { job, evicted: true });
+        self.queue.push(
+            job.priority,
+            Pending {
+                job,
+                evicted: true,
+                capacity_lost: false,
+                enqueued_at: self.now,
+            },
+        );
         true
     }
 
@@ -520,6 +752,14 @@ impl Admission {
                 }))
                 .chain(self.lingering_builds.iter().map(|(id, reservation)| {
                     usage(ReservationId::LingeringBuild(id.clone()), reservation)
+                }))
+                .chain(self.explicit.iter().map(|(id, reservation)| Usage {
+                    id: ReservationId::Explicit(id.clone()),
+                    r_bytes: reservation.reserved_bytes,
+                    u_bytes: 0,
+                    remaining_bytes: reservation.reserved_bytes,
+                    pending_start: true,
+                    current_measured: false,
                 }))
                 .collect();
         let sum_bytes = running
@@ -587,22 +827,87 @@ impl Admission {
         }
     }
 
+    /// Decision for a ticket the reject policy just removed (A-10): the
+    /// ticket is gone, but the caller still gets the refusal in the
+    /// ordinary admission event path.
+    fn rejected_decision(
+        &self,
+        memory: &MemoryDecision,
+        entry: &OrderedPending,
+        position: usize,
+    ) -> Decision {
+        let mut memory = memory.clone();
+        memory.r_new_bytes = self.estimate(entry.expected_peak_bytes);
+        Decision {
+            id: entry.id.clone(),
+            priority: entry.priority,
+            memory_max_bytes: self.config.memory_max_bytes(memory.r_new_bytes),
+            memory,
+            active_agents: self.agents.len(),
+            max_agents: self.config.max_agents,
+            queue_position: position + 1,
+            backfill_count: 0,
+            blocked: self.blocked,
+            reason: Reason::ReservationExceedsCapacity,
+        }
+    }
+
     fn decide(
         &mut self,
         sample: &AdmissionSample,
         requested: Option<&AgentId>,
         eligible: impl Fn(&AgentId) -> bool,
     ) -> Option<Decision> {
-        let first = self.queue.peek()?;
+        self.queue.peek()?;
         let mut memory = self.check_memory(sample, None);
+        // A-10: refresh the capacity-lost flag of every ticket against
+        // `R_new > T_eff - H`. With the wait policy the ticket stays (its
+        // flag clears when capacity fits it again); with reject the ticket
+        // is removed here and reported through a synthetic decision below.
+        let before = self.ordered_snapshot();
+        let default_estimate = self.config.estimate_bytes(None);
+        for pending in self.queue.iter_mut() {
+            let estimate = pending.job.expected_peak_bytes.unwrap_or(default_estimate);
+            pending.capacity_lost = memory.exceeds_capacity(estimate);
+        }
+        let mut rejected_head: Option<(usize, OrderedPending)> = None;
+        if self.config.on_capacity_lost == CapacityLostPolicy::Reject {
+            for (position, entry) in before.iter().enumerate() {
+                let estimate = self.estimate(entry.expected_peak_bytes);
+                if memory.exceeds_capacity(estimate) {
+                    if rejected_head.is_none() {
+                        rejected_head = Some((position, entry.clone()));
+                    }
+                    self.queue.remove(|pending| pending.job.id == entry.id);
+                    self.backfills.remove(&entry.id);
+                }
+            }
+            if let Some(id) = requested {
+                if let Some((position, entry)) = before
+                    .iter()
+                    .enumerate()
+                    .find(|(_, entry)| &entry.id == id)
+                    .filter(|(_, entry)| {
+                        memory.exceeds_capacity(self.estimate(entry.expected_peak_bytes))
+                    })
+                {
+                    return Some(self.rejected_decision(&memory, entry, position));
+                }
+            }
+            if self.queue.peek().is_none() {
+                return rejected_head
+                    .map(|(position, entry)| self.rejected_decision(&memory, &entry, position));
+            }
+        }
         // Leave all tickets in place so a reservation that becomes possible
         // again retains its priority and FIFO position.
-        let mut possible = self.queue.iter().enumerate().filter(|(_, pending)| {
-            !memory.exceeds_capacity(self.estimate(pending.job.expected_peak_bytes))
+        let ordered = self.ordered_snapshot();
+        let mut possible = ordered.iter().enumerate().filter(|(_, pending)| {
+            !memory.exceeds_capacity(self.estimate(pending.expected_peak_bytes))
         });
         let head = possible.next();
-        let (head_index, head_pending) = head.unwrap_or((0, first));
-        let head_id = &head_pending.job.id;
+        let (head_index, head_pending) = head.unwrap_or((0, &ordered[0]));
+        let head_id = &head_pending.id;
         if !eligible(head_id) {
             return None;
         }
@@ -611,7 +916,7 @@ impl Admission {
             .copied()
             .unwrap_or_default();
         let active_agents = self.agents.len();
-        let head_estimate = self.estimate(head_pending.job.expected_peak_bytes);
+        let head_estimate = self.estimate(head_pending.expected_peak_bytes);
         let head_reason = if head.is_none() {
             Reason::ReservationExceedsCapacity
         } else if active_agents >= self.config.max_agents {
@@ -628,23 +933,23 @@ impl Admission {
             && memory.fits_bytes(0)
         {
             possible.find(|(_, pending)| {
-                let estimate = self.estimate(pending.job.expected_peak_bytes);
-                memory.fits_bytes(estimate) && eligible(&pending.job.id)
+                let estimate = self.estimate(pending.expected_peak_bytes);
+                memory.fits_bytes(estimate) && eligible(&pending.id)
             })
         } else {
             None
         };
         drop(possible);
         let (index, pending) = if let Some(id) = requested {
-            self.queue
+            ordered
                 .iter()
                 .enumerate()
-                .find(|(_, pending)| pending.job.id == *id)
+                .find(|(_, pending)| &pending.id == id)
                 .expect("the job has a queue ticket")
         } else {
             backfill.unwrap_or((head_index, head_pending))
         };
-        memory.r_new_bytes = self.estimate(pending.job.expected_peak_bytes);
+        memory.r_new_bytes = self.estimate(pending.expected_peak_bytes);
         let reason = if memory.exceeds_capacity(memory.r_new_bytes) {
             Reason::ReservationExceedsCapacity
         } else if index == head_index {
@@ -657,8 +962,8 @@ impl Admission {
             Reason::QueueOrder
         };
         let decision = Decision {
-            id: pending.job.id.clone(),
-            priority: pending.job.priority,
+            id: pending.id.clone(),
+            priority: pending.priority,
             memory_max_bytes: self.config.memory_max_bytes(memory.r_new_bytes),
             memory,
             active_agents,
@@ -1382,5 +1687,236 @@ mod tests {
         let output = serde_json::to_string(&decision).unwrap();
         assert!(output.contains("\"reason\":\"memory\""));
         assert!(output.contains("\"external_bytes\":36893488147419103230"));
+    }
+
+    #[test]
+    fn explicit_reservation_counts_once_and_claim_adds_nothing() {
+        let mut admission = Admission::new(AdmissionConfig::default());
+        let roomy = host(16_000 * MB, 12_000 * MB);
+        assert!(admission.reserve_explicit("r1".into(), 2500 * MB));
+        // A second hold of the same id is refused, never double-counted.
+        assert!(!admission.reserve_explicit("r1".into(), 2500 * MB));
+        let memory = admission.check_memory(&roomy.into(), Some(10 * MB));
+        assert_eq!(memory.sum_bytes, u128::from(2500 * MB));
+        assert_eq!(memory.running.len(), 1);
+        assert_eq!(memory.running[0].id, ReservationId::Explicit("r1".into()));
+        assert_eq!(memory.running[0].u_bytes, 0);
+        assert!(memory.running[0].pending_start);
+
+        // The explicit hold really occupies budget (A-1 formula).
+        let decision = admission
+            .submit(job("agent", Background, Some(9600 * MB)), roomy)
+            .unwrap();
+        assert_eq!(decision.reason, Reason::Memory);
+
+        // Claim: Reserved -> Starting, same single R_i (A-4).
+        assert!(admission.claim_explicit("r1"));
+        assert!(!admission.claim_explicit("r1"));
+        assert!(!admission.claim_explicit("unknown"));
+        let memory = admission.check_memory(&roomy.into(), Some(10 * MB));
+        assert_eq!(memory.sum_bytes, u128::from(2500 * MB));
+        assert_eq!(memory.running.len(), 1);
+        assert_eq!(admission.explicit("r1"), Some((2500 * MB, true)));
+
+        // Activation moves the bytes into ordinary agent accounting once.
+        admission
+            .activate_explicit("r1", AgentId("r1-agent".into()), Metric::Value(100 * MB))
+            .unwrap();
+        assert_eq!(admission.explicit("r1"), None);
+        assert!(admission
+            .activate_explicit("r1", AgentId("again".into()), Metric::Unavailable)
+            .is_err());
+        let memory = admission.check_memory(&roomy.into(), Some(10 * MB));
+        assert_eq!(memory.running.len(), 1);
+        assert_eq!(memory.running[0].r_bytes, 2500 * MB);
+        assert_eq!(memory.running[0].u_bytes, 100 * MB);
+        assert!(admission.finish(&AgentId("r1-agent".into())));
+    }
+
+    #[test]
+    fn explicit_release_and_huge_bytes_do_not_overflow() {
+        let mut admission = Admission::new(AdmissionConfig::default());
+        assert!(admission.reserve_explicit("big1".into(), u64::MAX));
+        assert!(admission.reserve_explicit("big2".into(), u64::MAX));
+        let memory = admission.check_memory(&host(100, 100).into(), Some(1));
+        assert!(memory.available_for_new_bytes < 0);
+        assert!(!memory.fits());
+        assert!(admission.release_explicit("big1"));
+        assert!(!admission.release_explicit("big1"));
+        assert_eq!(admission.explicit("big2"), Some((u64::MAX, false)));
+    }
+
+    #[test]
+    fn admission_domains_count_reserved_and_starting_identically() {
+        use crate::runtime_model::{
+            admission_domains, AdmissionDomain, DomainReservation, NewReservation,
+        };
+        let domains = vec![AdmissionDomain {
+            id: "host".into(),
+            parent_id: None,
+            available_bytes: 1000,
+            headroom_bytes: 100,
+        }];
+        let new = NewReservation {
+            domain_id: "host".into(),
+            accounting_node: "/new".into(),
+            reserved_bytes: 500,
+        };
+        for (label, used) in [("reserved", 0), ("starting", 0), ("active-over", 700)] {
+            let existing = vec![DomainReservation {
+                id: "r1".into(),
+                domain_id: "host".into(),
+                accounting_node: "/r1".into(),
+                reserved_bytes: 400,
+                used_bytes: used,
+            }];
+            let result = admission_domains(&domains, &existing, &new).unwrap();
+            match label {
+                "active-over" => {
+                    // U_i beyond R_i contributes max(0, R_i - U_i) = 0.
+                    assert!(result.fits, "{label}");
+                    assert_eq!(result.tightest_budget_bytes, 900);
+                }
+                _ => {
+                    // Reserved and Starting both hold R_i with U_i = 0:
+                    // 1000 - 100 - 400 = 500, counted once.
+                    assert!(result.fits, "{label}");
+                    assert_eq!(result.tightest_budget_bytes, 500, "{label}");
+                    assert_eq!(result.budgets[0].unused_reserved_bytes, 400, "{label}");
+                }
+            }
+        }
+        // One byte more than the single-counted budget does not fit.
+        let existing = vec![DomainReservation {
+            id: "r1".into(),
+            domain_id: "host".into(),
+            accounting_node: "/r1".into(),
+            reserved_bytes: 400,
+            used_bytes: 0,
+        }];
+        let too_big = NewReservation {
+            reserved_bytes: 501,
+            ..new
+        };
+        assert!(
+            !admission_domains(&domains, &existing, &too_big)
+                .unwrap()
+                .fits
+        );
+    }
+
+    #[test]
+    fn capacity_lost_wait_marks_then_restores_tickets() {
+        let mut admission = Admission::new(AdmissionConfig::default());
+        let tiny = host(100, 100);
+        let oversized = job("oversized", Interactive, Some(90));
+        // Default headroom 15% of 100 leaves 85 admittable: 90 never fits.
+        let decision = admission.submit(oversized.clone(), tiny).unwrap();
+        assert_eq!(decision.reason, Reason::ReservationExceedsCapacity);
+        assert!(admission.queue_position(&oversized.id).is_some());
+        assert!(admission.is_capacity_lost(&oversized.id));
+        let lost: Vec<_> = admission.capacity_lost_reservations().collect();
+        assert_eq!(lost, [(&oversized.id, 90)]);
+
+        // Capacity returns: the flag clears and the ticket is admitted.
+        let roomy = host(1000, 1000);
+        let decision = admission.retry_next(roomy).unwrap();
+        assert!(decision.admitted());
+        assert!(!admission.is_capacity_lost(&oversized.id));
+    }
+
+    #[test]
+    fn capacity_lost_reject_removes_the_ticket() {
+        let config = AdmissionConfig {
+            on_capacity_lost: CapacityLostPolicy::Reject,
+            ..AdmissionConfig::default()
+        };
+        let mut admission = Admission::new(config);
+        let tiny = host(100, 100);
+        let decision = admission
+            .submit(job("oversized", Interactive, Some(90)), tiny)
+            .unwrap();
+        assert_eq!(decision.reason, Reason::ReservationExceedsCapacity);
+        assert_eq!(admission.queue_position(&AgentId("oversized".into())), None);
+        assert!(!admission.has_queued());
+        assert!(!admission.is_capacity_lost(&AgentId("oversized".into())));
+
+        // A feasible ticket behind an oversized one still proceeds, and
+        // retry reports the rejected head exactly once.
+        let roomy = host(1000, 1000);
+        let mut admission = Admission::new(config);
+        assert_eq!(
+            admission
+                .submit(job("big", Interactive, Some(900)), tiny)
+                .unwrap()
+                .reason,
+            Reason::ReservationExceedsCapacity
+        );
+        let small = job("small", Background, Some(100));
+        assert!(admission.submit(small.clone(), roomy).unwrap().admitted());
+        assert_eq!(admission.queue_position(&AgentId("big".into())), None);
+        assert_eq!(admission.queue_position(&small.id), None);
+    }
+
+    #[test]
+    fn aging_off_keeps_interactive_first_even_after_long_waits() {
+        let mut admission = Admission::new(AdmissionConfig::default());
+        assert_eq!(admission.aging_s(), 0);
+        let busy = host(100, 15);
+        admission
+            .submit_at(job("bg", Background, Some(50)), busy, Duration::ZERO)
+            .unwrap();
+        admission
+            .submit_at(
+                job("interactive", Interactive, Some(50)),
+                busy,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        let roomy = host(1000, 1000);
+        let first = admission
+            .retry_next_at(roomy, Duration::from_secs(3600))
+            .unwrap();
+        assert_eq!(first.id.0, "interactive");
+        let second = admission
+            .retry_next_at(roomy, Duration::from_secs(3600))
+            .unwrap();
+        assert_eq!(second.id.0, "bg");
+    }
+
+    #[test]
+    fn aging_promotes_background_waiting_longer_than_the_threshold() {
+        let mut admission = Admission::new(AdmissionConfig::default());
+        admission.set_aging_s(300);
+        let busy = host(100, 15);
+        admission
+            .submit_at(job("bg", Background, Some(50)), busy, Duration::ZERO)
+            .unwrap();
+        admission
+            .submit_at(
+                job("interactive", Interactive, Some(50)),
+                busy,
+                Duration::from_secs(100),
+            )
+            .unwrap();
+        let roomy = host(1000, 1000);
+        // At exactly the threshold the background job has not waited
+        // *longer than* aging_s yet: interactive still leads.
+        assert_eq!(
+            admission.queue_position(&AgentId("bg".into())),
+            Some(2),
+            "before aging at t=100 (clock only moved by submit)"
+        );
+        admission.touch(Duration::from_secs(300));
+        assert_eq!(admission.queue_position(&AgentId("bg".into())), Some(2));
+        // One second past the threshold the aged background job ranks
+        // with interactive and wins by its earlier enqueue time.
+        admission.touch(Duration::from_secs(301));
+        assert_eq!(admission.queue_position(&AgentId("bg".into())), Some(1));
+        let first = admission.retry_next(roomy).unwrap();
+        assert_eq!(first.id.0, "bg");
+        assert!(first.admitted());
+        let second = admission.retry_next(roomy).unwrap();
+        assert_eq!(second.id.0, "interactive");
     }
 }

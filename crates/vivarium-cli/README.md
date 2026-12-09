@@ -18,11 +18,11 @@ A per-user daemon on Linux or WSL2 that runs coding agents in git worktrees and 
 | `vivarium restore <id> --cp <n>` | Archive a stopped agent's current worktree as a new checkpoint, then restore checkpoint `n`. |
 | `vivarium doctor` | Check resource control support, tmux, git and the daemon connection. |
 
-Configuration is read from `$XDG_CONFIG_HOME/vivarium/vivarium.toml` (default `~/.config/vivarium/vivarium.toml`) and the repository's `.vivarium/vivarium.toml`. Host-wide admission, pressure thresholds and the token cap come from the global config. Build patterns, gate wait time, command estimates and memory caps, agent commands and files to copy can be overridden per repository. The SQLite store defaults to `~/.local/state/vivarium/vivarium.sqlite3`.
+Configuration is read from `$XDG_CONFIG_HOME/vivarium/vivarium.toml` (default `~/.config/vivarium/vivarium.toml`) and the repository's `.vivarium/vivarium.toml`. Agent definitions and host-wide settings belong in the global config. A repository can add build and Docker match patterns, shorten the build gate wait, increase the Docker reserve, set higher memory reservation floors or stricter memory and CPU caps for known agents, and select relative paths to copy without parent traversal. Other repository settings raise a config error. CLI resource flags take precedence. The SQLite store defaults to `~/.local/state/vivarium/vivarium.sqlite3`.
 
 `run` prepends shims to the agent's PATH. The Codex notify hook is written to the agent worktree's config and applied with `-c` at launch. Worktrees created by the CLI live at `.vivarium/worktrees/<id>` in the original repository.
 
-To use OpenCode, add this to the repository config and run `vivarium run opencode`:
+To use OpenCode, add this to the global config and run `vivarium run opencode`:
 
 ```toml
 [agents.opencode]

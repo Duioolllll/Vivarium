@@ -15,7 +15,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use vivarium_core::{AgentId, PlatformError};
 
-use crate::{cgroup, checked, io_error, other, procfs, SYSTEMD_TIMEOUT, TMUX_TIMEOUT};
+use crate::{
+    cgroup, checked, checked_detached, io_error, other, procfs, SYSTEMD_TIMEOUT, TMUX_TIMEOUT,
+};
 
 pub const AGENT_ENV: &str = "VIVARIUM_AGENT_ID";
 pub const OWNER_ENV: &str = "VIVARIUM_OWNER_TOKEN";
@@ -26,6 +28,8 @@ pub(crate) const ENTRYPOINT: &str = "--vivarium-pane";
 pub(crate) const GO: &str = "launch.json";
 pub(crate) const STARTED: &str = "started.json";
 pub(crate) const EXITED: &str = "exited";
+/// Memory events captured before systemd collects the workload cgroup.
+pub(crate) const EXIT_MEMORY: &str = "exit-memory.json";
 pub(crate) const BOOTSTRAP_ERROR: &str = "bootstrap-error";
 pub(crate) const SPAWN_FAILED: &str = "spawn-failed";
 
@@ -101,16 +105,7 @@ pub(crate) fn create(
     // Keep the identity visible even while the launcher is creating its socket.
     cmd.env(AGENT_ENV, &agent.0)
         .env(PREPARING_ENV, token)
-        .args([
-            "new-session",
-            "-d",
-            "-P",
-            "-F",
-            "#{session_id}",
-            "-s",
-            &session(agent),
-            "-c",
-        ])
+        .args(["new-session", "-d", "-s", &session(agent), "-c"])
         .arg(&pane_args[0])
         .args([
             "-e",
@@ -126,7 +121,12 @@ pub(crate) fn create(
     } else {
         TMUX_TIMEOUT
     };
-    let result = checked(&mut cmd, timeout)?;
+    checked_detached(&mut cmd, timeout)?;
+    let target = format!("={}:", session(agent));
+    let result = checked(
+        command(dir).args(["display-message", "-p", "-t", &target, "#{session_id}"]),
+        TMUX_TIMEOUT,
+    )?;
     let session_id = String::from_utf8_lossy(&result.stdout).trim().to_owned();
     if !session_id
         .strip_prefix('$')
@@ -217,6 +217,23 @@ pub(crate) fn configure_session(dir: &Path, session: &str) -> Result<(), Platfor
     Ok(())
 }
 
+pub(crate) fn retain_failed_pane(dir: &Path, session: &str) -> Result<(), PlatformError> {
+    // The server lives outside the OOM group. Keep it in the scope until the
+    // daemon can snapshot the counters, even if the daemon is restarted.
+    checked(
+        command(dir).args([
+            "set-option",
+            "-w",
+            "-t",
+            &format!("{session}:"),
+            "remain-on-exit",
+            "failed",
+        ]),
+        TMUX_TIMEOUT,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn set_path(dir: &Path, session: &str, path: &Path) -> Result<(), PlatformError> {
     checked(
         command(dir)
@@ -268,10 +285,19 @@ pub(crate) struct Launch {
     pub(crate) ticks: u64,
     pub(crate) group: String,
     pub(crate) workload: Option<(PathBuf, u64)>,
+    /// The cgroup that carries memory.max (parent of the agent branch).
+    #[serde(default)]
+    pub(crate) limit_group: Option<(PathBuf, u64)>,
     pub(crate) worktree: PathBuf,
     pub(crate) argv: Vec<String>,
     pub(crate) path: PathBuf,
     pub(crate) session_bus: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ExitMemory {
+    pub(crate) events: String,
+    pub(crate) max: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -328,8 +354,33 @@ fn supervise(dir: &Path) -> Result<(), PlatformError> {
     // Even a failed publication must keep this anchor alive while children run.
     let status = reap(dir, child_pid)?;
     publish?;
+    // Best effort and before EXITED: the daemon reads EXITED first.
+    if let Ok(Launch {
+        limit_group: Some((group, inode)),
+        ..
+    }) = crate::read_json(&dir.join(GO))
+    {
+        let _ = record_exit_memory(dir, &group, inode);
+    }
     crate::atomic_write(&dir.join(EXITED), status.to_string().as_bytes())?;
     Ok(())
+}
+
+pub(crate) fn record_exit_memory(
+    dir: &Path,
+    group: &Path,
+    inode: u64,
+) -> Result<(), PlatformError> {
+    // Keep the directory fd open while reading through its /proc path.
+    let group = cgroup::Dir::open(group, inode)?;
+    let path = group.path();
+    crate::write_json(
+        &dir.join(EXIT_MEMORY),
+        &ExitMemory {
+            events: cgroup::read(&path.join("memory.events"))?,
+            max: cgroup::read(&path.join("memory.max"))?,
+        },
+    )
 }
 
 fn start_workload(dir: &Path) -> Result<Child, PlatformError> {

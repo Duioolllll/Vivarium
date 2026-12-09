@@ -121,13 +121,24 @@ pub struct Capabilities {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Limits {
     pub memory_high: Option<u64>,
-    /// Hard cap: `R_i * hard_limit_factor`.
+    /// Hard cap, defaulting to `R_i * hard_limit_factor`.
     pub memory_max: Option<u64>,
     pub memory_swap_max: Option<u64>,
     pub pids_max: Option<u64>,
     pub cpu_weight: Option<u32>,
     /// (quota_usec, period_usec)
     pub cpu_max: Option<(u64, u64)>,
+}
+
+/// Cumulative memory events and the effective hard limit of one agent scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEvents {
+    pub max: u64,
+    pub oom: u64,
+    pub oom_kill: u64,
+    #[serde(default)]
+    pub oom_group_kill: u64,
+    pub memory_max: Option<u64>,
 }
 
 /// Read-back of the controls used by the pressure policy.
@@ -168,6 +179,12 @@ pub struct Event {
     pub errno: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission_memory: Option<admission::AvailableMemory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_total: Option<admission::TotalMemory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_fallback_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -199,28 +216,52 @@ pub enum PlatformError {
 pub trait Platform: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn host_memory(&self) -> Result<HostMemory, PlatformError>;
-    fn admission_cgroup_limit(
-        &self,
-    ) -> Result<Option<admission::CgroupMemoryLimit>, PlatformError> {
-        Ok(None)
+    fn admission_cgroup_limits(&self) -> Result<Vec<admission::CgroupMemoryLimit>, PlatformError> {
+        Ok(Vec::new())
+    }
+    fn cpu_cores(&self) -> usize {
+        std::thread::available_parallelism().map_or(1, |cores| cores.get())
+    }
+    /// Best-effort read of just the recorded agent scope, including after exit.
+    fn memory_events(&self, _record: &OwnershipRecord) -> Option<MemoryEvents> {
+        None
+    }
+    fn exited_normally(&self, _record: &OwnershipRecord) -> Option<bool> {
+        None
     }
     fn host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError>;
 
     fn create_agent_scope(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError>;
     fn usage(&self, agent: &AgentId) -> Result<CgroupUsage, PlatformError>;
     fn pressure_controls(&self, agent: &AgentId) -> Result<PressureControls, PlatformError>;
-    fn set_limits(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError>;
+    fn set_limits(&self, expected: &OwnershipRecord, limits: &Limits) -> Result<(), PlatformError>;
     /// memory.reclaim; returns bytes actually freed. Callers only use it when swap has room.
-    fn reclaim(&self, agent: &AgentId, bytes: u64) -> Result<u64, PlatformError>;
+    fn reclaim(&self, expected: &OwnershipRecord, bytes: u64) -> Result<u64, PlatformError>;
     /// CPU pressure only, and only on child processes unless the agent is Idle/WaitingInput.
-    fn freeze_children(&self, agent: &AgentId, frozen: bool) -> Result<(), PlatformError>;
+    fn freeze_children(
+        &self,
+        expected: &OwnershipRecord,
+        frozen: bool,
+    ) -> Result<(), PlatformError>;
     /// graceful -> grace -> SIGTERM -> recheck -> cgroup.kill -> recheck.
     /// Returns the number of descendants left (must be 0).
     fn terminate(
         &self,
-        agent: &AgentId,
+        expected: &OwnershipRecord,
         grace: std::time::Duration,
-    ) -> Result<usize, PlatformError>;
+    ) -> Result<usize, PlatformError> {
+        self.terminate_if(expected, grace, None)?
+            .ok_or_else(|| PlatformError::Other("unconditional termination declined".into()))
+    }
+
+    /// Check the optional authorization under the run lock, just before the
+    /// first signal of this attempt. Returns None when authorization is declined.
+    fn terminate_if(
+        &self,
+        expected: &OwnershipRecord,
+        grace: std::time::Duration,
+        authorize: Option<&mut dyn FnMut() -> Result<bool, PlatformError>>,
+    ) -> Result<Option<usize>, PlatformError>;
 }
 
 /// The daemon's SQLite record for one agent: leg (a) of the triple ownership match.

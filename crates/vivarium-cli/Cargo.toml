@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 vivarium-core.workspace = true
 vivarium-daemon.workspace = true
 vivarium-sys.workspace = true
@@ -20,7 +21,12 @@ clap = { version = "~4.5.0", features = ["derive", "env"] }
 crossterm = "0.28"
 ratatui = "0.29"
 libc = "0.2"
+getrandom = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+rustix = { version = "1", features = ["event", "fs", "net", "process"] }
+shlex = "2"
+signal-hook = "0.3"
+tempfile = "3"
 
 [dev-dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
-tempfile = "3"

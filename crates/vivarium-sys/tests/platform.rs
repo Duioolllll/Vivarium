@@ -276,20 +276,20 @@ fn delegated_lifecycle() {
     assert!(orphan.unregistered_slots[agent].contains(&detached.pid));
     assert!(orphan.token_orphans.contains(&main.pid));
     assert!(matches!(
-        platform.terminate(agent, Duration::ZERO),
+        platform.terminate(&record, Duration::ZERO),
         Err(PlatformError::NotOwned { .. })
     ));
     let mut wrong = record.clone();
     wrong.root_start_ticks += 1;
     platform.register_ownership(wrong).unwrap();
     assert!(matches!(
-        platform.set_limits(agent, &limits),
+        platform.set_limits(&record, &limits),
         Err(PlatformError::NotOwned { .. })
     ));
     platform.register_ownership(record.clone()).unwrap();
     put_tmux_token(&record, "mismatch");
     assert!(matches!(
-        platform.terminate(agent, Duration::ZERO),
+        platform.terminate(&record, Duration::ZERO),
         Err(PlatformError::NotOwned { .. })
     ));
     put_tmux_token(&record, &record.owner_token);
@@ -299,7 +299,7 @@ fn delegated_lifecycle() {
     )
     .unwrap();
     assert!(matches!(
-        platform.set_limits(agent, &limits),
+        platform.set_limits(&record, &limits),
         Err(PlatformError::NotOwned { .. })
     ));
     assert!(platform.usage(agent).is_ok() && alive(&main) && alive(&detached));
@@ -354,12 +354,12 @@ fn delegated_lifecycle() {
         matches!(recovered.admission_usage(&record).unwrap(), Metric::Value(bytes) if bytes >= 40 * MIB)
     );
 
-    recovered.clear_cpu_max(agent).unwrap();
+    recovered.clear_cpu_max(&record).unwrap();
     assert_eq!(
         fs::read_to_string(group.join("cpu.max")).unwrap().trim(),
         "max 100000"
     );
-    recovered.freeze_children(agent, true).unwrap();
+    recovered.freeze_children(&record, true).unwrap();
     let controls = recovered.pressure_controls(agent).unwrap();
     assert_eq!(controls.children_frozen, Metric::Value((true, true)));
     assert_eq!(controls.cpu_max, Metric::Value(None));
@@ -384,7 +384,7 @@ fn delegated_lifecycle() {
     eventually(|| {
         (fs::read_to_string(fixture.root.join("progress")).unwrap() != progress).then_some(())
     });
-    recovered.freeze_children(agent, false).unwrap();
+    recovered.freeze_children(&record, false).unwrap();
     assert!(
         fs::read_to_string(agent_group.join("tasks/children/cgroup.events"))
             .unwrap()
@@ -396,7 +396,7 @@ fn delegated_lifecycle() {
     if let Metric::Value(bytes) = room {
         if bytes >= 8 * MIB {
             let started = Instant::now();
-            let freed = match recovered.reclaim(agent, 8 * MIB) {
+            let freed = match recovered.reclaim(&record, 8 * MIB) {
                 Ok(freed) => freed,
                 Err(PlatformError::Io { source, .. })
                     if source.kind() == std::io::ErrorKind::WouldBlock =>
@@ -421,7 +421,7 @@ fn delegated_lifecycle() {
     }
     let stop_at = Instant::now();
     let remaining = recovered
-        .terminate(agent, Duration::from_millis(120))
+        .terminate(&record, Duration::from_millis(120))
         .unwrap();
     println!(
         "delegated termination: {} observed live processes, {remaining} remaining, {:?}",
@@ -473,12 +473,12 @@ fn process_group_fallback() {
     assert_eq!(usage.swap_current, Metric::Unavailable);
     assert_eq!(usage.oom_kill, Metric::Unavailable);
     assert!(matches!(
-        platform.freeze_children(agent, true),
+        platform.freeze_children(&record, true),
         Err(PlatformError::Unavailable(_))
     ));
     let started = Instant::now();
     let remaining = platform
-        .terminate(agent, Duration::from_millis(80))
+        .terminate(&record, Duration::from_millis(80))
         .unwrap();
     println!(
         "process-group termination: {remaining} remaining in {:?}",
@@ -685,15 +685,21 @@ fn retries_incomplete_slot_and_keeps_proof_of_failed_spawn_in_fallback() {
 
 #[test]
 #[ignore = "requires a delegated memory cgroup, tmux and python3"]
-fn hard_limit_contains_oom() {
+fn hard_limit_kills_whole_workload_and_preserves_oom_evidence() {
     let fixture = Fixture::new();
     let platform = fixture.platform();
     assert!(platform.capabilities().delegated_memory);
     let root = fixture.root.display().to_string();
     let payload = r#"
 from pathlib import Path
-import sys, time
+import os, sys, time
 root = Path(sys.argv[1])
+for name in ('detached', 'build'):
+    if os.fork() == 0:
+        (root / name).write_text(str(os.getpid()))
+        time.sleep(30)
+        os._exit(0)
+(root / 'main').write_text(str(os.getpid()))
 (root / 'ready').touch()
 while not (root / 'allocate').exists():
     time.sleep(0.01)
@@ -711,29 +717,103 @@ payload[::4096] = b'x' * (len(payload) // 4096)
         .launch_agent(&fixture.agent, &fixture.root, &argv, None, &limits)
         .unwrap();
     let pane = Path::new(cgroup::MOUNT).join(record.cgroup.trim_start_matches('/'));
-    let group = pane.parent().unwrap().parent().unwrap();
+    let agent = pane.parent().unwrap();
+    let group = agent.parent().unwrap();
     let scope = group.parent().unwrap();
     let events = group.join("memory.events");
     eventually(|| fixture.root.join("ready").exists().then_some(()));
-    let baseline = fs::read_to_string(&events).unwrap();
-    assert!(baseline.lines().any(|line| line == "oom_kill 0"));
+    let manager = scope.join("manager");
+    assert_eq!(
+        fs::read_to_string(manager.join("memory.max"))
+            .unwrap()
+            .trim(),
+        (64 * MIB).to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(manager.join("pids.max")).unwrap().trim(),
+        "1"
+    );
+    let swap_max = manager.join("memory.swap.max");
+    if swap_max.exists() {
+        assert_eq!(fs::read_to_string(swap_max).unwrap().trim(), "0");
+    }
+    for action in ["new-window", "split-window"] {
+        let output = vivarium_sys::run_bounded(
+            Command::new("tmux").args([
+                "-S",
+                &record.tmux_socket,
+                action,
+                "-d",
+                "/bin/sleep",
+                "30",
+            ]),
+            vivarium_sys::TMUX_TIMEOUT,
+        )
+        .unwrap();
+        assert!(!output.status.success(), "tmux allowed {action}");
+    }
+    assert_eq!(
+        fs::read_to_string(manager.join("pids.current"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    let main = eventually(|| proc_from_file(&fixture.root.join("main")));
+    let child = eventually(|| proc_from_file(&fixture.root.join("detached")));
+    let build = eventually(|| proc_from_file(&fixture.root.join("build")));
+    let supervisor = procfs::process(record.root_pid).unwrap().unwrap();
+    platform.register_ownership(record.clone()).unwrap();
+    let build_group = platform.prepare_build(&record, main.pid).unwrap().unwrap();
+    assert!(build_group.path.starts_with(group.join("builds")));
+    fs::write(
+        agent.join("tasks/children/cgroup.procs"),
+        child.pid.to_string(),
+    )
+    .unwrap();
+    fs::write(build_group.path.join("cgroup.procs"), build.pid.to_string()).unwrap();
+    let baseline = platform.memory_events(&record).unwrap();
+    assert_eq!(baseline.memory_max, Some(64 * MIB));
+    assert_eq!(baseline.oom_kill, 0);
+    assert_eq!(
+        fs::read_to_string(group.join("memory.oom.group"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    drop(platform);
+
     fs::write(fixture.root.join("allocate"), "").unwrap();
-    let started = Instant::now();
-    let mut oom_kills = 0;
     eventually(|| {
-        if let Ok(content) = fs::read_to_string(&events) {
-            oom_kills = content
-                .lines()
-                .find_map(|line| line.strip_prefix("oom_kill ")?.parse().ok())
-                .unwrap_or(oom_kills);
-        }
-        platform.agent_exited(&record).unwrap().then_some(())
+        [&main, &child, &build, &supervisor]
+            .into_iter()
+            .all(|process| !alive(process))
+            .then_some(())
     });
     assert!(!fixture.root.join("allocated").exists());
-    println!(
-        "64 MiB memory.max contained 128 MiB allocator within {:?}; observed oom_kill={oom_kills}",
-        started.elapsed()
+    assert!(
+        events.is_file(),
+        "tmux must retain the scope after group OOM"
     );
-    platform.release_exited(&record).unwrap();
+    eventually(|| {
+        let output = Command::new("tmux")
+            .args([
+                "-S",
+                &record.tmux_socket,
+                "list-panes",
+                "-F",
+                "#{pane_dead}",
+            ])
+            .output()
+            .unwrap();
+        (output.status.success() && output.stdout == b"1\n").then_some(())
+    });
+
+    let recovered = fixture.platform();
+    assert!(recovered.agent_exited(&record).unwrap());
+    recovered.release_exited(&record).unwrap();
     eventually(|| (!scope.exists() && !Path::new(&record.tmux_socket).exists()).then_some(()));
+    let end = recovered.memory_events(&record).unwrap();
+    assert_eq!(end.memory_max, baseline.memory_max);
+    assert!(end.oom_kill > baseline.oom_kill, "{end:?}");
+    assert!(end.oom_group_kill > baseline.oom_group_kill, "{end:?}");
 }

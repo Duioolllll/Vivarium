@@ -567,6 +567,9 @@ impl<B: Backend> Engine<B> {
                 errno: None,
                 count: None,
                 admission_memory: None,
+                admission_total: None,
+                admission_fallback_reason: None,
+                diagnostic: None,
             };
             self.store.save_build(&build, Some(&event))?;
             self.gate.release(&mut self.admission, &build.key);

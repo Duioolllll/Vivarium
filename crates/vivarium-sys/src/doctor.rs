@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use vivarium_core::{admission::AvailableMemory, Capabilities, Metric, PlatformError, PsiResource};
+use vivarium_core::{admission::AdmissionSample, Capabilities, Metric, PlatformError, PsiResource};
 
 use crate::{cgroup, procfs, run_bounded, SYSTEMD_TIMEOUT};
 
@@ -12,21 +12,26 @@ pub fn detect() -> Capabilities {
     detect_with_group().0
 }
 
-pub fn report() -> (Capabilities, Result<AvailableMemory, PlatformError>) {
-    let (caps, group) = detect_with_group();
-    let available = (|| {
-        let host = procfs::host_memory()?;
-        let limit = group
-            .as_deref()
-            .map(cgroup::admission_memory_limit)
-            .transpose()?
-            .flatten();
-        Ok(AvailableMemory::new(host, limit))
-    })();
-    (caps, available)
+pub fn report() -> (Capabilities, Result<AdmissionSample, PlatformError>) {
+    report_with_timeout(SYSTEMD_TIMEOUT)
+}
+
+/// Read the same host report with a shorter per-command probe deadline.
+pub fn report_with_timeout(
+    timeout: std::time::Duration,
+) -> (Capabilities, Result<AdmissionSample, PlatformError>) {
+    let (caps, group) = detect_with_group_timeout(timeout);
+    let sample = procfs::host_memory().map(|host| {
+        AdmissionSample::from_cgroup(host, cgroup::admission_memory_limits(group.as_deref()))
+    });
+    (caps, sample)
 }
 
 pub(crate) fn detect_with_group() -> (Capabilities, Option<PathBuf>) {
+    detect_with_group_timeout(SYSTEMD_TIMEOUT)
+}
+
+fn detect_with_group_timeout(timeout: std::time::Duration) -> (Capabilities, Option<PathBuf>) {
     let cgroup2 = cgroup::unified();
     let mut capabilities = Capabilities {
         cgroup2,
@@ -39,7 +44,7 @@ pub(crate) fn detect_with_group() -> (Capabilities, Option<PathBuf>) {
     }
     let manager = run_bounded(
         Command::new("systemctl").args(["--user", "is-system-running"]),
-        SYSTEMD_TIMEOUT,
+        timeout,
     );
     if !manager.is_ok_and(|result| {
         matches!(
@@ -51,7 +56,7 @@ pub(crate) fn detect_with_group() -> (Capabilities, Option<PathBuf>) {
     }
     let result = run_bounded(
         Command::new("systemctl").args(["--user", "show", "-p", "ControlGroup", "--value"]),
-        SYSTEMD_TIMEOUT,
+        timeout,
     );
     let Some(group) = result
         .ok()

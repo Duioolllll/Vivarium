@@ -1,5 +1,7 @@
 [Unit]
 Description=Vivarium user resource scheduler
+StartLimitIntervalSec=60s
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -7,6 +9,7 @@ ExecStart=%h/.cargo/bin/vivarium daemon
 Delegate=yes
 KillMode=process
 Restart=on-failure
+RestartSec=2s
 
 [Install]
 WantedBy=default.target

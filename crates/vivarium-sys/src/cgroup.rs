@@ -11,13 +11,14 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use vivarium_core::admission::{CgroupMemoryLimit, MemoryControl};
 use vivarium_core::gate::{BuildCgroup, BuildUsage};
-use vivarium_core::{CgroupUsage, Limits, PlatformError, Psi};
+use vivarium_core::{CgroupUsage, Limits, PlatformError, Psi, MIB};
 
 use crate::procfs::{self, keyed_u64, metric};
 use crate::{io_error, other, unavailable};
 
 pub const MOUNT: &str = "/sys/fs/cgroup";
 pub(crate) const VIVARIUM_SLICE: &str = "vivarium.slice";
+pub(crate) const MANAGER: &str = "manager";
 pub(crate) const WORKLOAD: &str = "workload";
 pub(crate) const AGENT: &str = "agent";
 pub(crate) const PANE: &str = "pane";
@@ -25,6 +26,7 @@ pub(crate) const MAIN: &str = "tasks/main";
 pub(crate) const CHILDREN: &str = "tasks/children";
 pub(crate) const BUILDS: &str = "builds";
 pub(crate) const CONTROLLERS: [&str; 4] = ["memory", "pids", "cpu", "io"];
+const MANAGER_MEMORY_MAX: u64 = 64 * MIB;
 
 pub fn unified() -> bool {
     fs::read_to_string("/proc/self/mounts").is_ok_and(|mounts| {
@@ -82,55 +84,67 @@ pub(crate) fn controllers(path: &Path) -> BTreeSet<String> {
 
 /// The slice can be absent before the first transient scope starts. Each
 /// surviving ancestor's usage includes any other workloads sharing its limit.
-pub(crate) fn admission_memory_limit(
-    manager: &Path,
-) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
-    tightest_memory_limit(&manager.join(VIVARIUM_SLICE), Path::new(MOUNT))
+pub(crate) fn admission_memory_limits(
+    manager: Option<&Path>,
+) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
+    let manager = manager.ok_or_else(|| unavailable("Vivarium cgroup hierarchy"))?;
+    memory_limits(&manager.join(VIVARIUM_SLICE), Path::new(MOUNT))
 }
 
-fn tightest_memory_limit(
-    slice: &Path,
-    root: &Path,
-) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
-    let mut tightest: Option<CgroupMemoryLimit> = None;
+fn memory_limits(slice: &Path, root: &Path) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
+    let mut limits = Vec::new();
     for path in slice.ancestors().take_while(|path| path.starts_with(root)) {
-        let max = finite_limit(&path.join(MemoryControl::Max.file_name()))?;
-        let high = finite_limit(&path.join(MemoryControl::High.file_name()))?;
+        let max_path = path.join(MemoryControl::Max.file_name());
+        let high_path = path.join(MemoryControl::High.file_name());
+        let (max, high) = match (read(&max_path), read(&high_path)) {
+            (Ok(max), Ok(high)) => (
+                finite_limit(&max_path, &max)?,
+                finite_limit(&high_path, &high)?,
+            ),
+            (Err(max), Err(high)) if missing(&max) && missing(&high) => {
+                // The root and cgroups without a memory controller lack both
+                // files. A vanished ancestor or incomplete sample is different.
+                match fs::metadata(path) {
+                    Ok(_) => match read(&path.join("memory.current")) {
+                        Err(error) if missing(&error) => continue,
+                        _ if path == root => continue,
+                        _ => return Err(max),
+                    },
+                    Err(error) if path == slice && error.kind() == io::ErrorKind::NotFound => {
+                        continue;
+                    }
+                    Err(error) => return Err(io_error(path, error)),
+                }
+            }
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+        };
         let (control, limit_bytes) = match (max, high) {
             (Some(max), Some(high)) if high < max => (MemoryControl::High, high),
             (Some(max), _) => (MemoryControl::Max, max),
             (None, Some(high)) => (MemoryControl::High, high),
             (None, None) => continue,
         };
-        let limit = CgroupMemoryLimit {
+        limits.push(CgroupMemoryLimit {
             path: path.to_owned(),
             control,
             limit_bytes,
             current_bytes: number_required(&path.join("memory.current"))?,
-        };
-        if tightest
-            .as_ref()
-            .map_or(true, |old| limit.remaining_bytes() < old.remaining_bytes())
-        {
-            tightest = Some(limit);
-        }
+        });
     }
-    Ok(tightest)
+    Ok(limits)
 }
 
-fn finite_limit(path: &Path) -> Result<Option<u64>, PlatformError> {
-    match read(path) {
-        Ok(text) if text.trim() == "max" => Ok(None),
-        Ok(text) => text
-            .trim()
+fn missing(error: &PlatformError) -> bool {
+    matches!(error, PlatformError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
+}
+
+fn finite_limit(path: &Path, value: &str) -> Result<Option<u64>, PlatformError> {
+    match value.trim() {
+        "max" => Ok(None),
+        value => value
             .parse()
             .map(Some)
             .map_err(|_| other(format!("invalid memory limit in {}", path.display()))),
-        // The root and cgroups without an enabled memory controller lack these files.
-        Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -177,15 +191,20 @@ pub(crate) fn create_layout(
             "unexpected cgroup members before delegation: {members:?}"
         )));
     }
-    let manager = scope.join("manager");
-    mkdir(&manager)?;
-    move_process(&manager, server)?;
-    move_process(&manager, pane)?;
-
     let available = controllers(scope);
     if !available.contains("memory") {
         return Err(unavailable("delegated memory controller"));
     }
+    if !available.contains("pids") {
+        return Err(unavailable(
+            "delegated pids controller for the tmux manager",
+        ));
+    }
+    let manager = scope.join(MANAGER);
+    mkdir(&manager)?;
+    move_process(&manager, server)?;
+    move_process(&manager, pane)?;
+
     for name in CONTROLLERS
         .into_iter()
         .filter(|name| available.contains(*name))
@@ -196,6 +215,18 @@ pub(crate) fn create_layout(
             false,
         )?;
     }
+    // The existing pane can migrate out even while the manager is over its
+    // PID limit. Once alone, the tmux server cannot fork additional panes,
+    // windows or jobs, including commands received directly over its socket.
+    apply_limits(
+        &manager,
+        &Limits {
+            memory_max: Some(MANAGER_MEMORY_MAX),
+            memory_swap_max: Some(0),
+            pids_max: Some(1),
+            ..Limits::default()
+        },
+    )?;
     let group = scope.join(WORKLOAD);
     let agent = group.join(AGENT);
     let builds = group.join(BUILDS);
@@ -211,16 +242,21 @@ pub(crate) fn create_layout(
         mkdir(path)?;
     }
     write(&group.join("cgroup.subtree_control"), "+memory", false)?;
-    if available.contains("pids") {
-        write(&group.join("cgroup.subtree_control"), "+pids", false)?;
-    }
+    write(&group.join("cgroup.subtree_control"), "+pids", false)?;
     write(&builds.join("cgroup.subtree_control"), "+memory", false)?;
+    // Keep the pane, both task branches and builds under one OOM kill group.
+    // The tmux server in the sibling manager cgroup retains the evidence.
     write(&group.join("memory.oom.group"), "1", false)?;
     if read(&group.join("memory.oom.group"))?.trim() != "1" {
         return Err(other("memory.oom.group read-back failed"));
     }
     apply_limits(&group, limits)?;
     move_process(&agent.join(PANE), pane)?;
+    if number_required(&manager.join("pids.current"))? != 1
+        || direct_pids(&manager)? != BTreeSet::from([server])
+    {
+        return Err(other("expected only the tmux server in the manager cgroup"));
+    }
     Ok(group)
 }
 
@@ -470,6 +506,10 @@ pub(crate) fn apply_limits(group: &Path, limits: &Limits) -> Result<(), Platform
     for (knob, value, memory) in knobs {
         if let Some(value) = value {
             let path = group.join(knob);
+            if knob == "memory.swap.max" && !path.exists() {
+                // Kernels without swap accounting have no knob and no swap to cap.
+                continue;
+            }
             let before = read(&path)?.trim().to_owned();
             changes.push((path, value, memory, before));
         }
@@ -520,6 +560,17 @@ pub(crate) fn procfs_page_size() -> Result<u64, PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vivarium_core::admission::{Admission, AdmissionSample, MemoryBound};
+    use vivarium_core::HostMemory;
+
+    fn host() -> HostMemory {
+        HostMemory {
+            total: 16000,
+            available: 7000,
+            swap_total: 0,
+            swap_free: 0,
+        }
+    }
 
     #[test]
     fn paths_cannot_escape_cgroup_mount() {
@@ -537,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn walks_from_slice_to_root_and_selects_tightest_remaining_memory() {
+    fn walks_from_slice_to_root_for_both_admission_bounds() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("cgroup2");
         let user = root.join("user.slice");
@@ -554,22 +605,58 @@ mod tests {
             fs::write(path.join("memory.high"), high).unwrap();
             fs::write(path.join("memory.current"), current).unwrap();
         }
-        let limit = tightest_memory_limit(&slice, &root).unwrap().unwrap();
+        let admission = Admission::new(Default::default());
+        let report = || {
+            let sample = AdmissionSample::from_cgroup(host(), memory_limits(&slice, &root));
+            admission.check_memory(&sample, None).into_bounds()
+        };
+        let sample = report();
+        let MemoryBound::Cgroup(limit) = sample.available.bound else {
+            panic!("expected cgroup bound for available memory");
+        };
         assert_eq!(limit.path, user);
         assert_eq!(limit.control, MemoryControl::High);
-        assert_eq!(limit.remaining_bytes(), 2000);
+        assert_eq!(sample.available.bytes, 2000);
+        let MemoryBound::Cgroup(limit) = sample.total.bound else {
+            panic!("expected cgroup bound for total memory");
+        };
+        assert_eq!(limit.path, user);
+        assert_eq!(limit.control, MemoryControl::High);
+        assert_eq!(sample.total.bytes, 10000);
 
         fs::write(user.join("memory.high"), "max").unwrap();
-        let limit = tightest_memory_limit(&slice, &root).unwrap().unwrap();
+        let sample = report();
+        let MemoryBound::Cgroup(limit) = sample.available.bound else {
+            panic!("expected cgroup bound for available memory");
+        };
         assert_eq!(limit.path, root);
         assert_eq!(limit.control, MemoryControl::Max);
-        assert_eq!(limit.remaining_bytes(), 3000);
+        assert_eq!(sample.available.bytes, 3000);
 
         fs::write(user.join("memory.high"), "7500").unwrap();
-        let limit = tightest_memory_limit(&slice, &root).unwrap().unwrap();
-        assert_eq!(limit.remaining_bytes(), -500);
+        assert_eq!(report().available.bytes, -500);
         fs::remove_file(user.join("memory.current")).unwrap();
-        assert!(tightest_memory_limit(&slice, &root).is_err());
+        fs::create_dir(user.join("memory.current")).unwrap();
+        let sample = report();
+        assert_eq!(sample.available.bound, MemoryBound::MemAvailable);
+        assert_eq!(sample.available.bytes, 7000);
+        assert_eq!(sample.total.bound, MemoryBound::MemTotal);
+        assert_eq!(sample.total.bytes, 16000);
+        assert!(sample
+            .cgroup_fallback_reason
+            .unwrap()
+            .contains("memory.current"));
+
+        fs::write(user.join("memory.high"), "broken").unwrap();
+        assert!(report()
+            .cgroup_fallback_reason
+            .unwrap()
+            .contains("memory.high"));
+        fs::remove_file(user.join("memory.high")).unwrap();
+        assert!(report()
+            .cgroup_fallback_reason
+            .unwrap()
+            .contains("memory.high"));
     }
 
     #[test]
@@ -581,10 +668,17 @@ mod tests {
         fs::write(manager.join("memory.max"), "max").unwrap();
         fs::write(manager.join("memory.high"), "max").unwrap();
         let slice = manager.join(VIVARIUM_SLICE);
-        assert_eq!(tightest_memory_limit(&slice, root).unwrap(), None);
+        assert!(memory_limits(&slice, root).unwrap().is_empty());
+        let sample = AdmissionSample::from_cgroup(host(), memory_limits(&slice, root));
+        assert_eq!(sample.total_limit_bytes(), 16000);
+        assert_eq!(sample.min_available_bytes(), 7000);
+        assert!(sample.cgroup_fallback_reason.is_none());
         fs::write(manager.join("memory.high"), "1000").unwrap();
         fs::write(manager.join("memory.current"), "250").unwrap();
-        let limit = tightest_memory_limit(&slice, root).unwrap().unwrap();
+        let limits = memory_limits(&slice, root).unwrap();
+        let [limit] = limits.as_slice() else {
+            panic!("expected one limited ancestor");
+        };
         assert_eq!(limit.path, manager);
         assert_eq!(limit.remaining_bytes(), 750);
     }

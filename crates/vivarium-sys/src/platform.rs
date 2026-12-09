@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use vivarium_core::admission::CgroupMemoryLimit;
 use vivarium_core::{
-    AgentId, Capabilities, CgroupUsage, HostMemory, Limits, Metric, OwnershipRecord, Platform,
-    PlatformError, PressureControls, Psi, PsiResource,
+    AgentId, Capabilities, CgroupUsage, HostMemory, Limits, MemoryEvents, Metric, OwnershipRecord,
+    Platform, PlatformError, PressureControls, Psi, PsiResource,
 };
 
 use crate::ownership::{self, refused, OrphanReport, Scope, Slot};
@@ -96,6 +96,18 @@ impl LinuxPlatform {
         Ok(())
     }
 
+    /// Register only the run still occupying the slot under the platform lock.
+    pub fn register_current_ownership(
+        &self,
+        record: &OwnershipRecord,
+    ) -> Result<(), PlatformError> {
+        let _guard = self.lock(&record.agent)?;
+        let dir = self.slot_dir(&record.agent)?;
+        let slot = load_owned(&dir, &record.agent)?;
+        ownership::record_matches(&dir, &slot, record)?;
+        self.register_ownership(record.clone())
+    }
+
     pub fn forget_ownership(&self, agent: &AgentId) -> Result<(), PlatformError> {
         self.records.lock().map_err(other)?.remove(agent);
         Ok(())
@@ -118,7 +130,11 @@ impl LinuxPlatform {
             return self.exited_without_slot(&dir, record);
         }
         let slot = load_owned(&dir, &record.agent)?;
-        ownership::agent_exited(&dir, &slot, record)
+        let exited = ownership::agent_exited(&dir, &slot, record)?;
+        if exited {
+            finish_failed_pane(&dir, &slot)?;
+        }
+        Ok(exited)
     }
 
     fn exited_without_slot(
@@ -177,10 +193,7 @@ impl LinuxPlatform {
         if !self.agent_exited_locked(record)? {
             return Ok(Metric::Unavailable);
         }
-        let dir = self.slot_dir(&record.agent)?;
-        let status = fs::read_to_string(dir.join(tmux::EXITED))
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok());
+        let status = self.workload_exit_status(record);
         Ok(procfs::metric(status.and_then(|status| {
             if libc::WIFEXITED(status) {
                 Some(libc::WEXITSTATUS(status))
@@ -190,6 +203,17 @@ impl LinuxPlatform {
                 None
             }
         })))
+    }
+
+    fn workload_exit_status(&self, record: &OwnershipRecord) -> Option<i32> {
+        let dir = self.slot_dir(&record.agent).ok()?;
+        let slot = load_owned(&dir, &record.agent).ok()?;
+        ownership::record_matches(&dir, &slot, record).ok()?;
+        fs::read_to_string(dir.join(tmux::EXITED))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     /// Launch an agent in its worktree. Persist the returned record and pass
@@ -274,6 +298,10 @@ impl LinuxPlatform {
                     scope.agent_inode.unwrap_or(scope.inode),
                 )
             }),
+            limit_group: slot
+                .scope
+                .as_ref()
+                .map(|scope| (scope.group.clone(), scope.inode)),
             worktree,
             argv: argv.to_owned(),
             path,
@@ -305,6 +333,13 @@ impl LinuxPlatform {
                 // Return the checked identity for supervision if exec is still
                 // in progress. A slow exec must remain visible to the daemon.
                 if ownership::root_live(&slot.record)? {
+                    return Ok(slot.record);
+                }
+                // A workload can hit its limit before the pane writes STARTED.
+                if self
+                    .memory_events(&slot.record)
+                    .is_some_and(|events| events.oom_kill > 0 || events.oom_group_kill > 0)
+                {
                     return Ok(slot.record);
                 }
                 return Err(other("pane exited before the workload started"));
@@ -427,8 +462,8 @@ impl LinuxPlatform {
         wait_runtime(&dir, &slot)
     }
 
-    pub fn clear_cpu_max(&self, agent: &AgentId) -> Result<(), PlatformError> {
-        self.control_group(agent, |group| {
+    pub fn clear_cpu_max(&self, expected: &OwnershipRecord) -> Result<(), PlatformError> {
+        self.control_group(expected, |group| {
             let path = group.join("cpu.max");
             let text = cgroup::read(&path)?;
             let period = text
@@ -444,8 +479,12 @@ impl LinuxPlatform {
         })
     }
 
-    pub fn set_io_weight(&self, agent: &AgentId, weight: Option<u32>) -> Result<(), PlatformError> {
-        self.control_group(agent, |group| {
+    pub fn set_io_weight(
+        &self,
+        expected: &OwnershipRecord,
+        weight: Option<u32>,
+    ) -> Result<(), PlatformError> {
+        self.control_group(expected, |group| {
             let weight = weight.unwrap_or(100);
             if !(1..=10_000).contains(&weight) {
                 return Err(other("I/O weight must be between 1 and 10000"));
@@ -657,6 +696,9 @@ impl LinuxPlatform {
         };
         ownership::verify(dir, &slot, &slot.record)?;
         tmux::configure_session(dir, &slot.record.tmux_session)?;
+        if scoped {
+            tmux::retain_failed_pane(dir, &slot.record.tmux_session)?;
+        }
         write_json(&dir.join(ownership::METADATA), &slot)?;
         Ok(slot)
     }
@@ -670,7 +712,11 @@ impl LinuxPlatform {
         lock(&self.slot_dir(agent)?.with_extension("lock"))
     }
 
-    fn verified(&self, agent: &AgentId) -> Result<(PathBuf, Slot, Members), PlatformError> {
+    fn verified(
+        &self,
+        agent: &AgentId,
+        expected: Option<&OwnershipRecord>,
+    ) -> Result<(PathBuf, Slot, Members), PlatformError> {
         let record = self
             .records
             .lock()
@@ -678,6 +724,9 @@ impl LinuxPlatform {
             .get(agent)
             .cloned()
             .ok_or_else(|| refused(agent, "no SQLite record was registered"))?;
+        if expected.is_some_and(|expected| expected != &record) {
+            return Err(refused(agent, "the requested run no longer owns the agent"));
+        }
         let dir = self.slot_dir(agent)?;
         let slot = load_owned(&dir, agent)?;
         let members = ownership::verify(&dir, &slot, &record)?;
@@ -735,11 +784,12 @@ impl LinuxPlatform {
 
     fn control_group<T>(
         &self,
-        agent: &AgentId,
+        expected: &OwnershipRecord,
         operation: impl FnOnce(&Path) -> Result<T, PlatformError>,
     ) -> Result<T, PlatformError> {
+        let agent = &expected.agent;
         let _guard = self.lock(agent)?;
-        let (_, slot, _) = self.verified(agent)?;
+        let (_, slot, _) = self.verified(agent, Some(expected))?;
         let scope = slot
             .scope
             .ok_or_else(|| unavailable("delegated agent cgroup"))?;
@@ -794,11 +844,8 @@ impl Platform for LinuxPlatform {
         procfs::host_memory()
     }
 
-    fn admission_cgroup_limit(&self) -> Result<Option<CgroupMemoryLimit>, PlatformError> {
-        match &self.manager_group {
-            Some(group) => cgroup::admission_memory_limit(group),
-            None => Ok(None),
-        }
+    fn admission_cgroup_limits(&self) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
+        cgroup::admission_memory_limits(self.manager_group.as_deref())
     }
 
     fn host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError> {
@@ -825,9 +872,55 @@ impl Platform for LinuxPlatform {
         }
     }
 
+    fn memory_events(&self, record: &OwnershipRecord) -> Option<MemoryEvents> {
+        let dir = self.slot_dir(&record.agent).ok()?;
+        let slot = load_owned(&dir, &record.agent).ok()?;
+        ownership::record_matches(&dir, &slot, record).ok()?;
+        if slot.boot_id != ownership::boot_id().ok()? {
+            return None;
+        }
+        let scope = slot.scope?;
+        // The hard limit is set on this dedicated workload cgroup. Its
+        // hierarchical events include the pane and other workload children.
+        let live = cgroup::Dir::open(&scope.group, scope.inode)
+            .ok()
+            .and_then(|group| {
+                let path = group.path();
+                Some((
+                    cgroup::read(&path.join("memory.events")).ok()?,
+                    cgroup::read(&path.join("memory.max")).ok()?,
+                ))
+            });
+        // Once the scope is collected, fall back to the saved exit snapshot.
+        let (text, max) = match live {
+            Some(read) => read,
+            None => {
+                let exit =
+                    crate::read_json::<tmux::ExitMemory>(&dir.join(tmux::EXIT_MEMORY)).ok()?;
+                (exit.events, exit.max)
+            }
+        };
+        Some(MemoryEvents {
+            max: procfs::keyed_u64(&text, "max")?,
+            oom: procfs::keyed_u64(&text, "oom")?,
+            oom_kill: procfs::keyed_u64(&text, "oom_kill")?,
+            oom_group_kill: procfs::keyed_u64(&text, "oom_group_kill").unwrap_or(0),
+            memory_max: if max.trim() == "max" {
+                None
+            } else {
+                Some(max.trim().parse().ok()?)
+            },
+        })
+    }
+
+    fn exited_normally(&self, record: &OwnershipRecord) -> Option<bool> {
+        self.workload_exit_status(record)
+            .map(|status| libc::WIFEXITED(status))
+    }
+
     fn pressure_controls(&self, agent: &AgentId) -> Result<PressureControls, PlatformError> {
         let _guard = self.lock(agent)?;
-        let (_, slot, _) = self.verified(agent)?;
+        let (_, slot, _) = self.verified(agent, None)?;
         let scope = slot
             .scope
             .ok_or_else(|| unavailable("delegated agent cgroup"))?;
@@ -907,17 +1000,22 @@ impl Platform for LinuxPlatform {
         })
     }
 
-    fn set_limits(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError> {
-        self.control_group(agent, |group| cgroup::apply_limits(group, limits))
+    fn set_limits(&self, expected: &OwnershipRecord, limits: &Limits) -> Result<(), PlatformError> {
+        self.control_group(expected, |group| cgroup::apply_limits(group, limits))
     }
 
-    fn reclaim(&self, agent: &AgentId, bytes: u64) -> Result<u64, PlatformError> {
-        self.control_group(agent, |group| cgroup::reclaim(group, bytes))
+    fn reclaim(&self, expected: &OwnershipRecord, bytes: u64) -> Result<u64, PlatformError> {
+        self.control_group(expected, |group| cgroup::reclaim(group, bytes))
     }
 
-    fn freeze_children(&self, agent: &AgentId, frozen: bool) -> Result<(), PlatformError> {
+    fn freeze_children(
+        &self,
+        expected: &OwnershipRecord,
+        frozen: bool,
+    ) -> Result<(), PlatformError> {
+        let agent = &expected.agent;
         let _guard = self.lock(agent)?;
-        let (dir, slot, mut members) = self.verified(agent)?;
+        let (dir, slot, mut members) = self.verified(agent, Some(expected))?;
         let scope = slot
             .scope
             .as_ref()
@@ -987,22 +1085,41 @@ impl Platform for LinuxPlatform {
         result
     }
 
-    fn terminate(&self, agent: &AgentId, grace: Duration) -> Result<usize, PlatformError> {
+    fn terminate_if(
+        &self,
+        expected: &OwnershipRecord,
+        grace: Duration,
+        mut authorize: Option<&mut dyn FnMut() -> Result<bool, PlatformError>>,
+    ) -> Result<Option<usize>, PlatformError> {
+        let agent = &expected.agent;
         let _guard = self.lock(agent)?;
-        let (dir, slot, mut members) = self.verified(agent)?;
-        // Frozen children cannot handle SIGINT/SIGTERM. Thaw them so the graceful
-        // steps have a chance; cgroup.kill still covers a failed thaw.
-        if let Some(scope) = slot.scope.as_ref() {
-            if let Ok(children) = cgroup::Dir::open(
-                &scope.agent_group().join(cgroup::CHILDREN),
-                scope.children_inode,
-            ) {
-                let _ = cgroup::freeze(&children.path(), false);
+        let conditional = authorize.is_some();
+        let (dir, slot, mut members) = match self.verified(agent, Some(expected)) {
+            Err(_) if conditional && self.agent_exited_locked(expected).unwrap_or(false) => {
+                return Ok(Some(0));
             }
-            if let Ok(Some(dir)) = build_branch(scope) {
-                let _ = cgroup::freeze(&dir.path(), false);
-            }
+            result => result?,
+        };
+        if !conditional {
+            thaw_for_stop(&slot);
         }
+        let mut send_signals =
+            |send: &mut dyn FnMut() -> Result<(), PlatformError>| -> Result<bool, PlatformError> {
+                let checked = if let Some(check) = authorize.take() {
+                    if !check()? {
+                        return Ok(false);
+                    }
+                    true
+                } else {
+                    false
+                };
+                send()?;
+                if checked {
+                    // Deliver any pending graceful signal once the children thaw.
+                    thaw_for_stop(&slot);
+                }
+                Ok(true)
+            };
         let mut seen = BTreeMap::new();
         observe(&mut seen, &members);
         let main = match ownership::main_member(&dir, &members) {
@@ -1013,13 +1130,24 @@ impl Platform for LinuxPlatform {
             Err(err) => return Err(err),
         };
         if let Some(main) = main {
-            ownership::signal(main, libc::SIGINT)?;
+            if conditional && ownership::agent_exited(&dir, &slot, expected)? {
+                return Ok(Some(0));
+            }
+            if !send_signals(&mut || ownership::signal(main, libc::SIGINT))? {
+                return Ok(None);
+            }
         }
         settle(&dir, &slot, grace)?;
         if !ownership::agent_exited(&dir, &slot, &slot.record)? {
             if let Some(current) = recheck(&dir, &slot)? {
                 observe(&mut seen, &current);
-                signal_children(&current, slot.record.root_pid, libc::SIGTERM)?;
+                if (!conditional || current.keys().any(|pid| *pid != slot.record.root_pid))
+                    && !send_signals(&mut || {
+                        signal_children(&current, slot.record.root_pid, libc::SIGTERM)
+                    })?
+                {
+                    return Ok(None);
+                }
                 settle(&dir, &slot, Duration::from_millis(200))?;
             }
         }
@@ -1035,8 +1163,13 @@ impl Platform for LinuxPlatform {
             };
             members = current;
             observe(&mut seen, &members);
-            if !kill_tasks(agent, &slot)? {
-                signal_children(&members, slot.record.root_pid, libc::SIGKILL)?;
+            if !send_signals(&mut || {
+                if !kill_tasks(agent, &slot)? {
+                    signal_children(&members, slot.record.root_pid, libc::SIGKILL)?;
+                }
+                Ok(())
+            })? {
+                return Ok(None);
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -1057,7 +1190,23 @@ impl Platform for LinuxPlatform {
             wait_runtime(&dir, &slot)?;
             // Retain the launch receipt for restart/exited checks until this ID is reused.
         }
-        Ok(remaining.len())
+        Ok(Some(remaining.len()))
+    }
+}
+
+fn thaw_for_stop(slot: &Slot) {
+    // Frozen children cannot handle SIGINT/SIGTERM. Thaw them so the graceful
+    // steps have a chance; cgroup.kill still covers a failed thaw.
+    if let Some(scope) = slot.scope.as_ref() {
+        if let Ok(children) = cgroup::Dir::open(
+            &scope.agent_group().join(cgroup::CHILDREN),
+            scope.children_inode,
+        ) {
+            let _ = cgroup::freeze(&children.path(), false);
+        }
+        if let Ok(Some(dir)) = build_branch(scope) {
+            let _ = cgroup::freeze(&dir.path(), false);
+        }
     }
 }
 
@@ -1070,6 +1219,12 @@ fn recheck(dir: &Path, slot: &Slot) -> Result<Option<Members>, PlatformError> {
 }
 
 fn wait_runtime(dir: &Path, slot: &Slot) -> Result<(), PlatformError> {
+    if slot.scope.is_some()
+        && !dir.join(tmux::EXITED).is_file()
+        && ownership::agent_exited(dir, slot, &slot.record)?
+    {
+        finish_failed_pane(dir, slot)?;
+    }
     let started = Instant::now();
     loop {
         let server_alive = procfs::process(slot.server_pid)?
@@ -1087,6 +1242,30 @@ fn wait_runtime(dir: &Path, slot: &Slot) -> Result<(), PlatformError> {
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Called under the slot lock after the workload has no live members.
+fn finish_failed_pane(dir: &Path, slot: &Slot) -> Result<(), PlatformError> {
+    let Some(scope) = &slot.scope else {
+        return Ok(());
+    };
+    if dir.join(tmux::EXITED).is_file() || slot.boot_id != ownership::boot_id()? {
+        return Ok(());
+    }
+    let manager = cgroup::relative(&scope.group.with_file_name(cgroup::MANAGER))?;
+    let Some(server) = procfs::evidence(slot.server_pid)?.filter(|server| {
+        server.process.start_ticks == slot.server_ticks
+            && server.cgroup.as_deref() == Some(&manager)
+    }) else {
+        return Ok(());
+    };
+
+    // Without the pane's receipt, publish the counters before releasing the
+    // remaining scope member. A restarted daemon can retry either step.
+    if !dir.join(tmux::EXIT_MEMORY).is_file() {
+        tmux::record_exit_memory(dir, &scope.group, scope.inode)?;
+    }
+    ownership::signal(&server, libc::SIGTERM)
 }
 
 fn observe(seen: &mut BTreeMap<(u32, u64), Process>, members: &Members) {

@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -74,10 +75,50 @@ fn optional_text(path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Matches `vivarium config`, which reads the repository file without following
+/// a final symlink and only accepts a regular file of at most 1 MiB.
+const REPO_CONFIG_MAX_BYTES: u64 = 1024 * 1024;
+
+fn optional_repo_text(path: &Path) -> Result<Option<String>> {
+    let file = match File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            bail!(
+                "refusing symlinked repository config ({}); use a regular file",
+                path.display()
+            )
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to read config ({})", path.display()))
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to read config ({})", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    let mut contents = String::new();
+    (&file)
+        .take(REPO_CONFIG_MAX_BYTES + 1)
+        .read_to_string(&mut contents)
+        .with_context(|| format!("failed to read config ({})", path.display()))?;
+    if contents.len() as u64 > REPO_CONFIG_MAX_BYTES {
+        bail!("{} exceeds the 1 MiB size limit", path.display());
+    }
+    Ok(Some(contents))
+}
+
 pub(crate) fn load_config(global: &Path, repo: Option<&Path>) -> Result<Config> {
     let global = optional_text(global)?;
     let local = repo
-        .map(|path| optional_text(&path.join(".vivarium/vivarium.toml")))
+        .map(|path| optional_repo_text(&path.join(".vivarium/vivarium.toml")))
         .transpose()?
         .flatten();
     Ok(Config::from_toml(global.as_deref(), local.as_deref())?)
@@ -271,4 +312,241 @@ pub(crate) fn executable(name: &OsStr) -> bool {
             fs::metadata(path.join(name)).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
         })
     })
+}
+
+/// Resolve the configured executable before the per-agent PATH shims are added.
+/// Repo-local executables have the same identity in equivalent linked checkouts.
+pub(crate) fn binary_identity(
+    cwd: &Path,
+    program: &str,
+) -> Option<vivarium_core::history::BinaryIdentity> {
+    binary_identity_in(cwd, program, std::env::var_os("PATH").as_deref())
+}
+
+fn binary_identity_in(
+    cwd: &Path,
+    program: &str,
+    search_path: Option<&OsStr>,
+) -> Option<vivarium_core::history::BinaryIdentity> {
+    let cwd = fs::canonicalize(cwd).ok()?;
+    let resolve = |path: PathBuf, relative: bool| {
+        let path = fs::canonicalize(path).ok()?;
+        let metadata = fs::metadata(&path).ok()?;
+        (metadata.is_file() && metadata.mode() & 0o111 != 0).then_some((path, metadata, relative))
+    };
+    let (path, metadata, relative) = if program.contains('/') {
+        resolve(cwd.join(program), Path::new(program).is_relative())?
+    } else {
+        std::env::split_paths(search_path?).find_map(|directory| {
+            resolve(cwd.join(&directory).join(program), directory.is_relative())
+        })?
+    };
+    let size = metadata.len();
+    let local = relative.then(|| path.strip_prefix(&cwd).ok()).flatten();
+    let (path, mtime_secs, mtime_nanos, fingerprint) = match local {
+        Some(relative) => (
+            relative.to_owned(),
+            0,
+            0,
+            Some(fingerprint(&path, &metadata)?),
+        ),
+        None => (path, metadata.mtime(), metadata.mtime_nsec(), None),
+    };
+    Some(vivarium_core::history::BinaryIdentity {
+        path,
+        size,
+        mtime_secs,
+        mtime_nanos,
+        fingerprint,
+    })
+}
+
+fn fingerprint(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
+    const MAX_SIZE: u64 = 64 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 256;
+    type Key = (u64, u64, u64, i64, i64, i64, i64);
+    static CACHE: LazyLock<Mutex<BTreeMap<Key, u64>>> = LazyLock::new(Mutex::default);
+    let key = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    if metadata.len() > MAX_SIZE {
+        return None;
+    }
+    let expected = key(metadata);
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || key(&opened) != expected {
+        return None;
+    }
+    if let Some(hash) = CACHE.lock().ok()?.get(&expected).copied() {
+        return Some(hash);
+    }
+    // FNV-1a is stable across process restarts and requires no extra dependency.
+    let mut hash = 0xcbf29ce484222325_u64;
+    let mut buffer = [0; 8192];
+    let mut reader = (&mut file).take(MAX_SIZE + 1);
+    let mut len = 0;
+    loop {
+        let count = reader.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        len += count as u64;
+        for byte in &buffer[..count] {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    if len != metadata.len() || key(&file.metadata().ok()?) != expected {
+        return None;
+    }
+    let mut cache = CACHE.lock().ok()?;
+    if cache.len() >= MAX_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(expected, hash);
+    Some(hash)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn repository_config_must_be_a_regular_file_like_the_cli_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.toml");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join(".vivarium")).unwrap();
+        let config = repo.join(".vivarium/vivarium.toml");
+        let target = dir.path().join("elsewhere.toml");
+        fs::write(&target, "[gate.build]\nmax_wait_s = 30\n").unwrap();
+
+        std::os::unix::fs::symlink(&target, &config).unwrap();
+        let error = load_config(&global, Some(&repo)).unwrap_err().to_string();
+        assert!(
+            error.contains("refusing symlinked repository config"),
+            "{error}"
+        );
+
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        let error = load_config(&global, Some(&repo)).unwrap_err().to_string();
+        assert!(error.contains("is not a regular file"), "{error}");
+
+        fs::remove_dir(&config).unwrap();
+        fs::write(&config, "x".repeat(1024 * 1024 + 1)).unwrap();
+        let error = load_config(&global, Some(&repo)).unwrap_err().to_string();
+        assert!(error.contains("1 MiB"), "{error}");
+
+        fs::write(&config, "[gate.build]\nmax_wait_s = 30\n").unwrap();
+        assert_eq!(
+            load_config(&global, Some(&repo))
+                .unwrap()
+                .gate
+                .build
+                .max_wait_s,
+            30
+        );
+        fs::remove_file(&config).unwrap();
+        assert_eq!(
+            load_config(&global, Some(&repo))
+                .unwrap()
+                .gate
+                .build
+                .max_wait_s,
+            Config::default().gate.build.max_wait_s
+        );
+    }
+
+    use super::*;
+
+    #[test]
+    fn fingerprint_rejects_a_replaced_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent");
+        fs::write(&path, "original").unwrap();
+        let expected = fs::metadata(&path).unwrap();
+        let original = dir.path().join("original");
+        fs::rename(&path, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &path).unwrap();
+        assert!(fingerprint(&path, &expected).is_none());
+
+        fs::remove_file(&path).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _dir = dir;
+            send.send(fingerprint(&path, &expected)).unwrap();
+        });
+        assert_eq!(
+            recv.recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn unhashable_first_path_match_leaves_identity_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        fs::create_dir(&first).unwrap();
+        let program = first.join("agent");
+        let file = File::create(&program).unwrap();
+        file.set_len(65 * 1024 * 1024).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let second = dir.path().join("agent");
+        fs::write(&second, "second").unwrap();
+        fs::set_permissions(second, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let search_path = OsStr::new("first:.");
+        assert!(binary_identity_in(dir.path(), "agent", Some(search_path)).is_none());
+        assert!(binary_identity_in(dir.path(), "agent", Some(OsStr::new("."))).is_some());
+    }
+
+    #[test]
+    fn repo_local_executable_identity_matches_across_checkouts() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let checkout = dir.path().join("checkout");
+        for (root, seconds) in [(&repo, 1), (&checkout, 2)] {
+            fs::create_dir(root).unwrap();
+            let program = root.join("agent");
+            fs::write(&program, "#!/bin/sh\necho first\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            File::open(program)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+
+        let admission = binary_identity(&repo, "./agent").unwrap();
+        let launch = binary_identity(&checkout, "./agent").unwrap();
+        assert_eq!(admission, launch);
+        assert_eq!(launch.path, Path::new("agent"));
+        let program = checkout.join("agent");
+        fs::write(&program, "#!/bin/sh\necho other\n").unwrap();
+        let changed = binary_identity(&checkout, "./agent").unwrap();
+        assert_eq!(changed.size, launch.size);
+        assert_ne!(changed, launch);
+    }
 }

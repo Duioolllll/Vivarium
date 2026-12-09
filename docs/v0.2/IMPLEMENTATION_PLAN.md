@@ -52,10 +52,10 @@
 
 - 기준선: fmt, clippy -D warnings, test ×1, `--ignored` 실제 cgroup 테스트 (v0.1 305/9 기준과 비교)
 - [x] 계약 PR (PM, `v0.2-contract-freeze`, CONTRACT_FREEZE.md): `ExecutionMode`, 새 `OwnershipRecord`/`OwnershipLeg`, 예약 상태 enum, `ProviderAdapter` trait, capability 타입, 텔레메트리 스키마 v1(JSON Schema), 오류 코드. 이 PR이 들어간 뒤 워커가 병렬로 시작
-- SQLite 마이그레이션 (PM 순서 조정): 소유권 레그, 예약 테이블, 멱등성 키, 텔레메트리 링 버퍼는 메모리
-- A: 예약 상태 기계와 admission 연동(Reserved = R_i), A-10 용량 상실 처리, 추정 개선(A-6), aging은 기본 off
-- B: supervisor 확장(종료 상태 파일), Terminal 레그 이름 변경만 (동작 불변)
-- C: `vivarium-providers` crate, `generic` + `codex` + `opencode` adapter (v0.1 동작 그대로 옮김)
+- [x] SQLite 마이그레이션 (PM 순서 조정): 7 = 예약·멱등성 키 (A), 8 = 소유권 필드 (B). 텔레메트리 링 버퍼는 메모리
+- [x] A: 예약 상태 기계와 admission 연동(Reserved = R_i), A-10 용량 상실 처리, aging은 기본 off. 추정 개선(A-6)은 Phase 2로 순서만 옮김
+- [x] B: supervisor 확장(종료 상태 파일), Terminal 레그 이름 변경만 (동작 불변), 상속 SIG_IGN 초기화
+- [x] C: `vivarium-providers` crate, `generic` + `codex` + `opencode` adapter (v0.1 동작 그대로 옮김, 데몬 연결은 아직 v0.1 경로)
 - **종료 조건:** v0.1 테스트 전부 통과(회귀 0), 새 단위 테스트, 장애 주입 1차(예약·취소 동시성, 중복 완료, stale generation, 크래시 중 예약), Backend 추상화 전후 성능 비교(D82), v0.1 호환 golden fixture diff 0 또는 COMPATIBILITY.md 기록(D84)
 - 계약 확정 뒤 후속 워커는 계약 타입·Runtime API만 사용, 변경은 PM 계약 PR로만 (D86)
 

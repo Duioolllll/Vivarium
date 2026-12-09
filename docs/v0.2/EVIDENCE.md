@@ -17,5 +17,12 @@
 | PL-10 | P | Phase 2 뒤 | D77 대응 순서·memory.max 옵트인·OOM 뒤 정리를 Vivarium 구현으로 검증 | 미실행 | — |
 | memgate | T | 2026-12-10 | 원자성, 동시 경쟁, 비정상 종료 반환, PID 재사용, 중복 차감 없음, 상위 cgroup 도메인, exclusive 창 | 15/15 PASS | `v0.2-memgate/` |
 | installs | T | 2026-12-10 | Gemini CLI 0.73.0, Copilot CLI 1.0.123 사용자 영역 설치 (`--version`/`--help`만, 호환성 검증 아님) | 설치 완료 | `v0.2-installs/` |
-| mock | T | 2026-12-10 | `vivarium-mock-agent` 17 unit + 43 integration (워커 보고, PM 재실행 예정) | 워커 PASS | `v02-mock-agent/` |
+| mock | T | 2026-12-10 | `vivarium-mock-agent` 17 unit + 43 integration. PM 전체 회귀에서 재실행 (경쟁 조건 1건 `no_stdin_skips_piped_input` EPIPE 수정 뒤 5/5) | PASS | `v02-mock-agent/`, `v0.2-baseline/53-*` |
 | bench | C | 진행 중 | 경쟁 비교 (예비 측정 진행 중, 최종은 exclusive 창) | — | `v0.2-competitors/` |
+| P1-freeze | P | 2026-12-10 | 계약 동결 전 병합 트리 `2458211`: fmt, clippy -D warnings, test 401/0/9, v0.1 공개 항목 추가만 | PASS | `v0.2-baseline/20-22` |
+| P1-shared-target | T | 2026-12-10 | 공유 cargo target에서 다른 worktree 소스로 만든 테스트 바이너리가 실행됨 (A 없는 트리에서 A의 core 테스트 114개). 이후 모든 cargo 실행은 같은 memgate 작업 안에서 추적 파일 touch 뒤 실행, 그 전 수치(9b8f226의 432)는 무효 처리 | 발견·대응 | `v0.2-baseline/32-*`, `44-*` |
+| P1-merge | P | 2026-12-10 | Phase 1 병합 트리 `1ee1829` (A·B·C·D84), 6개 crate 재컴파일 확인: fmt, clippy -D warnings, test --no-fail-fast 477/0/11 (11 = v0.1 실 cgroup 9 + 실 CLI opt-in 2) | PASS | `v0.2-baseline/60-62` |
+| P1-fault | P | 2026-12-10 | 장애 주입 1차 (단위·통합, 실 cgroup 아님): 예약·취소 동시 경쟁(정확히 하나 성공), 중복 완료 no-op, stale generation 폐기, 트랜잭션 중 크래시 롤백, 상태 파일 위조·불일치·손상 무시 | PASS | `v02-p1-a/`, `v0.2-p1-b/` |
+| D84 | P | 2026-12-10 | v0.1 golden fixture 13종 251항목 + 테스트 23개, 의도적 이름 변경 시 4개 실패 확인 (bite proof) | PASS | `v0.2-p1-compat/` |
+| D82 기준선 | P | 2026-12-10 | v0.1 `bf0d6a3` vs feat/v0.2 `1ee1829` (추상화 전), bench 전용 slice 이름만 다름, exclusive 창 3 rep씩 교차: RSS +1.6~2.2 %, PSS +3.1~3.5 %, 부하 CPU −0.7 %, 실행 지연 p95 277.1→274.4 ms; 유휴 CPU 0.07→0.08 s/60 s (+14.3 % = CLK_TCK 1틱, 판정 불가 → 긴 창 재측정); tick 시간·텔레메트리 비용은 노출 안 됨/Phase 3 → unavailable | 기준선 확보, 유휴 CPU 미판정 | `v0.2-p1-perf/` |
+| cargo peak | T | 2026-12-10 | memgate 예약 근거: JOBS=2, touch 전체 재컴파일 test 501~545 MiB, clippy 229~391 MiB → 예약 800 MiB (×1.5). cold build는 디스크 때문에 미측정 | 기록 | `v0.2-memgate/cargo-peak/` |

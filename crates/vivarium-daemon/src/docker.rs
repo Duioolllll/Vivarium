@@ -176,6 +176,43 @@ fn canonical_unix_socket(host: Option<&str>) -> Option<PathBuf> {
     fs::canonicalize(path).ok()
 }
 
+// Pin an explicitly addressed direct socket to its canonical path. The
+// recorded host may name the socket through a symlink that can later be
+// retargeted at another daemon; the canonical path cannot. Endpoints
+// without an explicit socket path keep their recorded form.
+fn canonical_direct_endpoint(endpoint: &Endpoint) -> Endpoint {
+    let Some(socket) = endpoint.direct_socket() else {
+        return endpoint.clone();
+    };
+    let Some(host) = endpoint.host() else {
+        return endpoint.clone();
+    };
+    if !host
+        .strip_prefix("unix://")
+        .is_some_and(|path| !path.is_empty())
+    {
+        return endpoint.clone();
+    }
+    let host = format!("unix://{}", socket.display());
+    let mut canonical = endpoint.clone();
+    if canonical
+        .flags
+        .iter()
+        .any(|flag| flag.starts_with("--host="))
+    {
+        for flag in &mut canonical.flags {
+            if flag.starts_with("--host=") {
+                *flag = format!("--host={host}");
+            }
+        }
+    } else if canonical.env.contains_key("DOCKER_HOST") {
+        canonical.env.insert("DOCKER_HOST".into(), host);
+    } else {
+        canonical.flags.push(format!("--host={host}"));
+    }
+    canonical
+}
+
 fn read_context_json(path: &Path) -> Option<serde_json::Value> {
     const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
     let file = fs::OpenOptions::new()
@@ -876,10 +913,13 @@ fn socket_duplicates(
                 .or_insert_with(|| reservations[original].clone());
             kept.bytes = kept.bytes.max(record.bytes);
             // A direct socket cannot be repointed like a named context, so
-            // it owns the merged reservation regardless of key order.
-            if kept.endpoint.direct_socket().is_none() && record.endpoint.direct_socket().is_some()
-            {
-                kept.endpoint = record.endpoint.clone();
+            // it owns the merged reservation regardless of key order. Pin
+            // whichever direct endpoint owns it to the canonical socket
+            // path: a symlink to the socket can later be retargeted.
+            if kept.endpoint.direct_socket().is_some() {
+                kept.endpoint = canonical_direct_endpoint(&kept.endpoint);
+            } else if record.endpoint.direct_socket().is_some() {
+                kept.endpoint = canonical_direct_endpoint(&record.endpoint);
             }
             if kept.remaining().is_none() && record.remaining().is_some() {
                 kept.kind = record.kind.clone();
@@ -909,7 +949,25 @@ impl Tracker {
                 *usage = None;
             }
         }
-        let (remove, upsert) = socket_duplicates(&reservations, &BTreeMap::new());
+        // Rows recorded through a socket symlink keep that repointable
+        // endpoint until a scan replaces it; pin them to the canonical
+        // socket path while they still resolve to the owning daemon.
+        let mut pinned = BTreeMap::new();
+        for (key, record) in &mut reservations {
+            if matches!(record.kind, Kind::Container { .. }) {
+                let canonical = canonical_direct_endpoint(&record.endpoint);
+                if canonical != record.endpoint {
+                    record.endpoint = canonical;
+                    pinned.insert(key.clone(), record.clone());
+                }
+            }
+        }
+        let (remove, duplicates) = socket_duplicates(&reservations, &BTreeMap::new());
+        let mut upsert: BTreeMap<String, Reservation> = pinned
+            .into_iter()
+            .filter(|(key, _)| !remove.contains(key))
+            .collect();
+        upsert.extend(duplicates);
         store.update_docker(&remove, &upsert)?;
         for key in remove {
             reservations.remove(&key);
@@ -1210,10 +1268,33 @@ impl Tracker {
                             .find(|(id, row)| container_id(id) == item.id && same_endpoint(row))
                             .map(|(id, _)| id.clone())
                             .unwrap_or_else(|| {
-                                if lookup(&plain).is_some() {
+                                let candidate = if lookup(&plain).is_some() {
                                     scoped
                                 } else {
                                     plain
+                                };
+                                // The candidate can belong to another server
+                                // (for example a scoped key taken over by a
+                                // direct socket while this context pointed
+                                // elsewhere). Sharing it would merge two live
+                                // containers into one reservation, so allocate
+                                // a free key for this endpoint instead.
+                                match lookup(&candidate) {
+                                    Some(row) if !same_endpoint(row) => {
+                                        let mut attempt = 1;
+                                        loop {
+                                            let free = format!(
+                                                "docker:{}:{attempt}:{}",
+                                                endpoint.diagnostic_id(),
+                                                item.id
+                                            );
+                                            if lookup(&free).is_none() {
+                                                break free;
+                                            }
+                                            attempt += 1;
+                                        }
+                                    }
+                                    _ => candidate,
                                 }
                             });
                         let prior = lookup(&id);
@@ -1223,12 +1304,18 @@ impl Tracker {
                         // the endpoint that already owns the reservation, unless
                         // this scan reaches the same socket directly: a direct
                         // socket cannot be repointed, so it takes ownership.
-                        let owner = if endpoint.direct_socket().is_some()
-                            && prior.is_some_and(same_endpoint)
-                        {
-                            endpoint.clone()
-                        } else {
-                            prior.map_or_else(|| endpoint.clone(), |prior| prior.endpoint.clone())
+                        // A direct owner is never replaced by another endpoint
+                        // for the same socket, and is pinned to the canonical
+                        // socket path so a symlink alias cannot later move it.
+                        let owner = match prior.filter(|prior| same_endpoint(prior)) {
+                            Some(prior) if prior.endpoint.direct_socket().is_some() => {
+                                canonical_direct_endpoint(&prior.endpoint)
+                            }
+                            Some(_) if endpoint.direct_socket().is_some() => {
+                                canonical_direct_endpoint(&endpoint)
+                            }
+                            Some(prior) => prior.endpoint.clone(),
+                            None => canonical_direct_endpoint(&endpoint),
                         };
                         let kind = self.observed_container(&owner, item, prior);
                         upsert.insert(
@@ -2145,6 +2232,272 @@ esac
         );
         assert_eq!(store.docker_reservations().unwrap()[&id].endpoint, direct);
         assert_eq!(reservations(&mut admission), BTreeMap::from([(id, 40)]));
+    }
+
+    #[test]
+    fn direct_owner_stays_on_canonical_socket_when_scanned_via_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let real_dir = directory.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let socket_a = real_dir.join("docker.sock");
+        let _listener_a = std::os::unix::net::UnixListener::bind(&socket_a).unwrap();
+        let canonical_a = socket_a.canonicalize().unwrap();
+        let socket_b = directory.path().join("other.sock");
+        let _listener_b = std::os::unix::net::UnixListener::bind(&socket_b).unwrap();
+        let current = directory.path().join("current.sock");
+        std::os::unix::fs::symlink(&socket_a, &current).unwrap();
+        let real = Endpoint {
+            flags: vec![format!("--host=unix://{}", canonical_a.display())],
+            env: BTreeMap::new(),
+        };
+        let via_symlink = Endpoint {
+            flags: vec![format!("--host=unix://{}", current.display())],
+            env: BTreeMap::new(),
+        };
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+        tracker.cgroup_root = directory.path().join("cgroups");
+        let id = format!("docker:{}", "a".repeat(64));
+
+        let discovery = Discovery {
+            endpoint: real.clone(),
+            selector: Selector::Run,
+        };
+        let key = tracker.watch(&mut store, &discovery, 40, None).unwrap();
+        tracker.handoff(&mut admission, &key);
+        let mut item = fake_container('a', &key, "");
+        item.usage = Some(10);
+        tracker
+            .reconcile_observation(
+                &mut store,
+                &mut admission,
+                real.clone(),
+                None,
+                Scan {
+                    keys: vec![key],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(vec![item]),
+                },
+            )
+            .unwrap();
+        assert_eq!(store.docker_reservations().unwrap()[&id].endpoint, real);
+
+        // The same daemon reached through a symlink must not replace the
+        // stable direct owner with the repointable symlink endpoint.
+        let discovery = Discovery {
+            endpoint: via_symlink.clone(),
+            selector: Selector::Run,
+        };
+        let key = tracker.watch(&mut store, &discovery, 50, None).unwrap();
+        tracker.handoff(&mut admission, &key);
+        let mut item = fake_container('a', &key, "");
+        item.usage = Some(10);
+        tracker
+            .reconcile_observation(
+                &mut store,
+                &mut admission,
+                via_symlink.clone(),
+                None,
+                Scan {
+                    keys: vec![key],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(vec![item]),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(id.clone(), 40)])
+        );
+
+        // Retargeting the symlink at a second daemon with an empty
+        // inventory must not delete the reservation owned by the first.
+        fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(&socket_b, &current).unwrap();
+        tracker
+            .reconcile_observation(
+                &mut store,
+                &mut admission,
+                via_symlink,
+                None,
+                Scan {
+                    keys: vec![id.clone()],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(Vec::new()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(id.clone(), 40)])
+        );
+        assert_eq!(store.docker_reservations().unwrap()[&id].endpoint, real);
+    }
+
+    #[test]
+    fn socket_duplicate_direct_upgrade_pins_the_canonical_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket_a = directory.path().join("docker.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket_a).unwrap();
+        let canonical_a = socket_a.canonicalize().unwrap();
+        let current = directory.path().join("current.sock");
+        std::os::unix::fs::symlink(&socket_a, &current).unwrap();
+        let real = Endpoint {
+            flags: vec![format!("--host=unix://{}", canonical_a.display())],
+            env: BTreeMap::new(),
+        };
+        let via_symlink = Endpoint {
+            flags: vec![format!("--host=unix://{}", current.display())],
+            env: BTreeMap::new(),
+        };
+        let cid = "f".repeat(64);
+        let plain = format!("docker:{cid}");
+        let mut attempt = 0;
+        let context = loop {
+            let candidate = Endpoint {
+                flags: vec![format!("--context=fixture-{attempt}")],
+                env: BTreeMap::new(),
+            };
+            attempt += 1;
+            let scoped = format!("docker:{}:{cid}", candidate.diagnostic_id());
+            if scoped < plain {
+                break candidate;
+            }
+            assert!(attempt < 128, "no context diagnostic ID sorts first");
+        };
+        let scoped = format!("docker:{}:{cid}", context.diagnostic_id());
+        assert!(scoped < plain);
+        let container = || Kind::Container {
+            running: true,
+            usage: None,
+            cgroup: None,
+            released_at: None,
+        };
+        let rows = BTreeMap::from([
+            (
+                scoped.clone(),
+                Reservation {
+                    endpoint: context.clone(),
+                    bytes: 40,
+                    kind: container(),
+                },
+            ),
+            (
+                plain.clone(),
+                Reservation {
+                    endpoint: via_symlink,
+                    bytes: 60,
+                    kind: container(),
+                },
+            ),
+        ]);
+        let context_sockets = BTreeMap::from([(context, canonical_a)]);
+        let (remove, upsert) = socket_duplicates(&rows, &context_sockets);
+        assert_eq!(remove, vec![plain]);
+        assert_eq!(upsert.len(), 1);
+        assert_eq!(upsert[&scoped].bytes, 60);
+        assert_eq!(upsert[&scoped].endpoint, real);
+    }
+
+    #[test]
+    fn repointed_context_does_not_reuse_a_scoped_key_owned_by_another_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket_a = directory.path().join("a.sock");
+        let _listener_a = std::os::unix::net::UnixListener::bind(&socket_a).unwrap();
+        let socket_b = directory.path().join("b.sock");
+        let _listener_b = std::os::unix::net::UnixListener::bind(&socket_b).unwrap();
+        let canonical_a = socket_a.canonicalize().unwrap();
+        let canonical_b = socket_b.canonicalize().unwrap();
+        let direct_a = Endpoint {
+            flags: vec![format!("--host=unix://{}", canonical_a.display())],
+            env: BTreeMap::new(),
+        };
+        let context_c = Endpoint {
+            flags: vec!["--context=fixture".into()],
+            env: BTreeMap::new(),
+        };
+        let remote = Endpoint {
+            flags: vec!["--host=tcp://192.0.2.1:2376".into()],
+            env: BTreeMap::new(),
+        };
+        let cid = "a".repeat(64);
+        let plain = format!("docker:{cid}");
+        let scoped = format!("docker:{}:{cid}", context_c.diagnostic_id());
+        let container = || Kind::Container {
+            running: true,
+            usage: None,
+            cgroup: None,
+            released_at: None,
+        };
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        store
+            .update_docker(
+                &[],
+                &BTreeMap::from([
+                    (
+                        plain,
+                        Reservation {
+                            endpoint: remote,
+                            bytes: 11,
+                            kind: container(),
+                        },
+                    ),
+                    (
+                        scoped.clone(),
+                        Reservation {
+                            endpoint: direct_a.clone(),
+                            bytes: 70,
+                            kind: container(),
+                        },
+                    ),
+                ]),
+            )
+            .unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+        tracker.cgroup_root = directory.path().join("cgroups");
+        assert_eq!(reservations(&mut admission).len(), 2);
+
+        // Context C now resolves to daemon B, which holds a container with
+        // the same full ID. Its scoped key belongs to direct socket A, so
+        // the B container needs a new key and its own reservation.
+        let discovery = Discovery {
+            endpoint: context_c.clone(),
+            selector: Selector::Run,
+        };
+        let key = tracker.watch(&mut store, &discovery, 33, None).unwrap();
+        tracker.handoff(&mut admission, &key);
+        let item = fake_container('a', &key, "");
+        tracker
+            .reconcile_observation(
+                &mut store,
+                &mut admission,
+                context_c.clone(),
+                Some(canonical_b),
+                Scan {
+                    keys: vec![key],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(vec![item]),
+                },
+            )
+            .unwrap();
+
+        let rows = store.docker_reservations().unwrap();
+        assert_eq!(rows[&scoped].endpoint, direct_a);
+        assert_eq!(rows[&scoped].bytes, 70);
+        let moved: Vec<_> = rows
+            .iter()
+            .filter(|(_, row)| row.endpoint == context_c)
+            .collect();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(container_id(moved[0].0), cid.as_str());
+        assert_eq!(moved[0].1.bytes, 33);
+        assert_eq!(
+            reservations(&mut admission).get(moved[0].0).copied(),
+            Some(33)
+        );
+        assert_eq!(reservations(&mut admission)[&scoped], 70);
     }
 
     #[test]

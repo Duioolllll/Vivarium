@@ -610,8 +610,16 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn admission_memory(&mut self) -> AdmissionSample {
+        self.refresh_admission_usage();
+        self.sample_admission_memory()
+    }
+
+    pub(super) fn refresh_admission_usage(&mut self) {
         self.sample_builds();
         self.refresh_agent_admission_usage();
+    }
+
+    pub(super) fn sample_admission_memory(&mut self) -> AdmissionSample {
         let Ok(host) = self.backend.platform().host_memory() else {
             return AdmissionSample::UNAVAILABLE;
         };

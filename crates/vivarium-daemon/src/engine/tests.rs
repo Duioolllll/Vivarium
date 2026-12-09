@@ -18,6 +18,7 @@ struct FakeState {
     ownership: BTreeMap<AgentId, OwnershipRecord>,
     exited: bool,
     database: Option<PathBuf>,
+    worktrees_created: usize,
     started: usize,
     launch_limits: Vec<Limits>,
     swap: bool,
@@ -250,6 +251,7 @@ impl Backend for FakePlatform {
         self
     }
     fn create_worktree(&self, repo: &Path, _: &AgentId, _: &[String]) -> Result<PathBuf> {
+        self.0.lock().unwrap().worktrees_created += 1;
         Ok(repo.to_owned())
     }
     fn verify_worktree(&self, _: &Path, _: &AgentId, _: &Path, _: bool) -> Result<()> {
@@ -586,6 +588,15 @@ impl Engine<FakePlatform> {
     fn run(&mut self, run: Run, repo: PathBuf, config: Config) -> Result<AgentView> {
         let binary = work::run_binary(&run, &repo, &config);
         self.run_prepared(run, repo, config, binary.as_ref())
+    }
+
+    fn enqueue(&mut self, agent: &Agent) -> Result<()> {
+        let sample = self.admission_memory();
+        self.submit_admission(
+            agent.clone(),
+            job(agent, self.caps.delegated_memory),
+            sample,
+        )
     }
 }
 
@@ -1753,12 +1764,120 @@ fn unreadable_cgroup_uses_host_bounds_for_headroom_and_admission() {
         .contains("memory.current"));
 }
 
+const OVERSIZED_RESERVATION: &str = "Reservation of 3000.00 MiB exceeds admission capacity of 2176.00 MiB. Lower memory_reserve_mb, raise the cgroup memory limit, or reduce headroom.";
+
+fn empty_cgroup(limit_bytes: u64) -> CgroupMemoryLimit {
+    CgroupMemoryLimit {
+        path: "/sys/fs/cgroup/user.slice".into(),
+        control: MemoryControl::Max,
+        limit_bytes,
+        current_bytes: 0,
+    }
+}
+
 #[test]
-fn queued_capacity_diagnostics_follow_limit_changes_behind_a_blocked_head() {
+fn run_rejects_an_oversized_reservation_before_persisting_or_launching() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().cgroup_limit = Some(empty_cgroup(2560 * MIB));
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let error = request(
+        &mut engine,
+        "run",
+        json!({
+            "agent": "codex",
+            "repo": dir.path(),
+            "memory_reserve_bytes": 3000 * MIB,
+            "request_id": "oversized-run",
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(error.message, OVERSIZED_RESERVATION);
+    assert!(engine.agents.is_empty());
+    assert!(engine.store.agents().unwrap().is_empty());
+    assert!(engine.store.events(0).unwrap().is_empty());
+    assert!(!engine.admission.has_queued());
+    let state = backend.0.lock().unwrap();
+    assert_eq!(state.worktrees_created, 0);
+    assert_eq!(state.started, 0);
+}
+
+#[test]
+fn resume_rejects_an_oversized_reservation_without_changing_the_stopped_agent() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().cgroup_limit = Some(empty_cgroup(2560 * MIB));
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut agent = row(dir.path());
+    agent.state = AgentState::Done;
+    agent.ownership = None;
+    agent.estimate = 3000 * MIB;
+    engine.put(agent.clone(), None).unwrap();
+    let before = json!(engine.store.agents().unwrap());
+    let error = request(
+        &mut engine,
+        "resume",
+        json!({"id": agent.id, "request_id": "oversized-resume"}),
+    )
+    .unwrap_err();
+    assert_eq!(error.message, OVERSIZED_RESERVATION);
+    assert_eq!(json!(engine.get(&agent.id).unwrap()), before[0]);
+    assert_eq!(json!(engine.store.agents().unwrap()), before);
+    assert!(engine.store.events(0).unwrap().is_empty());
+    assert!(!engine.admission.has_queued());
+    assert!(!engine.generations.contains_key(&agent.id));
+    let state = backend.0.lock().unwrap();
+    assert_eq!(state.worktrees_created, 0);
+    assert_eq!(state.started, 0);
+}
+
+#[test]
+fn run_admits_a_reservation_equal_to_capacity() {
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);
     paths.prepare().unwrap();
     std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().cgroup_limit = Some(empty_cgroup(2560 * MIB));
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let agent = engine
+        .run(
+            Run {
+                agent: "codex".into(),
+                memory_reserve_bytes: Some(2176 * MIB),
+                ..Run::default()
+            },
+            dir.path().to_owned(),
+            Config::default(),
+        )
+        .unwrap();
+    engine.await_work();
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
+    let state = backend.0.lock().unwrap();
+    assert_eq!(state.worktrees_created, 1);
+    assert_eq!(state.started, 1);
+}
+
+#[test]
+fn queued_oversized_reservations_keep_their_diagnostic_and_do_not_block_retries() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(
+        &paths.config,
+        "[admission]\nbackfill_limit=0\n[gate.build]\nmatch=[]\n",
+    )
+    .unwrap();
     let backend = FakePlatform::default();
     backend.0.lock().unwrap().available = Some(0);
     let mut engine = Engine::new(backend.clone(), paths).unwrap();
@@ -1775,22 +1894,12 @@ fn queued_capacity_diagnostics_follow_limit_changes_behind_a_blocked_head() {
             )
             .unwrap()
     };
-    let head = submit(&mut engine, None);
-    let waiting = submit(&mut engine, Some(3000 * MB));
+    let head = submit(&mut engine, Some(3000 * MIB));
+    let waiting = submit(&mut engine, Some(3000 * MIB));
+    let small = submit(&mut engine, None);
     assert_eq!(waiting.reason.as_deref(), Some("queue_order"));
 
-    backend.0.lock().unwrap().cgroup_limit = Some(CgroupMemoryLimit {
-        path: "/sys/fs/cgroup/user.slice".into(),
-        control: MemoryControl::High,
-        limit_bytes: 2000 * MB,
-        current_bytes: 0,
-    });
-    let new = submit(&mut engine, Some(3000 * MB));
-    assert_eq!(new.state, AgentState::Queued);
-    assert!(new
-        .reason
-        .unwrap()
-        .starts_with("reservation_exceeds_capacity"));
+    backend.0.lock().unwrap().cgroup_limit = Some(empty_cgroup(2560 * MIB));
     engine.tick().unwrap();
     let ls = call(&mut engine, 1, "ls", json!({}));
     let waiting_view = ls
@@ -1799,17 +1908,8 @@ fn queued_capacity_diagnostics_follow_limit_changes_behind_a_blocked_head() {
         .iter()
         .find(|agent| agent["id"] == waiting.id.0)
         .unwrap();
-    let diagnostic = waiting_view["reason"].as_str().unwrap();
-    for detail in [
-        "reservation_exceeds_capacity",
-        "3000000000 bytes",
-        "1700000000 bytes",
-        "memory_reserve_mb",
-        "cgroup memory limit",
-        "headroom",
-    ] {
-        assert!(diagnostic.contains(detail), "{diagnostic}");
-    }
+    let diagnostic = format!("reservation_exceeds_capacity ({OVERSIZED_RESERVATION})");
+    assert_eq!(waiting_view["reason"], diagnostic);
     let found = engine
         .store
         .events(0)
@@ -1818,29 +1918,37 @@ fn queued_capacity_diagnostics_follow_limit_changes_behind_a_blocked_head() {
         .any(|(_, event)| {
             event.agent.as_ref() == Some(&waiting.id)
                 && event.reason.as_deref() == Some("reservation_exceeds_capacity")
-                && event
-                    .diagnostic
-                    .is_some_and(|text| diagnostic.contains(&text))
+                && event.diagnostic.as_deref() == Some(OVERSIZED_RESERVATION)
         });
     assert!(found);
-    assert_eq!(
-        engine.get(&head.id).unwrap().reason.as_deref(),
-        Some("memory")
-    );
+    let resume_error = request(
+        &mut engine,
+        "resume",
+        json!({"id": waiting.id, "request_id": "queued-resume"}),
+    )
+    .unwrap_err();
+    assert_eq!(resume_error.message, OVERSIZED_RESERVATION);
+    assert!(engine.get(&waiting.id).unwrap().resume_requests.is_empty());
 
-    backend
-        .0
-        .lock()
-        .unwrap()
-        .cgroup_limit
-        .as_mut()
-        .unwrap()
-        .limit_bytes = 4000 * MB;
+    backend.0.lock().unwrap().available = None;
     engine.tick().unwrap();
-    for id in [&waiting.id, &new.id] {
+    engine.await_work();
+    assert_eq!(engine.get(&small.id).unwrap().state, AgentState::Running);
+    for id in [&head.id, &waiting.id] {
         let row = engine.get(id).unwrap();
         assert_eq!(row.state, AgentState::Queued);
-        assert_eq!(row.reason.as_deref(), Some("queue_order"));
+        assert_eq!(row.reason.as_deref(), Some(diagnostic.as_str()));
+    }
+
+    backend.0.lock().unwrap().cgroup_limit = Some(CgroupMemoryLimit {
+        current_bytes: 4000 * MIB,
+        ..empty_cgroup(4000 * MIB)
+    });
+    engine.tick().unwrap();
+    for (id, reason) in [(&head.id, "memory"), (&waiting.id, "queue_order")] {
+        let row = engine.get(id).unwrap();
+        assert_eq!(row.state, AgentState::Queued);
+        assert_eq!(row.reason.as_deref(), Some(reason));
     }
 }
 

@@ -886,7 +886,7 @@ impl<B: Backend> Engine<B> {
             .get(&run.agent)
             .context("specify a supported agent")?;
         let mut sources = config.resource_sources(&run.agent);
-        let sample = self.admission_memory();
+        let sample = self.sample_admission_memory();
         let max = prefer_cli(
             run.memory_max_bytes,
             provider.memory_max_mb.map(|mb| mb * MIB),
@@ -1009,20 +1009,29 @@ impl<B: Backend> Engine<B> {
             throttle: Throttle::default(),
             stop_intent: None,
         };
+        let job = job(&agent, self.caps.delegated_memory);
+        self.ensure_admission_capacity(&sample, job.expected_peak_bytes)?;
+        self.refresh_admission_usage();
         self.change(agent.clone(), AgentState::Queued, "admission", None)?;
-        let decision = self
-            .admission
-            .submit(job(&agent, self.caps.delegated_memory), sample)?;
-        self.finish_submission(agent, decision)?;
+        self.submit_admission(agent, job, sample)?;
         Ok(self.view(&self.get(&id)?))
     }
 
-    fn enqueue(&mut self, agent: &Agent) -> Result<()> {
-        let host = self.admission_memory();
-        let decision = self
-            .admission
-            .submit(job(agent, self.caps.delegated_memory), host)?;
-        self.finish_submission(agent.clone(), decision)
+    fn ensure_admission_capacity(
+        &self,
+        sample: &AdmissionSample,
+        reservation: Option<u64>,
+    ) -> Result<()> {
+        let memory = self.admission.check_memory(sample, reservation);
+        if memory.exceeds_capacity(memory.r_new_bytes) {
+            return Err(RpcError::domain(memory.capacity_diagnostic()).into());
+        }
+        Ok(())
+    }
+
+    fn submit_admission(&mut self, agent: Agent, job: Job, sample: AdmissionSample) -> Result<()> {
+        let decision = self.admission.submit(job, sample)?;
+        self.finish_submission(agent, decision)
     }
 
     fn finish_submission(&mut self, agent: Agent, decision: Decision) -> Result<()> {
@@ -1230,6 +1239,14 @@ impl<B: Backend> Engine<B> {
             "a checkpoint restore is pending"
         );
         anyhow::ensure!(self.workers.lifecycle_available(), Busy);
+        let sample = self.sample_admission_memory();
+        let job = job(&agent, self.caps.delegated_memory);
+        let queued_reservation = self
+            .admission
+            .queued_reservations()
+            .find_map(|(queued_id, bytes)| (queued_id == id).then_some(bytes));
+        self.ensure_admission_capacity(&sample, queued_reservation.or(job.expected_peak_bytes))?;
+        self.refresh_admission_usage();
         let identified = request_id.is_some();
         agent.resume_requests.extend(request_id);
         if agent.state != AgentState::Queued {
@@ -1240,13 +1257,12 @@ impl<B: Backend> Engine<B> {
         } else if identified {
             self.put(agent.clone(), None)?;
         }
-        if self.admission.queue_position(id).is_some() {
-            let sample = self.admission_memory();
+        if queued_reservation.is_some() {
             if let Some(decision) = self.admission.recheck(id, sample) {
                 self.finish_submission(agent, decision)?;
             }
         } else {
-            self.enqueue(&agent)?;
+            self.submit_admission(agent, job, sample)?;
         }
         Ok(self.view(&self.get(id)?))
     }

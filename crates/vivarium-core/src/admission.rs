@@ -6,7 +6,7 @@ use crate::{
     config::{AdmissionConfig, MB},
     gate::GateKey,
     queue::Queue,
-    AgentId, HostMemory, Metric, PlatformError, Priority, Psi,
+    AgentId, HostMemory, Metric, PlatformError, Priority, Psi, MIB,
 };
 use serde::{Deserialize, Serialize};
 
@@ -248,8 +248,9 @@ impl MemoryDecision {
 
     pub fn capacity_diagnostic(&self) -> String {
         format!(
-            "Reservation of {} bytes exceeds admission capacity of {} bytes. Lower memory_reserve_mb, raise the cgroup memory limit, or reduce headroom.",
-            self.r_new_bytes, self.max_admittable_bytes
+            "Reservation of {:.2} MiB exceeds admission capacity of {:.2} MiB. Lower memory_reserve_mb, raise the cgroup memory limit, or reduce headroom.",
+            self.r_new_bytes as f64 / MIB as f64,
+            self.max_admittable_bytes as f64 / MIB as f64,
         )
     }
 }

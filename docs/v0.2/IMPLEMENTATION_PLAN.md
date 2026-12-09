@@ -7,7 +7,7 @@
 - 단일 릴리스 범위, 단계별 구현. 각 Phase는 **종료 조건**을 통과해야 다음으로 넘어간다.
 - 작업 브랜치: `feat/v0.2` (통합 브랜치, `origin/main` `e363c1b`에서 시작). 워커는 각자 독립 worktree·브랜치에서 일하고 PM이 `feat/v0.2`로 합친다. main 병합, upstream PR, 릴리스는 사용자 승인 뒤 (V-10).
 - 하네스 통합 코드(T3 Code, Orca 쪽)는 Vivarium 저장소가 아니라 각 하네스의 **별도 통합 브랜치**(로컬 clone)에서 한다 (I-4).
-- 워커 동시 실행 수: 실행 시점 `MemAvailable`로 정한다 (D60). 무거운 작업은 모두 `memgate`로 예약 (D79) — build lock은 빌드끼리의 직렬화일 뿐 메모리 안전 보장이 아니다. 현재 호스트 7.6 GiB 중 가용 약 5.7 GiB → 구현 워커 최대 3, 조사·리뷰 워커는 빌드하지 않으므로 추가 가능. Rust 빌드는 호스트 전체에서 직렬(`flock /tmp/claude-1000/vivarium-cargo.lock`, `CARGO_BUILD_JOBS=4`).
+- 워커 동시 실행 수: 실행 시점 `MemAvailable`로 정한다 (D60). 무거운 작업은 모두 `memgate`로 예약 (D79) — build lock은 빌드끼리의 직렬화일 뿐 메모리 안전 보장이 아니다. 현재 호스트 7.6 GiB 중 가용 약 5.7 GiB → 구현 워커 최대 3, 조사·리뷰 워커는 빌드하지 않으므로 추가 가능. Rust 빌드는 memgate로만 직렬화한다(동시 1개, `CARGO_BUILD_JOBS=2`, 예약 1100 MiB, 공유 target). memgate 대기 중에 build lock을 잡는 방식(`flock` + memgate)은 교착을 두 번 일으켜 폐지했다 (2026-12-10).
 - 완료 판정은 테스트·타입체크·lint·재현 가능한 실험으로만 한다. 같은 검증에 2~3회 실패하면 PM이 인수하고 설계를 다시 본다 (V-7).
 - 워커 지시 형식(O-0): `TASK_ID | OBJECTIVE | FILES | SYMBOLS | INVARIANTS | ACCEPTANCE_TESTS | OUTPUT_SCHEMA`, 반환 `STATUS | PATCH_SUMMARY | TESTS | EVIDENCE | RISKS | BLOCKERS`.
 
@@ -51,7 +51,7 @@
 ### Phase 1 — 기반 (A, B 일부, C 계약, D 계약)
 
 - 기준선: fmt, clippy -D warnings, test ×1, `--ignored` 실제 cgroup 테스트 (v0.1 305/9 기준과 비교)
-- 계약 PR (PM): `ExecutionMode`, 새 `OwnershipRecord`/`OwnershipLeg`, 예약 상태 enum, `ProviderAdapter` trait, capability 타입, 텔레메트리 스키마 v1(JSON Schema), 오류 코드. 이 PR이 들어간 뒤 워커가 병렬로 시작
+- [x] 계약 PR (PM, `v0.2-contract-freeze`, CONTRACT_FREEZE.md): `ExecutionMode`, 새 `OwnershipRecord`/`OwnershipLeg`, 예약 상태 enum, `ProviderAdapter` trait, capability 타입, 텔레메트리 스키마 v1(JSON Schema), 오류 코드. 이 PR이 들어간 뒤 워커가 병렬로 시작
 - SQLite 마이그레이션 (PM 순서 조정): 소유권 레그, 예약 테이블, 멱등성 키, 텔레메트리 링 버퍼는 메모리
 - A: 예약 상태 기계와 admission 연동(Reserved = R_i), A-10 용량 상실 처리, 추정 개선(A-6), aging은 기본 off
 - B: supervisor 확장(종료 상태 파일), Terminal 레그 이름 변경만 (동작 불변)

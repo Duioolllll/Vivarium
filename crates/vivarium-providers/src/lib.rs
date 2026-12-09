@@ -327,12 +327,100 @@ pub struct SessionSupport {
 }
 
 impl SessionSupport {
-    /// Resume argv for a known session id (the id is one argv element,
-    /// never interpolated into a shell string). `None` when this adapter
-    /// cannot resume.
+    /// Frozen v0.1-era stub kept for interface compatibility: always
+    /// `None`. Adapters build resume commands through
+    /// [`ProviderAdapter::resume`] instead (contract change D91).
     pub fn resume_argv(&self, _session_id: &str) -> Option<Vec<String>> {
         None
     }
+}
+
+/// Longest provider session id accepted for a resume (bytes).
+pub const MAX_SESSION_ID_LEN: usize = 128;
+
+/// Check that a stored provider session id is safe to place in an argv
+/// element: non-empty, at most [`MAX_SESSION_ID_LEN`] bytes, only ASCII
+/// letters, digits and `-` `_` `.` `:`, and not starting with `-` (so it
+/// can never be read as a flag). The id is always one whole argv element.
+pub fn validate_session_id(session_id: &str) -> Result<(), ResumeUnsupported> {
+    let reason = if session_id.is_empty() {
+        Some("empty")
+    } else if session_id.len() > MAX_SESSION_ID_LEN {
+        Some("longer than 128 bytes")
+    } else if session_id.starts_with('-') {
+        Some("starts with '-'")
+    } else if !session_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        Some("contains a character outside [A-Za-z0-9._:-]")
+    } else {
+        None
+    };
+    match reason {
+        Some(reason) => Err(ResumeUnsupported::InvalidSessionId(reason.to_string())),
+        None => Ok(()),
+    }
+}
+
+/// What a restart restores (D91). Work-file recovery (checkpoint/worktree,
+/// ARCHITECTURE §10) is separate and independent of both kinds: it is the
+/// daemon's job and never implied by either value here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartKind {
+    /// The provider's own conversation session is resumed with its
+    /// session id (LLM conversation recovery).
+    SessionResume,
+    /// The provider is started again from scratch; no conversation state
+    /// is restored.
+    ProcessRerun,
+}
+
+/// Input to [`ProviderAdapter::resume`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeRequest {
+    /// The launch the session came from (same program/cwd/mode).
+    pub launch: LaunchRequest,
+    /// Provider session id recorded from that run.
+    pub session_id: String,
+    /// Detection of the executable that will run the resume.
+    pub detection: Detection,
+}
+
+/// A verified session-resume command: a structured argv, never a shell
+/// string. Only [`RestartKind::SessionResume`] plans come from
+/// [`ProviderAdapter::resume`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumePlan {
+    /// Always [`RestartKind::SessionResume`] for a plan from `resume`.
+    pub kind: RestartKind,
+    /// The launch plan carrying the resume argv.
+    pub plan: LaunchPlan,
+}
+
+/// Why an adapter cannot resume a session. Every variant carries enough
+/// for a user-facing diagnostic; the daemon then falls back to
+/// [`RestartKind::ProcessRerun`] only when the caller allowed it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "detail")]
+pub enum ResumeUnsupported {
+    /// The provider has no resume feature (upstream lacks it).
+    #[error("provider adapter `{0}` does not support session resume")]
+    NotSupported(String),
+    /// Upstream documents resume but this adapter's resume is not verified
+    /// against a real CLI yet (D85), so it is not offered.
+    #[error("session resume for provider adapter `{0}` is not verified yet")]
+    Unverified(String),
+    /// No session id was recorded for the run.
+    #[error("no provider session id was recorded for this run")]
+    NoSessionId,
+    /// The recorded session id is not safe to pass as an argv element.
+    #[error("recorded provider session id is invalid: {0}")]
+    InvalidSessionId(String),
+    /// The executable or version cannot run this adapter's resume form.
+    #[error("provider executable cannot resume: {0}")]
+    ExecutableUnavailable(String),
 }
 
 /// Byte stream an event line came from (§5 `translate` input).
@@ -415,7 +503,9 @@ pub enum ProviderError {
 pub trait ProviderAdapter: Send + Sync {
     /// Stable adapter id (`"generic"`, `"codex"`, …).
     fn id(&self) -> &'static str;
-    /// Locate the provider executable (bounded; no provider execution).
+    /// Locate the provider executable: a bounded stat walk of the given
+    /// directories. Any version probe is a separate bounded `--version`
+    /// run (ARCHITECTURE §5), never part of the walk itself.
     fn detect(&self, env: &DetectEnv) -> Detection;
     /// Capability claims for this detection/version.
     fn capabilities(&self, detection: &Detection) -> CapabilitySet;
@@ -423,6 +513,14 @@ pub trait ProviderAdapter: Send + Sync {
     fn build(&self, request: &LaunchRequest) -> Result<LaunchPlan, ProviderError>;
     /// Session-id source and resume support.
     fn session(&self) -> SessionSupport;
+    /// Build a verified session-resume command (D91). The default refuses
+    /// with [`ResumeUnsupported::NotSupported`]; an adapter overrides it
+    /// only once its resume form is verified, and must call
+    /// [`validate_session_id`] and keep the id as one whole argv element.
+    fn resume(&self, request: &ResumeRequest) -> Result<ResumePlan, ResumeUnsupported> {
+        let _ = request;
+        Err(ResumeUnsupported::NotSupported(self.id().to_string()))
+    }
     /// Translate one output line into a provider event, if recognized.
     fn translate(&self, source: EventSource, line: &[u8]) -> Option<ProviderEvent>;
     /// Ordered stop sequence.
@@ -702,6 +800,24 @@ mod tests {
         assert_eq!(session.source, SessionIdSource::Unavailable);
         assert!(!session.can_resume);
         assert_eq!(session.resume_argv("abc"), None);
+        let request = ResumeRequest {
+            launch: LaunchRequest {
+                program: "agent".into(),
+                args: Vec::new(),
+                cwd: PathBuf::from("/tmp"),
+                mode: IoMode::Terminal,
+                session_id: None,
+            },
+            session_id: "abc".into(),
+            detection: Detection {
+                executable: None,
+                version: None,
+            },
+        };
+        assert_eq!(
+            GenericAdapter.resume(&request),
+            Err(ResumeUnsupported::NotSupported("generic".into()))
+        );
         assert_eq!(
             adapter.translate(EventSource::Stdout, b"{\"type\":\"x\"}"),
             None
@@ -713,5 +829,43 @@ mod tests {
             vec![StopStep::Sigint, StopStep::Sigterm, StopStep::CgroupKill]
         );
         assert_eq!(stop.grace_ms, 5_000);
+    }
+
+    #[test]
+    fn session_id_validation_rejects_unsafe_ids() {
+        assert_eq!(validate_session_id("0199a-b_c.d:e"), Ok(()));
+        for bad in ["", "-r", "a b", "a;b", "$(x)", "a/b", "é"] {
+            assert!(
+                matches!(
+                    validate_session_id(bad),
+                    Err(ResumeUnsupported::InvalidSessionId(_))
+                ),
+                "{bad:?} must be rejected"
+            );
+        }
+        let long = "a".repeat(MAX_SESSION_ID_LEN + 1);
+        assert!(validate_session_id(&long).is_err());
+        assert_eq!(validate_session_id(&"a".repeat(MAX_SESSION_ID_LEN)), Ok(()));
+    }
+
+    #[test]
+    fn restart_kind_and_diagnostics_serialize_stably() {
+        assert_eq!(
+            serde_json::to_string(&RestartKind::SessionResume).unwrap(),
+            "\"session_resume\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RestartKind::ProcessRerun).unwrap(),
+            "\"process_rerun\""
+        );
+        let err = ResumeUnsupported::Unverified("codex".into());
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"unverified","detail":"codex"}"#
+        );
+        assert_eq!(
+            err.to_string(),
+            "session resume for provider adapter `codex` is not verified yet"
+        );
     }
 }

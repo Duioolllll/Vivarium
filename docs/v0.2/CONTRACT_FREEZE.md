@@ -42,8 +42,8 @@
 
 | 접수 | 요청자 | 내용 | 영향 | 상태 |
 |---|---|---|---|---|
-| 2026-12-10 | P2-C | `SessionSupport::resume_argv`가 계약 본문에서 항상 `None`을 돌려 adapter가 재개 argv를 줄 수 없음. W-4(세션 재개) 구현 전에 adapter가 채우는 형태로 바꿔야 함 | 추가 변경(기존 호출부 호환 가능) | PM 검토 대기 (W-4 착수 시) |
-| 2026-12-10 | P1-C | trait 문서의 detect "no provider execution" 문구가 ARCH §5의 bounded `--version` probe와 다름 | 문서만 | 다음 계약 PR에 포함 |
+| 2026-12-10 | P2-C | `SessionSupport::resume_argv`가 계약 본문에서 항상 `None`을 돌려 adapter가 재개 argv를 줄 수 없음. W-4(세션 재개) 구현 전에 adapter가 채우는 형태로 바꿔야 함 | 추가 변경(기존 호출부 호환 가능) | **반영** (2026-12-10, 사용자 승인 D91, `v02/contract-resume`) |
+| 2026-12-10 | P1-C | trait 문서의 detect "no provider execution" 문구가 ARCH §5의 bounded `--version` probe와 다름 | 문서만 | **반영** (`v02/contract-resume`) |
 
 ## 변경 기록
 
@@ -51,3 +51,4 @@
 |---|---|---|---|
 | 2026-12-10 | `2458211` | 최초 동결 | PM |
 | 2026-12-10 | `v02/p1-c` merge | `GenericAdapter::build` 본문: `program`을 그대로 argv[0]으로 (시그니처·enum·serde 무변경). 워커가 넣은 shell-words 분해는 v0.1과 달라 PM이 되돌림. 후속 정리 후보: trait 문서의 detect "no provider execution" 문구는 ARCH §5의 bounded `--version` probe와 맞춰야 함 | PM |
+| 2026-12-10 | `v02/contract-resume` merge | **추가 변경 (D91):** `ProviderAdapter::resume(&ResumeRequest) -> Result<ResumePlan, ResumeUnsupported>` (기본 구현 = `NotSupported`, 기존 adapter 무수정 컴파일), `ResumeRequest`, `ResumePlan`, `RestartKind {SessionResume, ProcessRerun}`, `ResumeUnsupported` (NotSupported/Unverified/NoSessionId/InvalidSessionId/ExecutableUnavailable, serde `kind`/`detail`), `validate_session_id` + `MAX_SESSION_ID_LEN = 128`. `SessionSupport::resume_argv`는 v0.1 호환용으로 남김(항상 `None`, 의미 무변경). 작업 파일 복구는 계약 밖(daemon, ARCH §10)이며 두 RestartKind와 독립. 같은 PR에서 detect 문서 문구를 ARCH §5에 맞춤. telemetry/runtime_model/schema 무변경 | 사용자 (D91) + PM |

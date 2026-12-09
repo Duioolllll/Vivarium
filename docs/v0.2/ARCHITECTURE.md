@@ -212,9 +212,17 @@ T3 Code와 Orca의 값은 조사 결과로 [INTEGRATION.md](INTEGRATION.md)에 �
 
 7을 할 수 없으면 Vivarium은 6에서 멈추고 상태를 `critical_unresolved`로 보고한다. 이후 조상 한도 OOM이 나면 그건 하네스 정책의 결과다.
 
-**`memory.high` 초과 = 사실상 정지 (SP-3b, K).** swap 0에서 익명 메모리가 leaf `memory.high`를 넘으면 커널 스로틀로 10 MiB당 할당 시간이 0.1 s → 5 s → 56 s로 늘고 PSI full이 ~98 %가 된다. 300 s 동안 조상 한도(400 MiB)의 절반에도 닿지 않았다. 그래서: (1) leaf `memory.high`는 정상 동작에서 닿지 않도록 예약량 위에 여유를 두고 건다 (기본 `R × placement.nested.high_margin`, 제안 1.25); (2) leaf PSI full avg10 ≥ `pressure.stall_full_avg10`(제안 50)가 `pressure.stall_s`(제안 30 s) 이상 이어지거나 `memory.events.high`가 오르는데 사용량이 내려가지 않으면 그 워커는 **Critical(정지 상태)** 로 보고 체크포인트 + 하네스 요청 단계로 간다 — 조상 OOM을 기다리지 않는다; (3) 스로틀로 멈춘 워커를 "정상 실행 중"으로 표시하지 않는다 (텔레메트리 `throttled_stall`). 사후 `Result=success`는 `--collect`된 scope에서 믿을 수 없으므로 OOM 판정은 `oom_kill` 증가분과 journal로 한다.
+**`memory.high` 초과 = 사실상 정지 (SP-3b, K).** swap 0에서 익명 메모리가 leaf `memory.high`를 넘으면 커널 스로틀로 10 MiB당 할당 시간이 0.1 s → 5 s → 56 s로 늘고 PSI full이 ~98 %가 된다. 300 s 동안 조상 한도(400 MiB)의 절반에도 닿지 않았다. 그래서: (1) leaf `memory.high`는 정상 동작에서 닿지 않도록 예약량 위에 여유를 두고 건다 (기본 `R × placement.nested.high_margin`, 제안 1.25); (2) leaf PSI full avg10 ≥ `pressure.stall_full_avg10`(제안 50)가 `pressure.stall_s`(제안 30 s) 이상 이어지거나 `memory.events.high`가 오르는데 사용량이 내려가지 않으면 그 워커는 **Critical(정지 상태)** 로 보고 체크포인트 + 하네스 요청 단계로 간다 — 조상 OOM을 기다리지 않는다; (3) 스로틀로 멈춘 워커를 "정상 실행 중"으로 표시하지 않는다 (텔레메트리 `throttled_stall`). 위 1.25 · 50 · 30 s는 **검증되지 않은 초기 휴리스틱**이며 실제 워크로드 측정 뒤 확정한다 (D57).
 
-**검증 구분.** 이 절의 근거는 두 층으로 나눠 기록한다 (EVIDENCE.md): K = 커널·systemd 거동 실측 (SP-3, SP-3b; Vivarium 코드 없이), P = Vivarium 정책 구현 검증 (PL-10, Phase 2 구현 뒤). K가 통과했다고 P를 통과로 쓰지 않는다. `OOMPolicy=stop`과 `continue`의 실제 차이는 K로 기록한다.
+**`throttled_stall` 판정 (D88).** PSI 하나로 정하지 않는다. 같은 창(`pressure.stall_s`)에서 네 신호를 함께 본다: (a) leaf PSI full avg10, (b) 작업 진행 — adapter가 주는 진행 신호(출력 바이트·이벤트·CPU 시간 증가)가 멈췄는지, (c) `memory.events.high` 증가량, (d) 사용량 변화(오르지도 내리지도 않고 `memory.high` 근처에 머묾). (a)와 (c)가 임계를 넘고 (b)·(d) 중 하나 이상이 정지를 가리킬 때만 `throttled_stall`. 진행 신호를 줄 수 없는 adapter는 (b)를 `unavailable`로 두고 판정 근거에 남긴다.
+
+**하네스 요청 무응답·미지원 (D88).** `evict_requested`/`pause_requested`는 `harness.request_timeout_s`(기본 30 s, 휴리스틱) 안에 ack가 없거나 하네스가 `evict_callback`이 없으면: Vivarium은 죽이지 않는다 (`accepts_vivarium_kill`이 없을 때). 그 워커를 `critical_unresolved`로 표시하고, 그 도메인의 신규 admission을 계속 막고, 이벤트·텔레메트리·`vivarium status`로 사용자에게 알리고, 요청을 지수 간격으로 다시 보낸다(최대 `harness.request_retries`). `accepts_vivarium_kill`이 있으면 체크포인트 결과와 무관하게 유예 뒤 leaf만 종료한다(v0.1 D9의 "체크포인트 필수"는 Vivarium이 소유한 Standalone 워커에만 적용, Nested 강제 종료는 하네스가 미리 수용한 경우).
+
+**체크포인트 실패·타임아웃 (D88).** 체크포인트(커밋 객체 생성)는 압박 중에 실패하거나 멈출 수 있다. 별도 프로세스로 `checkpoint.timeout_s`(기본 20 s)를 걸고, 그 프로세스는 가능하면 압박받는 leaf 밖(Vivarium manager cgroup)에서 돌린다. 실패·타임아웃이면 부분 객체를 남기지 않고(임시 ref 삭제), 결과를 `checkpoint_failed{reason}`으로 기록하고 다음 단계로 간다 — 체크포인트 실패를 성공으로 쓰지 않고, 실패했다고 대응을 멈추지도 않는다. Standalone 축출은 v0.1 D9대로 체크포인트 실패 시 축출하지 않고 `critical_unresolved`.
+
+**`OOMPolicy=continue`의 OOM (D88).** supervisor·scope가 살아 있어도 워커 프로세스가 OOM kill되면 그 워커는 **실패**다 (`ended_by = oom`, 종료 상태 = 실패, 하네스에 실패 이벤트). 예약은 leaf `populated=0`(긍정 증거)에서 해제하고, supervisor 생존을 작업 성공으로 기록하지 않는다. 같은 leaf에 남은 자손이 있으면 그 자손이 사라질 때까지 예약 유지. 사후 `Result=success`는 `--collect`된 scope에서 믿을 수 없으므로 OOM 판정은 `oom_kill` 증가분과 journal로 한다.
+
+**검증 구분.** 모든 Spike(SP-1~SP-5, SP-3b)는 Runtime 구현 뒤 같은 시나리오의 자동화된 회귀 테스트로 다시 검증한다 (D83). 이 절의 근거는 두 층으로 나눠 기록한다 (EVIDENCE.md): K = 커널·systemd 거동 실측 (SP-3, SP-3b; Vivarium 코드 없이), P = Vivarium 정책 구현 검증 (PL-10, Phase 2 구현 뒤). K가 통과했다고 P를 통과로 쓰지 않는다. `OOMPolicy=stop`과 `continue`의 실제 차이는 K로 기록한다.
 
 **OOM 뒤 정리.** 도메인의 `oom_kill` 증가를 보면: (a) 호스트 cgroup이 사라졌거나 `populated=0`이면 그 안 예약을 모두 해제하고 워커를 `ended_by = harness_oom_policy`로 닫는다; (b) 호스트가 살아 있고 workload leaf만 비었으면 그 워커만 `ended_by = oom`으로 닫는다; (c) 둘 다 아니면 예약 유지 + 이벤트. 해제는 v0.1 D7처럼 긍정 증거로만 한다.
 

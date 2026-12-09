@@ -54,6 +54,7 @@
 | D85 | **확정 (2026-12-10)** | Provider 검증 단계: (0) Mock Provider로 실행·입출력·취소·종료·격리·세션 재개 전부, (1) 실제 CLI 비AI 단계(테스트 scope 실행, PTY, 모델 호출 전 시그널, 설정 격리, 잘못된 인자 종료 코드), (2) 실제 AI 최소 호출(provider당 ≤10: 단발 headless, 구조화 출력 파싱, 스트림 중 취소, 세션 재개). `--version`·`--help` 성공은 호환성 검증으로 세지 않는다. 유료 결제·새 계정·기존 인증 변경·관리자 권한·전역 설정 변경은 별도 승인 | 사용자 지시 (Provider 4·5) | 설치 확인만으로 지원 표기 |
 | D86 | **확정 (2026-12-10)** | Phase 종료 보고 형식: 구현 완료 항목, 테스트 통과·실패, BLOCKED, 새 설계 문제, 성능·자원 사용량, 변경 파일·commit hash, 남은 Release Gate. 계약 타입·Runtime API가 확정되면 후속 워커는 그 인터페이스만 쓴다 (변경은 PM 계약 PR로만) | 사용자 지시 6 | — |
 | D87 | **확정 (2026-12-10)** | 경쟁 비교 대상 식별: `creatorofuniverses/agent-queue`(Go, MIT, commit 9e7b61e, 태그 없음 — 사용자가 말한 agent-queue, v0.1 설계 문서의 "aq")와 `block/agent-task-queue`(Python, Apache-2.0, v0.4.1, 48d16da)는 다른 프로젝트. 모든 대상의 URL·commit·버전·라이선스·설정값 기록, Vivarium에 유리하게 조건을 바꾸지 않고 불리한 결과도 그대로 기록. 다른 작업과 겹친 측정은 예비, 최종 비교는 memgate `--exclusive` 창에서 별도 | 사용자 지시 3, 벤치마크 지시 7 | — |
+| D88 | **확정 (2026-12-10)** | D77 보완 (ARCHITECTURE §2.11): `memory.high` = R × 1.25, stall = PSI full ≥ 50 · 30 s는 검증 전 휴리스틱(측정 뒤 확정). `throttled_stall`은 PSI + 작업 진행 + `memory.events.high` 증가 + 사용량 변화를 함께 판정. 하네스 요청 무응답·미지원이면 kill 없이 `critical_unresolved` + admission 차단 + 알림 + 재시도. 체크포인트는 타임아웃·실패를 기록하고 부분 결과를 남기지 않음. `OOMPolicy=continue`에서도 워커 OOM은 실패로 처리하고 leaf가 비면 예약 해제, supervisor 생존은 성공이 아님. 모든 Spike는 구현 뒤 자동 회귀 테스트로 재검증 | SP-3b, SP-3b 2b/6b, 사용자 지시 | — |
 
 ## 조사 근거 요약 (2026-12-09, 원문 `.vivarium-dev/v0.2/research/`)
 

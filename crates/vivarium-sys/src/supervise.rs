@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -250,17 +250,10 @@ fn validate(status: &SupervisorStatus, expected: &ExpectedIdentity) -> Result<()
     Ok(())
 }
 
-/// Owner-only check used by tests and diagnostics (the dir itself is 0700,
-/// the file is written 0600 by `atomic_write`).
-#[allow(dead_code)]
-fn owner_only(metadata: &fs::Metadata) -> bool {
-    metadata.uid() == crate::uid() && metadata.mode() & 0o077 == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::MetadataExt;
 
     fn sample(generation: u64) -> SupervisorStatus {
         // raw status for exit code 7.
@@ -294,7 +287,7 @@ mod tests {
         write_status(dir.path(), &status).unwrap();
         let metadata = fs::symlink_metadata(status_path(dir.path())).unwrap();
         assert_eq!(metadata.mode() & 0o777, 0o600, "status file must be 0600");
-        assert!(owner_only(&metadata));
+        assert_eq!(metadata.uid(), crate::uid());
         match read_status(dir.path(), &expected(3)) {
             StatusRead::Matched(read) => {
                 assert_eq!(*read, status);

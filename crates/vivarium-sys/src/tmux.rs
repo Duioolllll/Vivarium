@@ -592,20 +592,38 @@ mod tests {
 
     #[test]
     fn child_launched_the_supervisor_way_sees_sigpipe_default() {
-        // The Rust test process ignores SIGPIPE (Rust runtime), so a plain
-        // child inherits SIG_IGN for SIGPIPE (signal 13 -> bit 12)...
-        let inherited = child_sigign_mask(false);
-        assert_ne!(
-            inherited & (1u64 << (libc::SIGPIPE - 1)),
-            0,
-            "control child should inherit ignored SIGPIPE, mask={inherited:#x}"
-        );
-        // ...while the supervisor's pre-exec reset restores the default.
-        let reset = child_sigign_mask(true);
-        assert_eq!(
-            reset & (1u64 << (libc::SIGPIPE - 1)),
-            0,
-            "supervisor child must see SIGPIPE default, mask={reset:#x}"
-        );
+        // `Command::spawn` itself resets SIGPIPE in its child, so use
+        // SIGUSR1 (signal 10 -> bit 9), which nothing resets, to prove the
+        // supervisor's generic SIG_IGN reset: ignore it in this process,
+        // spawn the control child (inherits the ignore) and the
+        // supervisor-way child (pre-exec reset to default), then restore.
+        let signal = libc::SIGUSR1;
+        // SAFETY: plain sigaction query/set on one signal in this process.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut old), 0);
+            let mut ignore: libc::sigaction = std::mem::zeroed();
+            ignore.sa_sigaction = libc::SIG_IGN as usize;
+            libc::sigemptyset(&mut ignore.sa_mask);
+            assert_eq!(libc::sigaction(signal, &ignore, std::ptr::null_mut()), 0);
+            let inherited = child_sigign_mask(false);
+            let reset = child_sigign_mask(true);
+            assert_eq!(libc::sigaction(signal, &old, std::ptr::null_mut()), 0);
+            assert_ne!(
+                inherited & (1u64 << (signal - 1)),
+                0,
+                "control child should inherit ignored SIGUSR1, mask={inherited:#x}"
+            );
+            assert_eq!(
+                reset & (1u64 << (signal - 1)),
+                0,
+                "supervisor child must not inherit ignored SIGUSR1, mask={reset:#x}"
+            );
+            assert_eq!(
+                reset & (1u64 << (libc::SIGPIPE - 1)),
+                0,
+                "supervisor child must see SIGPIPE default, mask={reset:#x}"
+            );
+        }
     }
 }

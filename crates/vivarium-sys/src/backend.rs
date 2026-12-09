@@ -984,7 +984,7 @@ mod contract_tests {
     fn linux_backend_contract_safe_subset() {
         let dir = tempfile::tempdir().unwrap();
         run_backend_contract(|| {
-            LinuxBackend::with_pane_executable(dir.path(), std::env::current_exe().unwrap())
+            LinuxBackend::with_pane_executable(dir.path().join("p"), std::env::current_exe().unwrap())
                 .unwrap()
         });
     }
@@ -994,7 +994,7 @@ mod contract_tests {
     fn linux_terminal_contract_full() {
         let dir = tempfile::tempdir().unwrap();
         let backend =
-            LinuxBackend::with_pane_executable(dir.path(), std::env::current_exe().unwrap())
+            LinuxBackend::with_pane_executable(dir.path().join("p"), std::env::current_exe().unwrap())
                 .unwrap();
         let session = backend
             .terminal()
@@ -1016,7 +1016,7 @@ mod contract_tests {
     fn linux_create_domain_contract() {
         let dir = tempfile::tempdir().unwrap();
         let backend =
-            LinuxBackend::with_pane_executable(dir.path(), std::env::current_exe().unwrap())
+            LinuxBackend::with_pane_executable(dir.path().join("p"), std::env::current_exe().unwrap())
                 .unwrap();
         let parent = backend.resources().manager_domain().unwrap();
         let id = backend

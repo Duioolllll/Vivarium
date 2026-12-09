@@ -1195,7 +1195,7 @@ mod tests {
         assert!(!snapshot.is_unknown());
         assert_eq!(snapshot.to_cgroup_limit(), Some(limit));
 
-        let mut admission = Admission::new(AdmissionConfig::default());
+        let admission = Admission::new(AdmissionConfig::default());
         // Usage unavailable in one domain: admission refuses (fail closed).
         let unknown = AdmissionDomainSnapshot {
             current_bytes: Metric::Unavailable,

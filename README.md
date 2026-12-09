@@ -16,6 +16,13 @@
   <a href="#faq">FAQ</a>
 </p>
 
+<p align="center">
+  <b>English</b> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 ---
 
 Coding agents think in the cloud, but they build, install and test on your laptop. Run a few at once and memory runs out: the OOM killer takes a random process, or the whole desktop stalls.
@@ -76,6 +83,8 @@ daemon socket           available
 ```
 
 If cgroup delegation is missing, Vivarium falls back to process groups and tells you so here. Values it cannot measure are shown as unavailable, never as 0.
+
+**Or let the setup wizard do it.** `vivarium init` opens a five-step terminal UI: it detects this machine and the agent CLIs on your `PATH` (Codex, OpenCode, Claude Code, Gemini CLI), proposes a resource policy (`conservative`, `balanced` or `performance`), lets you adjust each agent's settings, and shows the config before it writes anything. Add `--start-daemon` to install and start the systemd user service as well. For scripts, use `vivarium init --non-interactive --policy balanced --yes`; `--dry-run` prints the proposed config without saving it.
 
 **3. Start the daemon at login**
 
@@ -214,6 +223,8 @@ Vivarium acts on a process only when its own database record, the tmux session m
 | `vivarium event <type>` | Report agent state from a hook |
 | `vivarium events --follow` | Stream events as JSONL |
 | `vivarium doctor` | Check what this machine supports |
+| `vivarium init` | Set up this machine with a terminal wizard: policy, agents, config, optional systemd service |
+| `vivarium config [--edit]` | Show the effective config with where each value comes from, or edit the global config (checked before it is saved) |
 | `vivarium daemon` | Run the daemon in the foreground |
 
 ### Agent states
@@ -239,7 +250,10 @@ A build that has exited but left processes running is shown next to its agent as
 |---|---|
 | Codex | Supported. State comes from its `notify` hook, set in the worktree only; your Codex config is never modified |
 | OpenCode | Supported. Add `[agents.opencode]` with `cmd = "opencode"` to your config |
-| Claude Code, Gemini CLI | Planned |
+| Claude Code, Gemini CLI | Run with full resource control; `vivarium init` adds them when it finds `claude` or `gemini` on your `PATH`. State hooks are planned |
+| Any other terminal CLI | Add `[agents.<name>]` with `cmd = "..."` |
+
+Every agent gets the same admission, build gate, pressure handling, snapshots and clean stops. Codex also reports its state through its `notify` hook. For every agent, Vivarium reads the tmux pane: a recognised approval prompt shows as `WaitingInput`, and no activity for a while shows as `Idle`. Any agent's own hooks can report states with `vivarium event`.
 
 ## Configuration
 
@@ -334,12 +348,12 @@ The workspace has four crates: `vivarium-core` (scheduling logic, no I/O), `viva
 
 ## Notice
 
-- **Pre-release.** Vivarium is at v0.1 pre-release. Commands, configuration and the socket API may change before 1.0. Do not rely on it as the only safeguard for work you cannot afford to lose; commit your work as usual.
+- **Early release.** v0.1 is the first release. Commands, configuration and the socket API may change before 1.0. Do not rely on it as the only safeguard for work you cannot afford to lose; commit your work as usual.
 - **Platform coverage.** Tested on WSL2 (kernel 6.18, tmux 3.6, systemd user session). Other Linux distributions are expected to work but have not been tested yet. On WSL2 the I/O controller is not delegated, so disk pressure is handled with fewer build slots only, and memory pressure on the Windows host side is not visible.
-- **Benchmarks pending.** Each control mechanism was measured on its own ([results](docs/spike-results/003-ownership-resource.md)), but the end-to-end benchmark (six agents on a 16GB machine, compared with other schedulers) has not been published yet. Treat performance claims as design goals until then.
+- **One benchmark so far.** The [v0.1 release notes](https://github.com/Duioolllll/Vivarium/releases/tag/v0.1) include one end-to-end run on a WSL2 host: six agents in a 2560 MiB slice with no swap. Without Vivarium, at most 4 of 6 finished; the others were killed when memory ran out. With Vivarium, 6 of 6 finished with no OOM kills, and took longer because agents waited in the queue. This is one synthetic workload on one host, not a guarantee that OOM kills are prevented. Each control mechanism was also measured on its own ([results](docs/spike-results/003-ownership-resource.md)). No comparison with other schedulers has been published.
 - **Known gaps.** Desktop notifications for `WaitingInput` are not implemented yet. Idle dev server detection is not implemented, so memory response goes from throttling straight to eviction. Docker tracking was tested with native Docker on WSL2 only; Docker Desktop and remote Docker endpoints are untested.
 - **Optional tuning is unvalidated.** Dynamic headroom (`dynamic_headroom`, `pressure_beta`) and estimate inflation (`estimate_quantile`, `estimate_gamma`) are off by default. Their coefficients have not been validated against real workloads yet.
-- **Reliability testing in progress.** Fault-injection and long-running stress tests are the next milestone before a v0.1 release.
+- **No long-running stress test yet.** v0.1 was checked with the test suite, real-cgroup tests and a smoke run ([release notes](https://github.com/Duioolllll/Vivarium/releases/tag/v0.1)). Long-running stress tests have not been run yet.
 - **License.** Vivarium is licensed under the [Apache License 2.0](LICENSE).
 
 ### Known limits in v0.1

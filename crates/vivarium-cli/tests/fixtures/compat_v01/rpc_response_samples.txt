@@ -1,0 +1,7 @@
+doctor:admission	# v0.1 crates/vivarium-daemon/src/engine.rs:694
+doctor:control	# v0.1 crates/vivarium-daemon/src/engine.rs:693
+doctor:degraded_agents	# v0.1 crates/vivarium-daemon/src/engine.rs:689
+doctor:docker_unreachable	# v0.1 crates/vivarium-daemon/src/engine.rs:688
+doctor:git	# v0.1 crates/vivarium-daemon/src/engine.rs:692
+doctor:platform	# v0.1 crates/vivarium-daemon/src/engine.rs:686
+doctor:tmux	# v0.1 crates/vivarium-daemon/src/engine.rs:691

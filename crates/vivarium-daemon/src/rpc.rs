@@ -24,12 +24,14 @@ const MAX_LINE: u64 = 128 * 1024;
 const MAX_ORDINARY_CLIENTS: usize = 32;
 const MAX_LONG_LIVED_CLIENTS: usize = 32;
 const MAX_OVERFLOW_CLIENTS: usize = 16;
+const MAX_CLASSIFYING_CLIENTS: usize = 16;
 const MAX_REQUIRED_CLIENTS: usize = 8;
 const MAX_STOP_CLIENTS: usize = 8;
 const REQUIRED_QUEUE_CAPACITY: usize = 16;
 const CAPACITY_RETRY: Duration = Duration::from_millis(5);
 const PRIORITY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const CLASSIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -380,6 +382,7 @@ struct ConnectionLimits {
     ordinary: Arc<SlotPool>,
     long_lived: Arc<SlotPool>,
     overflow: Arc<SlotPool>,
+    classifying: Arc<SlotPool>,
     required: Arc<SlotPool>,
     stop: Arc<SlotPool>,
     first_request_timeout: Duration,
@@ -394,6 +397,7 @@ impl Default for ConnectionLimits {
             ordinary: SlotPool::new(MAX_ORDINARY_CLIENTS),
             long_lived: SlotPool::new(MAX_LONG_LIVED_CLIENTS),
             overflow: SlotPool::new(MAX_OVERFLOW_CLIENTS),
+            classifying: SlotPool::new(MAX_CLASSIFYING_CLIENTS),
             required: SlotPool::new(MAX_REQUIRED_CLIENTS),
             stop: SlotPool::new(MAX_STOP_CLIENTS),
             first_request_timeout: FIRST_REQUEST_TIMEOUT,
@@ -423,8 +427,12 @@ struct Session<'a> {
 
 impl Session<'_> {
     fn dispatch(&mut self, method: &str, params: Value) -> Result<Reply, RpcError> {
-        if Arc::ptr_eq(&self.slot.0, &self.limits.stop) && method != "stop" {
+        let classifying = Arc::ptr_eq(&self.slot.0, &self.limits.classifying);
+        if (classifying || Arc::ptr_eq(&self.slot.0, &self.limits.stop)) && method != "stop" {
             return Err(overload(method));
+        }
+        if classifying {
+            self.slot = self.limits.stop.acquire().ok_or_else(|| overload(method))?;
         }
         if self.timed_out && !required(method) {
             return Err(RpcError::timeout());
@@ -549,9 +557,14 @@ fn serve_requests(
     accepted: Instant,
 ) -> Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let first_request_timeout = if Arc::ptr_eq(&session.slot.0, &session.limits.classifying) {
+        CLASSIFICATION_TIMEOUT.min(session.limits.first_request_timeout)
+    } else {
+        session.limits.first_request_timeout
+    };
     let mut reader = BufReader::new(DeadlineReader {
         stream: stream.try_clone()?,
-        deadline: Some(accepted + session.limits.first_request_timeout),
+        deadline: Some(accepted + first_request_timeout),
     });
     let mut bytes = Vec::new();
     loop {
@@ -616,7 +629,10 @@ fn serve_requests(
                 &error(Value::Null, RpcError::new(-32700, "Parse error")),
             )?,
         }
-        if session.timed_out || Arc::ptr_eq(&session.slot.0, &session.limits.stop) {
+        if session.timed_out
+            || Arc::ptr_eq(&session.slot.0, &session.limits.stop)
+            || Arc::ptr_eq(&session.slot.0, &session.limits.classifying)
+        {
             break;
         }
         reader.get_mut().deadline = if session.gate == GateState::Active {
@@ -759,9 +775,8 @@ fn start_client(
         .ordinary
         .acquire()
         .or_else(|| limits.overflow.acquire())
-        // The first frame is deadline-bounded. Only stop can stay in this pool
-        // while waiting for the scheduler.
-        .or_else(|| limits.stop.acquire())
+        // Charge the stop pool only after parsing a valid stop request.
+        .or_else(|| limits.classifying.acquire())
     else {
         refuse(stream);
         return None;
@@ -1182,6 +1197,24 @@ mod tests {
         drop(other);
         other_worker.unwrap().join().unwrap();
 
+        let idle: Vec<_> = (0..MAX_STOP_CLIENTS)
+            .map(|id| connect(id as u64 + 4, &scheduler, &limits))
+            .collect();
+        assert_eq!(
+            limits.classifying.active.load(Ordering::Relaxed),
+            MAX_STOP_CLIENTS
+        );
+        assert_eq!(limits.stop.active.load(Ordering::Relaxed), 0);
+
+        let mut held_classifiers: Vec<_> = (MAX_STOP_CLIENTS..MAX_CLASSIFYING_CLIENTS)
+            .map(|_| limits.classifying.acquire().unwrap())
+            .collect();
+        let (mut refused, worker) = connect(0, &scheduler, &limits);
+        assert!(worker.is_none());
+        assert!(refused.call::<Value>("stop", json!({"id":"a1"})).is_err());
+        assert_eq!(limits.stop.active.load(Ordering::Relaxed), 0);
+        drop(held_classifiers.pop().unwrap());
+
         let (mut client, stop_worker) = connect(3, &scheduler, &limits);
         let finish = thread::spawn(move || {
             let Message::Request {
@@ -1207,6 +1240,10 @@ mod tests {
         drop(occupied);
         drop(client);
         stop_worker.unwrap().join().unwrap();
+        for (client, worker) in idle {
+            drop(client);
+            worker.unwrap().join().unwrap();
+        }
     }
 
     #[test]

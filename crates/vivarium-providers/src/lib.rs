@@ -4,7 +4,9 @@
 //! Phase 1 ships the [`ProviderAdapter`] contract plus the `generic`,
 //! `codex` and `opencode` adapters reproducing v0.1 launch behaviour
 //! exactly (later adapters such as claude follow the same pattern). Core,
-//! daemon and sys never learn provider names — they call this trait.
+//! daemon and sys never learn provider names — they call this trait. The
+//! module [`behavior_inventory`] lists every provider-specific behaviour
+//! in v0.1 with file:line citations, for the daemon rewiring that follows.
 //!
 //! Commands are argv arrays only (never shell strings, R-2). Capability
 //! values are the four-valued set of §5: nothing is advertised as supported
@@ -16,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use vivarium_core::runtime_model::IoMode;
 
+pub mod behavior_inventory;
 pub mod codex;
 pub mod opencode;
 pub(crate) mod probe;

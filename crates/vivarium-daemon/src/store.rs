@@ -352,6 +352,15 @@ impl Store {
             tx.pragma_update(None, "user_version", 3)?;
             tx.commit()?;
         }
+        if version < 4 {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE restore_operations ADD COLUMN completion_seq INTEGER;
+                 UPDATE restore_operations SET completion_seq = seq WHERE complete;",
+            )?;
+            tx.pragma_update(None, "user_version", 4)?;
+            tx.commit()?;
+        }
         Ok(Self(db))
     }
 
@@ -608,7 +617,8 @@ impl Store {
         }
         if let Some(saved) = restored {
             let changed = tx.execute(
-                "UPDATE restore_operations SET complete = 1
+                "UPDATE restore_operations SET complete = 1,
+                     completion_seq = (SELECT COALESCE(MAX(completion_seq), 0) + 1 FROM restore_operations)
                  WHERE agent = ?1 AND saved = ?2 AND NOT complete",
                 params![agent.id.0, saved],
             )?;
@@ -620,7 +630,7 @@ impl Store {
             tx.execute(
                 "DELETE FROM restore_operations WHERE seq IN (
                     SELECT seq FROM restore_operations WHERE complete
-                    ORDER BY seq DESC LIMIT -1 OFFSET ?1
+                    ORDER BY completion_seq DESC LIMIT -1 OFFSET ?1
                  )",
                 [RESTORE_RECEIPTS],
             )?;
@@ -1161,6 +1171,12 @@ mod tests {
                 .saved,
             1
         );
+        let mut late = agent.clone();
+        late.id = interrupted;
+        store.save_agent(&late, None, None, Some(1)).unwrap();
+        assert_eq!(store.restore_result(&late.id, "pending").unwrap(), Some((1, 1)));
+        assert!(store.restore_result(&agent.id, "1").unwrap().is_none());
+        assert_eq!(store.restore_result(&agent.id, "2").unwrap(), Some((1, 4)));
     }
 
     #[test]
@@ -1512,7 +1528,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            3
+            4
         );
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": "test", "provider": "test-agent", "repo": "/repo",

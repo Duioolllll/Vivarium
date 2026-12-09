@@ -151,6 +151,10 @@ impl Monitor {
                     } else {
                         EndUsage::default()
                     },
+                    // Recovery sweep: exit_code consults the supervisor
+                    // status file first (only when generation/boot_id/
+                    // root identity match the DB record) and consumes it;
+                    // missing/ignored files fall back to the v0.1 path.
                     exit_code: if exited {
                         backend.exit_code(record)
                     } else {

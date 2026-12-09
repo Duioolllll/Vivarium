@@ -502,9 +502,9 @@ pub(crate) fn reset_ignored_signals() -> io::Result<()> {
             if libc::sigaction(signal, std::ptr::null(), &mut old) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            if old.sa_sigaction == libc::SIG_IGN as usize {
+            if old.sa_sigaction == libc::SIG_IGN {
                 let mut default: libc::sigaction = std::mem::zeroed();
-                default.sa_sigaction = libc::SIG_DFL as usize;
+                default.sa_sigaction = libc::SIG_DFL;
                 libc::sigemptyset(&mut default.sa_mask);
                 if libc::sigaction(signal, &default, std::ptr::null_mut()) != 0 {
                     return Err(io::Error::last_os_error());
@@ -580,7 +580,7 @@ mod tests {
             // SAFETY: reset_ignored_signals only calls async-signal-safe
             // sigaction in the child between fork and exec.
             unsafe {
-                command.pre_exec(|| reset_ignored_signals());
+                command.pre_exec(reset_ignored_signals);
             }
         }
         let output = command.output().unwrap();
@@ -603,7 +603,7 @@ mod tests {
             let mut old: libc::sigaction = std::mem::zeroed();
             assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut old), 0);
             let mut ignore: libc::sigaction = std::mem::zeroed();
-            ignore.sa_sigaction = libc::SIG_IGN as usize;
+            ignore.sa_sigaction = libc::SIG_IGN;
             libc::sigemptyset(&mut ignore.sa_mask);
             assert_eq!(libc::sigaction(signal, &ignore, std::ptr::null_mut()), 0);
             let inherited = child_sigign_mask(false);

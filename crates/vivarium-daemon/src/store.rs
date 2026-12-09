@@ -232,6 +232,7 @@ pub(crate) struct ReservationRecord {
 /// `OwnershipLeg::Terminal`'s name. Identity fields (`owner_nonce`,
 /// `boot_id`, `cgroup_inode`, `host_cgroup`) are NULL for rows migrated
 /// from v0.1, which keep using the v0.1 triple-match rule exactly.
+#[allow(dead_code)] // read by recovery/tests; written at register_launch
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OwnershipFields {
     pub agent: AgentId,
@@ -779,6 +780,7 @@ impl Store {
     }
 
     /// Read the persisted v0.2 ownership fields for one agent, if any.
+    #[allow(dead_code)] // recovery/tests read it; launch writes it
     pub fn ownership_fields(&self, id: &AgentId) -> Result<Option<OwnershipFields>> {
         let row = self
             .0

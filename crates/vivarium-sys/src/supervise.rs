@@ -100,6 +100,7 @@ pub fn now_epoch_secs() -> i64 {
 }
 
 /// Build a status record from a raw wait status and the run identity.
+#[allow(clippy::too_many_arguments)]
 pub fn from_wait_status(
     generation: u64,
     boot_id: String,

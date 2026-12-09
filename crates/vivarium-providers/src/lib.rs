@@ -1,9 +1,12 @@
 //! Provider adapters (ARCHITECTURE §5, D50): the only crate that may branch
 //! on a provider name.
 //!
-//! Phase 1 ships the [`ProviderAdapter`] contract and the `generic` skeleton
-//! only; real adapters (codex, claude, opencode, …) are later tasks. Core,
-//! daemon and sys never learn provider names — they call this trait.
+//! Phase 1 ships the [`ProviderAdapter`] contract plus the `generic`,
+//! `codex` and `opencode` adapters reproducing v0.1 launch behaviour
+//! exactly (later adapters such as claude follow the same pattern). Core,
+//! daemon and sys never learn provider names — they call this trait. The
+//! module [`behavior_inventory`] lists every provider-specific behaviour
+//! in v0.1 with file:line citations, for the daemon rewiring that follows.
 //!
 //! Commands are argv arrays only (never shell strings, R-2). Capability
 //! values are the four-valued set of §5: nothing is advertised as supported
@@ -14,6 +17,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use vivarium_core::runtime_model::IoMode;
+
+pub mod behavior_inventory;
+pub mod codex;
+pub mod opencode;
+pub(crate) mod probe;
+pub mod registry;
+
+pub use codex::CodexAdapter;
+pub use opencode::OpencodeAdapter;
 
 /// Support level of one capability on this host/provider version (§5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -402,10 +414,13 @@ pub trait ProviderAdapter: Send + Sync {
     fn stop_plan(&self) -> StopPlan;
 }
 
-/// The `generic` adapter skeleton for user-defined CLIs (P-5, D50):
-/// L1 works (launch any executable), every L2 capability is
+/// The `generic` adapter for user-defined CLIs (P-5, D50): L1 works
+/// (launch any executable), every L2 capability is
 /// [`Capability::Unsupported`], no events, no sessions, signal stop plan.
-/// Real adapters are later tasks; this skeleton only fixes the contract.
+/// The program is the v0.1 `cmd` string used verbatim as argv[0] (v0.1
+/// never splits it; no shell is ever involved). Registration remains a
+/// trusted-global-config act (D30) — this adapter adds no registration
+/// path of its own.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GenericAdapter;
 
@@ -491,8 +506,10 @@ impl ProviderAdapter for GenericAdapter {
         if request.program.trim().is_empty() {
             return Err(ProviderError::InvalidRequest("empty program".to_string()));
         }
-        let mut argv = Vec::with_capacity(request.args.len() + 1);
-        argv.push(request.program.clone());
+        // v0.1 equivalence: the whole `cmd` string is argv[0], never split
+        // (integration.rs `prepare_command`, tmux.rs `Command::new`), so an
+        // executable path containing spaces keeps working.
+        let mut argv = vec![request.program.clone()];
         argv.extend(request.args.iter().cloned());
         Ok(LaunchPlan {
             argv,
@@ -591,6 +608,23 @@ mod tests {
             adapter.build(&empty),
             Err(ProviderError::InvalidRequest(_))
         ));
+    }
+
+    #[test]
+    fn generic_build_keeps_cmd_string_verbatim_as_argv0() {
+        // v0.1 execs the whole `cmd` string as the program path and never
+        // splits it: a path with spaces must stay one argv entry.
+        let adapter = GenericAdapter::new();
+        let spaced = LaunchRequest {
+            program: "/mnt/c/Program Files/My CLI/cli.exe".into(),
+            args: vec!["tail".into()],
+            ..request()
+        };
+        let plan = adapter.build(&spaced).unwrap();
+        assert_eq!(
+            plan.argv,
+            vec!["/mnt/c/Program Files/My CLI/cli.exe", "tail"]
+        );
     }
 
     #[test]

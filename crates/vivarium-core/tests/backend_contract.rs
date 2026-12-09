@@ -4,8 +4,7 @@
 use vivarium_core::admission::{Admission, AdmissionSample};
 use vivarium_core::config::AdmissionConfig;
 use vivarium_core::runtime_model::{
-    check_platform_capabilities, CapabilityStatus, Placement, PlatformCapability,
-    PlatformFeature,
+    check_platform_capabilities, CapabilityStatus, Placement, PlatformCapability, PlatformFeature,
 };
 use vivarium_core::{Metric, Platform};
 use vivarium_sys::backend::adapter::CorePlatformAdapter;
@@ -13,10 +12,7 @@ use vivarium_sys::backend::fake::{FakeBackend, PressureField};
 use vivarium_sys::backend::{DomainId, PlatformBackend, ResourceDomainBackend};
 
 fn sample(adapter: &CorePlatformAdapter<FakeBackend>) -> AdmissionSample {
-    AdmissionSample::from_domains(
-        adapter.host_memory().unwrap(),
-        adapter.admission_domains(),
-    )
+    AdmissionSample::from_domains(adapter.host_memory().unwrap(), adapter.admission_domains())
 }
 
 #[test]

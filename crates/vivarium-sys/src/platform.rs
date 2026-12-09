@@ -112,7 +112,10 @@ impl LinuxBackend {
             .with(Cap::CpuLimit, status(caps.delegated_cpu))
             .with(Cap::Freeze, status(caps.cgroup_freeze))
             .with(Cap::KillTree, status(caps.cgroup_kill))
-            .with(Cap::DomainPressure, status(caps.psi && caps.delegated_memory))
+            .with(
+                Cap::DomainPressure,
+                status(caps.psi && caps.delegated_memory),
+            )
             .with(Cap::HostPressure, status(caps.psi))
             .with(Cap::DelegatedNesting, status(caps.delegated_memory))
             .with(Cap::ProcessStartIdentity, CapabilityStatus::Supported)
@@ -141,10 +144,7 @@ impl LinuxBackend {
     }
 
     /// Locate a slot by its recorded pane root pid (backend trait path).
-    pub(crate) fn find_slot_by_root_pid(
-        &self,
-        pid: u32,
-    ) -> Result<(PathBuf, Slot), PlatformError> {
+    pub(crate) fn find_slot_by_root_pid(&self, pid: u32) -> Result<(PathBuf, Slot), PlatformError> {
         for entry in fs::read_dir(&self.state).map_err(|e| io_error(&self.state, e))? {
             let entry = entry.map_err(|e| io_error(&self.state, e))?;
             let Ok(slot) = ownership::load(&entry.path()) else {
@@ -1036,15 +1036,24 @@ impl LinuxBackend {
         procfs::host_memory()
     }
 
-    pub(crate) fn platform_admission_limits(&self) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
+    pub(crate) fn platform_admission_limits(
+        &self,
+    ) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
         cgroup::admission_memory_limits(self.manager_group.as_deref())
     }
 
-    pub(crate) fn platform_host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError> {
+    pub(crate) fn platform_host_psi(
+        &self,
+        resource: PsiResource,
+    ) -> Result<Metric<Psi>, PlatformError> {
         Ok(procfs::host_psi(resource))
     }
 
-    pub(crate) fn platform_create_agent_scope(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError> {
+    pub(crate) fn platform_create_agent_scope(
+        &self,
+        agent: &AgentId,
+        limits: &Limits,
+    ) -> Result<(), PlatformError> {
         let _guard = self.lock(agent)?;
         self.prepare(agent, &self.slot_dir(agent)?, limits)
             .map(|_| ())
@@ -1121,7 +1130,10 @@ impl LinuxBackend {
             && ownership::never_started(&dir).unwrap_or(false)
     }
 
-    pub(crate) fn platform_pressure_controls(&self, agent: &AgentId) -> Result<PressureControls, PlatformError> {
+    pub(crate) fn platform_pressure_controls(
+        &self,
+        agent: &AgentId,
+    ) -> Result<PressureControls, PlatformError> {
         let _guard = self.lock(agent)?;
         let (_, slot, _) = self.verified(agent, None)?;
         let scope = slot
@@ -1203,11 +1215,19 @@ impl LinuxBackend {
         })
     }
 
-    pub(crate) fn platform_set_limits(&self, expected: &OwnershipRecord, limits: &Limits) -> Result<(), PlatformError> {
+    pub(crate) fn platform_set_limits(
+        &self,
+        expected: &OwnershipRecord,
+        limits: &Limits,
+    ) -> Result<(), PlatformError> {
         self.control_group(expected, |group| cgroup::apply_limits(group, limits))
     }
 
-    pub(crate) fn platform_reclaim(&self, expected: &OwnershipRecord, bytes: u64) -> Result<u64, PlatformError> {
+    pub(crate) fn platform_reclaim(
+        &self,
+        expected: &OwnershipRecord,
+        bytes: u64,
+    ) -> Result<u64, PlatformError> {
         self.control_group(expected, |group| cgroup::reclaim(group, bytes))
     }
 

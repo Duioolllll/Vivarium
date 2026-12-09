@@ -200,11 +200,12 @@ impl AdmissionSample {
             Ok(domains) => {
                 if domains.iter().any(AdmissionDomainSnapshot::is_unknown) {
                     sample.domain_metrics_unavailable = true;
-                    sample.cgroup_fallback_reason =
-                        Some("domain_metrics_unavailable".to_owned());
+                    sample.cgroup_fallback_reason = Some("domain_metrics_unavailable".to_owned());
                 }
-                sample.cgroup_limits =
-                    domains.iter().filter_map(|domain| domain.to_cgroup_limit()).collect();
+                sample.cgroup_limits = domains
+                    .iter()
+                    .filter_map(|domain| domain.to_cgroup_limit())
+                    .collect();
             }
             Err(error) => sample.cgroup_fallback_reason = Some(error.to_string()),
         }
@@ -1203,10 +1204,7 @@ mod tests {
         };
         assert!(unknown.is_unknown());
         assert_eq!(unknown.to_cgroup_limit(), None);
-        let sample = AdmissionSample::from_domains(
-            host(16_000, 12_000),
-            Ok(vec![unknown]),
-        );
+        let sample = AdmissionSample::from_domains(host(16_000, 12_000), Ok(vec![unknown]));
         assert!(sample.domain_metrics_unavailable());
         let decision = admission.check_memory(&sample, Some(1024));
         assert!(!decision.fits(), "unknown domain must refuse admission");

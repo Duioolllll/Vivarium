@@ -221,9 +221,7 @@ pub trait Platform: Send + Sync {
     /// Platform-neutral admission domains (PLATFORM_BACKEND §3).
     /// The default derives them from the legacy cgroup-shaped list so
     /// existing implementations keep working unchanged.
-    fn admission_domains(
-        &self,
-    ) -> Result<Vec<admission::AdmissionDomainSnapshot>, PlatformError> {
+    fn admission_domains(&self) -> Result<Vec<admission::AdmissionDomainSnapshot>, PlatformError> {
         Ok(self
             .admission_cgroup_limits()?
             .iter()

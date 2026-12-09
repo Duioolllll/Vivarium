@@ -49,7 +49,9 @@ pub struct BackendCapabilities {
 
 impl BackendCapabilities {
     pub fn supported(&self, capability: vivarium_core::runtime_model::PlatformCapability) -> bool {
-        self.platform.get(capability).is_some_and(CapabilityStatus::is_supported)
+        self.platform
+            .get(capability)
+            .is_some_and(CapabilityStatus::is_supported)
     }
 }
 
@@ -170,10 +172,7 @@ pub trait ResourceDomainBackend: Send + Sync + 'static {
     ) -> Result<Vec<AdmissionDomainSnapshot>, PlatformError>;
     fn host_memory(&self) -> Result<HostMemory, PlatformError>;
     fn pressure(&self, kind: PressureKind) -> Result<Metric<Psi>, PlatformError>;
-    fn pressure_sample(
-        &self,
-        domain: &DomainId,
-    ) -> Result<DomainPressureSample, PlatformError>;
+    fn pressure_sample(&self, domain: &DomainId) -> Result<DomainPressureSample, PlatformError>;
     fn reclaim(&self, domain: &DomainId, bytes: u64) -> Result<Metric<u64>, PlatformError>;
     fn freeze(&self, domain: &DomainId, frozen: bool) -> Result<(), PlatformError>;
     fn kill_tree(&self, domain: &DomainId) -> Result<KillOutcome, PlatformError>;
@@ -208,11 +207,8 @@ pub trait ProcessCatalog: Send + Sync + 'static {
     fn is_same_process(&self, id: &ProcessIdentity) -> Result<bool, PlatformError>;
     fn descendants(&self, root_pid: u32) -> Result<Vec<ProcessIdentity>, PlatformError>;
     fn domain_pids(&self, domain: &DomainId) -> Result<Vec<u32>, PlatformError>;
-    fn signal_process(
-        &self,
-        id: &ProcessIdentity,
-        sig: ProcessSignal,
-    ) -> Result<(), PlatformError>;
+    fn signal_process(&self, id: &ProcessIdentity, sig: ProcessSignal)
+        -> Result<(), PlatformError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,11 +282,7 @@ pub trait TerminalBackend: Send + Sync + 'static {
         &self,
         req: &CreateTerminalRequest,
     ) -> Result<TerminalSessionId, PlatformError>;
-    fn capture(
-        &self,
-        session: &TerminalSessionId,
-        lines: usize,
-    ) -> Result<String, PlatformError>;
+    fn capture(&self, session: &TerminalSessionId, lines: usize) -> Result<String, PlatformError>;
     fn session_identity(
         &self,
         session: &TerminalSessionId,
@@ -379,7 +371,10 @@ fn read_core_limits(abs: &Path) -> DomainLimits {
         let mut parts = text.split_whitespace();
         let quota = parts.next()?;
         let period: u64 = parts.next()?.parse().ok()?;
-        (quota != "max").then(|| quota.parse().ok()).flatten().map(|q| (q, period))
+        (quota != "max")
+            .then(|| quota.parse().ok())
+            .flatten()
+            .map(|q| (q, period))
     });
     DomainLimits {
         memory_high_bytes: read("memory.high").and_then(|t| finite(&t)),
@@ -539,14 +534,17 @@ impl ResourceDomainBackend for LinuxBackend {
         &self,
         _domains: &[DomainId],
     ) -> Result<Vec<AdmissionDomainSnapshot>, PlatformError> {
-        let mut snapshots: Vec<AdmissionDomainSnapshot> = cgroup::admission_memory_limits(
-            self.manager_group_path().as_deref(),
-        )?
-        .iter()
-        .map(|limit| {
-            AdmissionDomainSnapshot::from(&vivarium_core::admission::AdmissionDomainSnapshot::from_cgroup_limit(limit))
-        })
-        .collect();
+        let mut snapshots: Vec<AdmissionDomainSnapshot> =
+            cgroup::admission_memory_limits(self.manager_group_path().as_deref())?
+                .iter()
+                .map(|limit| {
+                    AdmissionDomainSnapshot::from(
+                        &vivarium_core::admission::AdmissionDomainSnapshot::from_cgroup_limit(
+                            limit,
+                        ),
+                    )
+                })
+                .collect();
         let host = procfs::host_memory()?;
         snapshots.push(AdmissionDomainSnapshot {
             domain: DomainId("/".to_owned()),
@@ -571,10 +569,7 @@ impl ResourceDomainBackend for LinuxBackend {
         Ok(procfs::host_psi(resource))
     }
 
-    fn pressure_sample(
-        &self,
-        domain: &DomainId,
-    ) -> Result<DomainPressureSample, PlatformError> {
+    fn pressure_sample(&self, domain: &DomainId) -> Result<DomainPressureSample, PlatformError> {
         Ok(pressure_sample_at(&domain_abs(domain)?, domain))
     }
 
@@ -599,9 +594,7 @@ impl ResourceDomainBackend for LinuxBackend {
     }
 
     fn is_populated(&self, domain: &DomainId) -> Result<Metric<bool>, PlatformError> {
-        Ok(metric_read(
-            cgroup::populated(&domain_abs(domain)?).ok(),
-        ))
+        Ok(metric_read(cgroup::populated(&domain_abs(domain)?).ok()))
     }
 
     fn remove_domain(&self, domain: &DomainId) -> Result<(), PlatformError> {
@@ -659,9 +652,7 @@ impl ProcessCatalog for LinuxBackend {
     }
 
     fn domain_pids(&self, domain: &DomainId) -> Result<Vec<u32>, PlatformError> {
-        Ok(cgroup::members(&domain_abs(domain)?)?
-            .into_iter()
-            .collect())
+        Ok(cgroup::members(&domain_abs(domain)?)?.into_iter().collect())
     }
 
     fn signal_process(
@@ -690,7 +681,11 @@ impl ProcessCatalog for LinuxBackend {
 
 impl PlacementProber for LinuxBackend {
     fn probe(&self, ctx: &PlacementContext) -> Result<PlacementPlan, Vec<Diagnostic>> {
-        let diag = |code: &str| vec![Diagnostic { code: code.to_owned() }];
+        let diag = |code: &str| {
+            vec![Diagnostic {
+                code: code.to_owned(),
+            }]
+        };
         // The v0.1 Linux backend has no Nested placement: creating the
         // control boundary inside a harness cgroup is v0.2 daemon
         // wiring on top of this probe, so Nested is refused here.
@@ -726,7 +721,11 @@ impl PlacementProber for LinuxBackend {
         plan: &PlacementPlan,
         limits: &DomainLimits,
     ) -> Result<PreparedPlacement, Vec<Diagnostic>> {
-        let diag = |code: &str| vec![Diagnostic { code: code.to_owned() }];
+        let diag = |code: &str| {
+            vec![Diagnostic {
+                code: code.to_owned(),
+            }]
+        };
         // §2.11/D77: a Nested leaf may not carry memory.max under an
         // OOMPolicy=stop harness (the kill would stop the harness).
         if plan.kind == PlacementKind::Nested
@@ -750,7 +749,10 @@ impl PlacementProber for LinuxBackend {
             })?;
         }
         Ok(PreparedPlacement {
-            control_boundary: plan.control_boundary.clone().unwrap_or_else(|| domain.clone()),
+            control_boundary: plan
+                .control_boundary
+                .clone()
+                .unwrap_or_else(|| domain.clone()),
             domain,
         })
     }
@@ -777,11 +779,7 @@ impl TerminalBackend for LinuxBackend {
         Ok(TerminalSessionId(record.tmux_session))
     }
 
-    fn capture(
-        &self,
-        session: &TerminalSessionId,
-        lines: usize,
-    ) -> Result<String, PlatformError> {
+    fn capture(&self, session: &TerminalSessionId, lines: usize) -> Result<String, PlatformError> {
         let (dir, slot) = self.find_slot_by_session(&session.0)?;
         let output = tmux::capture(&dir, &slot.pane_id, lines.max(1))?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -858,7 +856,9 @@ impl LaunchBackend for LinuxBackend {
                         }
                     });
                 }
-                let child = command.spawn().map_err(|e| io_error(Path::new(&req.command[0]), e))?;
+                let child = command
+                    .spawn()
+                    .map_err(|e| io_error(Path::new(&req.command[0]), e))?;
                 let identity = identity_of(child.id())?
                     .ok_or_else(|| other("spawned workload exited immediately"))?;
                 Ok(LaunchedWorkload {
@@ -866,9 +866,9 @@ impl LaunchBackend for LinuxBackend {
                     domain: req.domain.clone(),
                 })
             }
-            LaunchKind::InPlaceExec => Err(unavailable(
-                "in-place exec is exec_in_place, not spawn",
-            )),
+            LaunchKind::InPlaceExec => {
+                Err(unavailable("in-place exec is exec_in_place, not spawn"))
+            }
             LaunchKind::None => Err(unavailable("launch kind none spawns nothing")),
         }
     }
@@ -938,7 +938,11 @@ mod contract_tests {
         let backend = make();
         let boot = backend.processes().boot_id().expect("boot id");
         assert!(!boot.is_empty(), "boot id must be reported");
-        assert_eq!(backend.processes().boot_id().unwrap(), boot, "boot id stable");
+        assert_eq!(
+            backend.processes().boot_id().unwrap(),
+            boot,
+            "boot id stable"
+        );
 
         let host = backend.resources().host_memory().expect("host memory");
         assert!(host.total > 0, "host total reported");
@@ -984,8 +988,11 @@ mod contract_tests {
     fn linux_backend_contract_safe_subset() {
         let dir = tempfile::tempdir().unwrap();
         run_backend_contract(|| {
-            LinuxBackend::with_pane_executable(dir.path().join("p"), std::env::current_exe().unwrap())
-                .unwrap()
+            LinuxBackend::with_pane_executable(
+                dir.path().join("p"),
+                std::env::current_exe().unwrap(),
+            )
+            .unwrap()
         });
     }
 
@@ -993,9 +1000,11 @@ mod contract_tests {
     #[ignore = "needs tmux + a delegated systemd scope; D78 isolation (vvtest-*) required — run manually on a disposable host"]
     fn linux_terminal_contract_full() {
         let dir = tempfile::tempdir().unwrap();
-        let backend =
-            LinuxBackend::with_pane_executable(dir.path().join("p"), std::env::current_exe().unwrap())
-                .unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
         let session = backend
             .terminal()
             .create_session(&CreateTerminalRequest {
@@ -1006,7 +1015,11 @@ mod contract_tests {
                 env: Vec::new(),
             })
             .unwrap();
-        assert!(backend.terminal().session_identity(&session).unwrap().is_some());
+        assert!(backend
+            .terminal()
+            .session_identity(&session)
+            .unwrap()
+            .is_some());
         let _ = backend.terminal().capture(&session, 10).unwrap();
         backend.terminal().destroy_session(&session).unwrap();
     }
@@ -1015,9 +1028,11 @@ mod contract_tests {
     #[ignore = "creates a real cgroup under the host hierarchy; D78 isolation required — run manually on a disposable host"]
     fn linux_create_domain_contract() {
         let dir = tempfile::tempdir().unwrap();
-        let backend =
-            LinuxBackend::with_pane_executable(dir.path().join("p"), std::env::current_exe().unwrap())
-                .unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
         let parent = backend.resources().manager_domain().unwrap();
         let id = backend
             .resources()

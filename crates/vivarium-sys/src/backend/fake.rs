@@ -11,9 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use vivarium_core::admission::MemoryControl;
-use vivarium_core::runtime_model::{
-    CapabilityStatus, PlatformCapabilities, PlatformCapability,
-};
+use vivarium_core::runtime_model::{CapabilityStatus, PlatformCapabilities, PlatformCapability};
 use vivarium_core::{
     AgentId, Capabilities, HostMemory, Limits, MemoryEvents, Metric, OwnershipRecord, Platform,
     PlatformError, PressureControls, Psi, PsiResource,
@@ -23,10 +21,10 @@ use super::adapter::{trait_cgroup_limits, trait_snapshots, CorePlatformAdapter};
 use super::{
     AdmissionDomainSnapshot, BackendCapabilities, CreateDomainRequest, CreateTerminalRequest,
     Diagnostic, DomainId, DomainLimits, DomainPressureSample, DomainUsage, EffectiveLimits,
-    KillOutcome, LaunchBackend, LaunchKind, PlacementContext, PlacementKind, PlacementPlan,
-    PlacementProber, PlatformBackend, PreparedPlacement, PressureKind, ProcessCatalog,
-    ProcessIdentity, ProcessSignal, ResourceDomainBackend, SpawnRequest, TerminalBackend,
-    TerminalSessionId, LaunchedWorkload,
+    KillOutcome, LaunchBackend, LaunchKind, LaunchedWorkload, PlacementContext, PlacementKind,
+    PlacementPlan, PlacementProber, PlatformBackend, PreparedPlacement, PressureKind,
+    ProcessCatalog, ProcessIdentity, ProcessSignal, ResourceDomainBackend, SpawnRequest,
+    TerminalBackend, TerminalSessionId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -192,11 +190,7 @@ impl FakeBackend {
         self.add_fake_process_with_parent(pid, None)
     }
 
-    pub fn add_fake_process_with_parent(
-        &self,
-        pid: u32,
-        parent: Option<u32>,
-    ) -> ProcessIdentity {
+    pub fn add_fake_process_with_parent(&self, pid: u32, parent: Option<u32>) -> ProcessIdentity {
         let identity = ProcessIdentity {
             pid,
             boot_id: "fake-boot-id".to_owned(),
@@ -375,10 +369,7 @@ impl ResourceDomainBackend for FakeBackend {
         Ok(self.lock().host_psi)
     }
 
-    fn pressure_sample(
-        &self,
-        domain: &DomainId,
-    ) -> Result<DomainPressureSample, PlatformError> {
+    fn pressure_sample(&self, domain: &DomainId) -> Result<DomainPressureSample, PlatformError> {
         let state = self.lock();
         let fake = state
             .domains
@@ -499,9 +490,7 @@ impl ProcessCatalog for FakeBackend {
 
     fn is_same_process(&self, id: &ProcessIdentity) -> Result<bool, PlatformError> {
         Ok(match Self::identity_locked(&self.lock(), id.pid) {
-            Some(current) => {
-                current.start_token == id.start_token && current.boot_id == id.boot_id
-            }
+            Some(current) => current.start_token == id.start_token && current.boot_id == id.boot_id,
             None => false,
         })
     }
@@ -613,7 +602,10 @@ impl PlacementProber for FakeBackend {
             let _ = self.apply_limits(&domain, limits);
         }
         Ok(PreparedPlacement {
-            control_boundary: plan.control_boundary.clone().unwrap_or_else(|| domain.clone()),
+            control_boundary: plan
+                .control_boundary
+                .clone()
+                .unwrap_or_else(|| domain.clone()),
             domain,
         })
     }
@@ -637,11 +629,7 @@ impl TerminalBackend for FakeBackend {
         Ok(session)
     }
 
-    fn capture(
-        &self,
-        session: &TerminalSessionId,
-        _lines: usize,
-    ) -> Result<String, PlatformError> {
+    fn capture(&self, session: &TerminalSessionId, _lines: usize) -> Result<String, PlatformError> {
         let state = self.lock();
         match state.terminals.get(session) {
             Some(_) => Ok("fake terminal output\n".to_owned()),
@@ -682,7 +670,12 @@ impl LaunchBackend for FakeBackend {
                     let mut state = self.lock();
                     let pid = state.next_pid;
                     state.next_pid += 1;
-                    state.workloads.insert(pid, FakeWorkload { exit_code: Metric::Unavailable });
+                    state.workloads.insert(
+                        pid,
+                        FakeWorkload {
+                            exit_code: Metric::Unavailable,
+                        },
+                    );
                     pid
                 };
                 let identity = self.add_fake_process(pid);
@@ -749,7 +742,9 @@ impl Platform for CorePlatformAdapter<FakeBackend> {
         self.backend().resources().host_memory()
     }
 
-    fn admission_domains(&self) -> Result<Vec<vivarium_core::admission::AdmissionDomainSnapshot>, PlatformError> {
+    fn admission_domains(
+        &self,
+    ) -> Result<Vec<vivarium_core::admission::AdmissionDomainSnapshot>, PlatformError> {
         trait_snapshots(self.backend())
     }
 
@@ -780,10 +775,7 @@ impl Platform for CorePlatformAdapter<FakeBackend> {
         ))
     }
 
-    fn pressure_controls(
-        &self,
-        _agent: &AgentId,
-    ) -> Result<PressureControls, PlatformError> {
+    fn pressure_controls(&self, _agent: &AgentId) -> Result<PressureControls, PlatformError> {
         Err(PlatformError::Unavailable(
             "fake backend has no pressure controls".to_owned(),
         ))

@@ -252,7 +252,8 @@ impl Platform for CorePlatformAdapter<LinuxBackend> {
         grace: Duration,
         authorize: Option<&mut dyn FnMut() -> Result<bool, PlatformError>>,
     ) -> Result<Option<usize>, PlatformError> {
-        self.backend.platform_terminate_if(expected, grace, authorize)
+        self.backend
+            .platform_terminate_if(expected, grace, authorize)
     }
 }
 

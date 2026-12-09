@@ -212,6 +212,8 @@ T3 Code와 Orca의 값은 조사 결과로 [INTEGRATION.md](INTEGRATION.md)에 �
 
 7을 할 수 없으면 Vivarium은 6에서 멈추고 상태를 `critical_unresolved`로 보고한다. 이후 조상 한도 OOM이 나면 그건 하네스 정책의 결과다.
 
+**`memory.high` 초과 = 사실상 정지 (SP-3b, K).** swap 0에서 익명 메모리가 leaf `memory.high`를 넘으면 커널 스로틀로 10 MiB당 할당 시간이 0.1 s → 5 s → 56 s로 늘고 PSI full이 ~98 %가 된다. 300 s 동안 조상 한도(400 MiB)의 절반에도 닿지 않았다. 그래서: (1) leaf `memory.high`는 정상 동작에서 닿지 않도록 예약량 위에 여유를 두고 건다 (기본 `R × placement.nested.high_margin`, 제안 1.25); (2) leaf PSI full avg10 ≥ `pressure.stall_full_avg10`(제안 50)가 `pressure.stall_s`(제안 30 s) 이상 이어지거나 `memory.events.high`가 오르는데 사용량이 내려가지 않으면 그 워커는 **Critical(정지 상태)** 로 보고 체크포인트 + 하네스 요청 단계로 간다 — 조상 OOM을 기다리지 않는다; (3) 스로틀로 멈춘 워커를 "정상 실행 중"으로 표시하지 않는다 (텔레메트리 `throttled_stall`). 사후 `Result=success`는 `--collect`된 scope에서 믿을 수 없으므로 OOM 판정은 `oom_kill` 증가분과 journal로 한다.
+
 **검증 구분.** 이 절의 근거는 두 층으로 나눠 기록한다 (EVIDENCE.md): K = 커널·systemd 거동 실측 (SP-3, SP-3b; Vivarium 코드 없이), P = Vivarium 정책 구현 검증 (PL-10, Phase 2 구현 뒤). K가 통과했다고 P를 통과로 쓰지 않는다. `OOMPolicy=stop`과 `continue`의 실제 차이는 K로 기록한다.
 
 **OOM 뒤 정리.** 도메인의 `oom_kill` 증가를 보면: (a) 호스트 cgroup이 사라졌거나 `populated=0`이면 그 안 예약을 모두 해제하고 워커를 `ended_by = harness_oom_policy`로 닫는다; (b) 호스트가 살아 있고 workload leaf만 비었으면 그 워커만 `ended_by = oom`으로 닫는다; (c) 둘 다 아니면 예약 유지 + 이벤트. 해제는 v0.1 D7처럼 긍정 증거로만 한다.

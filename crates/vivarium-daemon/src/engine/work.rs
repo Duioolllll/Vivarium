@@ -31,6 +31,8 @@ const CHECKPOINT_FROZEN: u8 = 1;
 const CHECKPOINT_MEMORY_HIGH: u8 = 2;
 pub(super) const STOP_PREEMPT: Duration = Duration::from_secs(5);
 pub(super) const EVICT_SNAPSHOT_DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const RESTORE_RETRY_DELAY: Duration = Duration::from_secs(5);
+const RESTORE_ERROR: &str = "failed to restore the checkpoint";
 pub(super) type Task<B> = Box<dyn FnOnce(&B) -> Completion + Send>;
 type Response = Result<Reply, RpcError>;
 pub(super) type Responder = mpsc::Sender<Response>;
@@ -485,7 +487,7 @@ impl<B: Backend> Engine<B> {
             }),
             "restore" => parse(params).and_then(|Restore { id, cp, request_id }| {
                 validate_request_id(request_id.as_deref())?;
-                self.start_restore(&id, cp, request_id, reply.clone(), deadline)
+                self.start_restore(&id, cp, request_id, Some(reply.clone()), deadline)
                     .map_err(public_error)
             }),
             "attach" => parse(params).and_then(|Attach { id, tty, term }| {
@@ -1285,31 +1287,37 @@ impl<B: Backend> Engine<B> {
         id: &AgentId,
         cp: u64,
         request_id: Option<String>,
-        reply: Responder,
+        reply: Option<Responder>,
         deadline: Option<Instant>,
     ) -> Result<()> {
         let agent = self.get(id)?;
         if let Some(request_id) = &request_id {
-            let result = self.store.restore_result(id, request_id)?.or_else(|| {
-                agent
-                    .restore_requests
-                    .get(request_id)
-                    .map(|&(requested, saved)| {
-                        (
-                            requested,
-                            RestoreOutcome {
-                                saved,
-                                preserved: Vec::new(),
-                            },
-                        )
-                    })
-            });
+            let result = self
+                .store
+                .restore_result(id, request_id)
+                .context(RESTORE_ERROR)?
+                .or_else(|| {
+                    agent
+                        .restore_requests
+                        .get(request_id)
+                        .map(|&(requested, saved)| {
+                            (
+                                requested,
+                                RestoreOutcome {
+                                    saved,
+                                    preserved: Vec::new(),
+                                },
+                            )
+                        })
+                });
             if let Some((requested, result)) = result {
                 anyhow::ensure!(
                     cp == requested,
                     "request ID already used for a different checkpoint"
                 );
-                let _ = reply.send(Ok(restore_response(&result)));
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(restore_response(&result)));
+                }
                 return Ok(());
             }
             if let Some(flight) = self.flights.get_mut(id) {
@@ -1319,7 +1327,7 @@ impl<B: Backend> Engine<B> {
                             cp == *requested,
                             "request ID already used for a different checkpoint"
                         );
-                        flight.replies.push(reply);
+                        flight.replies.extend(reply);
                         return Ok(());
                     }
                 }
@@ -1330,14 +1338,17 @@ impl<B: Backend> Engine<B> {
             "stop the agent before restoring"
         );
         let worktree = agent.worktree.context("no worktree")?;
-        let pending = self.store.pending_restore(id)?;
+        let pending = self.store.pending_restore(id).context(RESTORE_ERROR)?;
         if let Some(pending) = &pending {
             anyhow::ensure!(
                 pending.target == cp && pending.request_id == request_id,
                 "another checkpoint restore is pending"
             );
         } else {
-            anyhow::ensure!(self.store.has_snapshot(id, cp)?, "checkpoint not found");
+            anyhow::ensure!(
+                self.store.has_snapshot(id, cp).context(RESTORE_ERROR)?,
+                "checkpoint not found"
+            );
         }
         let paths = self.paths.clone();
         let target = id.clone();
@@ -1348,23 +1359,25 @@ impl<B: Backend> Engine<B> {
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return Err(RpcError::timeout().into());
                 }
-                backend.verify_worktree(
-                    &agent.repo,
-                    &target,
-                    &worktree,
-                    agent.worktree_setup_required,
-                )?;
-                let store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
-                if let Some(pending) = pending {
-                    return backend.recover_restore(
-                        &worktree,
+                backend
+                    .verify_worktree(
+                        &agent.repo,
                         &target,
-                        cp,
-                        &pending.plan,
-                        |result| store.record_restore_checkout(&target, result),
-                    );
+                        &worktree,
+                        agent.worktree_setup_required,
+                    )
+                    .context(RESTORE_ERROR)?;
+                let store =
+                    Store::connect(&paths.state.join("vivarium.sqlite3")).context(RESTORE_ERROR)?;
+                if let Some(pending) = pending {
+                    return backend
+                        .recover_restore(&worktree, &target, cp, &pending.plan, |result| {
+                            store.record_restore_checkout(&target, result)
+                        })
+                        .context(RESTORE_ERROR);
                 }
-                let config = load_config(&paths.config, Some(&agent.repo))?;
+                let config =
+                    load_config(&paths.config, Some(&agent.repo)).context(RESTORE_ERROR)?;
                 backend
                     .restore(
                         &worktree,
@@ -1374,12 +1387,44 @@ impl<B: Backend> Engine<B> {
                         &store.restore_registration(&target, operation.as_deref(), cp),
                         |update| store.journal_restore(&target, operation.as_deref(), cp, update),
                     )
-                    .context("failed to restore the checkpoint")
+                    .context(RESTORE_ERROR)
             })())
         })?;
         flight.restore_request = request_id.map(|request_id| (request_id, cp));
-        flight.replies.push(reply);
+        flight.replies.extend(reply);
         Ok(())
+    }
+
+    pub(super) fn defer_restore(&mut self, id: &AgentId) {
+        self.restore_retries
+            .insert(id.clone(), self.start.elapsed() + RESTORE_RETRY_DELAY);
+    }
+
+    pub(super) fn retry_pending_restore(&mut self, now: Duration) {
+        if !self.workers.lifecycle_available() {
+            return;
+        }
+        let Some(id) = self
+            .restore_retries
+            .iter()
+            .filter(|(id, due)| now >= **due && !self.flights.contains_key(*id))
+            .min_by_key(|(_, due)| *due)
+            .map(|(id, _)| id.clone())
+        else {
+            return;
+        };
+        let result = self.store.pending_restore(&id).and_then(|pending| {
+            if let Some(pending) = pending {
+                self.start_restore(&id, pending.target, pending.request_id, None, None)?;
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
+            eprintln!("vivarium: cannot retry restore for {id}: {err:#}");
+            self.restore_retries.insert(id, now + RESTORE_RETRY_DELAY);
+        } else {
+            self.restore_retries.remove(&id);
+        }
     }
 
     fn agent_response(&self, id: &AgentId) -> Response {
@@ -1465,9 +1510,17 @@ impl<B: Backend> Engine<B> {
         );
         let mut flight = self.flights.remove(id).expect("pending work");
         let result = self.apply_completion(id, &mut flight, outcome);
-        if let Err(err) = &result {
-            if kind == Work::Restore && !matches!(self.store.pending_restore(id), Ok(None)) {
+        if kind == Work::Restore {
+            if result.is_err() && !matches!(self.store.pending_restore(id), Ok(None)) {
                 self.admission.cancel(id);
+                self.defer_restore(id);
+            } else {
+                self.restore_retries.remove(id);
+            }
+        }
+        if let Err(err) = &result {
+            if kind == Work::Restore && flight.replies.is_empty() {
+                eprintln!("vivarium: cannot finish restore for {id}: {err:#}");
             }
             if kind == Work::Evict && flight.superseded.is_none() && !err.is::<Busy>() {
                 self.pressure_outcome(Action::Evict(id.clone()), Err(anyhow!("{err}")));
@@ -1674,7 +1727,8 @@ impl<B: Backend> Engine<B> {
             }
             Outcome::Restore(result) => {
                 let result = result?;
-                self.record_restore(agent.clone(), &result)?;
+                self.record_restore(agent.clone(), &result)
+                    .context(RESTORE_ERROR)?;
                 if agent.state.treatment().requires_admission
                     && self.admission.queue_position(id).is_none()
                 {

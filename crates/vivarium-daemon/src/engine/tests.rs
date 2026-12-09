@@ -29,6 +29,8 @@ struct FakeState {
     fail_after_launch: bool,
     fail_before_spawn: bool,
     fail_restore: bool,
+    restore_index_locked: bool,
+    restore_recovery_attempts: usize,
     preserved_restore_paths: Vec<PathBuf>,
     restores: usize,
     verified: usize,
@@ -403,14 +405,22 @@ impl Backend for FakePlatform {
     }
     fn recover_restore(
         &self,
-        _: &Path,
+        path: &Path,
         _: &AgentId,
         _: u64,
         plan: &RestorePlan,
         checkout_ready: impl FnOnce(&RestoreOutcome) -> Result<()>,
     ) -> Result<RestoreOutcome> {
+        let mut state = self.0.lock().unwrap();
+        state.restore_recovery_attempts += 1;
+        if state.restore_index_locked {
+            bail!(
+                "index lock at {}/index.lock belongs to another Git process",
+                path.display()
+            );
+        }
         // In this fixture the staged index was already installed.
-        assert_eq!(self.0.lock().unwrap().restores, 1);
+        assert_eq!(state.restores, 1);
         let result = RestoreOutcome {
             saved: plan.saved,
             preserved: plan.checkout_ready.clone().unwrap_or_default(),
@@ -2901,6 +2911,61 @@ fn restore_failure_keeps_autosnapshot_in_sqlite() {
     let mut engine = Engine::new(backend, paths).unwrap();
     assert_eq!(call(&mut engine, 1, "restore", params), json!({"saved": 2}));
     assert!(!engine.store.has_snapshot(&agent.id, 3).unwrap());
+}
+
+#[test]
+fn restore_recovery_retries_after_index_lock_clears_and_hides_the_lock_path() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+    let mut agent = row(dir.path());
+    agent.ownership = None;
+    agent.state = AgentState::Done;
+    engine.put(agent.clone(), None).unwrap();
+    engine
+        .store
+        .prepare_restore(
+            &agent.id,
+            Some("locked"),
+            1,
+            &RestorePlan {
+                saved: 2,
+                before: "before".into(),
+                after: "after".into(),
+                after_index: None,
+                checkout_ready: None,
+            },
+        )
+        .unwrap();
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.restores = 1;
+        state.restore_index_locked = true;
+    }
+    drop(engine);
+
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    assert_eq!(backend.0.lock().unwrap().restore_recovery_attempts, 1);
+    let params = json!({"id": agent.id, "cp": 1, "request_id": "locked"});
+    let Err(err) = request(&mut engine, "restore", params.clone()) else {
+        panic!("expected a restore error");
+    };
+    assert_eq!(err.message, "failed to restore the checkpoint");
+    assert!(engine.store.pending_restore(&agent.id).unwrap().is_some());
+    assert!(engine.store.events(0).unwrap().is_empty());
+
+    let retry = engine.restore_retries[&agent.id];
+    engine.tick_at(retry - Duration::from_millis(1)).unwrap();
+    engine.await_work();
+    assert_eq!(backend.0.lock().unwrap().restore_recovery_attempts, 2);
+    backend.0.lock().unwrap().restore_index_locked = false;
+    engine.tick_at(retry).unwrap();
+    engine.await_work();
+    assert_eq!(backend.0.lock().unwrap().restore_recovery_attempts, 3);
+    assert_eq!(call(&mut engine, 1, "restore", params), json!({"saved": 2}));
+    assert!(engine.store.pending_restore(&agent.id).unwrap().is_none());
 }
 
 pub(super) fn blocked_launch(

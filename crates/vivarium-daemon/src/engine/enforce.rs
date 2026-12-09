@@ -328,6 +328,7 @@ impl<B: Backend> Engine<B> {
         self.submit_pending_history(now);
         vivarium_sys::reap_deferred_commands();
         self.reconcile_orphaned_starts();
+        self.retry_pending_restore(now);
         self.update_gate_tracking();
         let host = self.backend.platform().host_memory().ok();
         let memory_psi = self.psi(PsiResource::Memory);

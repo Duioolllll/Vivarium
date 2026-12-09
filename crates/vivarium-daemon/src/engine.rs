@@ -265,6 +265,7 @@ struct Engine<B> {
     pending_history_ids: HashSet<String>,
     history_failures: u64,
     checkpoint_holds: HashSet<AgentId>,
+    restore_retries: BTreeMap<AgentId, Duration>,
     allow_eviction_without_checkpoint: bool,
     memory_critical: bool,
     shims_dirty: bool,
@@ -477,6 +478,7 @@ impl<B: Backend> Engine<B> {
             pending_history_ids: HashSet::new(),
             history_failures: 0,
             checkpoint_holds: HashSet::new(),
+            restore_retries: BTreeMap::new(),
             allow_eviction_without_checkpoint: config.allow_eviction_without_checkpoint,
             memory_critical: false,
             shims_dirty: true,
@@ -578,6 +580,7 @@ impl<B: Backend> Engine<B> {
             if let Some(pending) = self.store.pending_restore(&agent.id)? {
                 if let Err(err) = self.recover_restore(&agent, pending.target, &pending.plan) {
                     eprintln!("vivarium: cannot finish restore for {}: {err:#}", agent.id);
+                    self.defer_restore(&agent.id);
                     continue;
                 }
                 agent = self.get(&agent.id)?;

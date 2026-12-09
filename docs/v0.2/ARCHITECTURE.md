@@ -105,6 +105,8 @@ trait PlacementStrategy {
 - **InPlaceExec:** `vivarium exec`가 admission·준비를 끝낸 뒤 **같은 PID로** 실제 CLI를 `exec`한다. Standalone이면 `systemd-run --user --scope`를 거친다 (scope 모드는 fork하지 않고 자기 프로세스를 새 scope에 넣은 뒤 명령을 exec한다 — LOCAL 확인 2026-12-09, PID 33949 유지). Nested면 자기 위임 cgroup 안의 하위 cgroup으로 자신을 옮긴 뒤 exec한다. PID, stdio, 제어 터미널, 시그널, 종료 코드가 호출자가 보던 그대로다. probe argv(버전 확인 등)와 모르는 argv는 admission 없이 바로 exec한다. 래퍼는 stdout에 아무것도 쓰지 않는다.
 - **DaemonSpawn:** 데몬이 Vivarium scope 안에 supervisor를 만들고, 호출자의 stdio fd를 `SCM_RIGHTS`로 받아 그대로 준다. 데몬·클라이언트는 바이트를 복사하지 않는다 (바이너리 안전, backpressure 없음). supervisor는 v0.1 pane supervisor 확장(subreaper, GO 전 exec 금지, 종료 상태 파일). 클라이언트는 시그널을 `worker.signal`로 넘기고, 소켓이 끊기면 데몬이 adapter `on_client_loss`(기본 SIGTERM → 유예 → `cgroup.kill`) 적용. 재연결은 `worker.attach_client(worker_id, lease)`. PID가 바뀌므로 `tracks_pid` 하네스에는 쓰지 않는다. Node는 `SCM_RIGHTS`를 기본으로 못 받으므로 TS SDK는 `vivarium exec` 자식 프로세스를 쓴다.
 
+**DaemonSpawn 구현 요구 (SP-1·SP-2·SP-4에서 발견, D45·D46·D70과 모순 없음):** supervisor는 exec 전에 상속된 `SIG_IGN`(특히 SIGPIPE)을 기본값으로 되돌린다; PTY 세션을 공유하는 동안 supervisor는 job-control 시그널을 무시하고, 워크로드를 전경 프로세스 그룹으로 만들 때 `tcsetpgrp` 주변에서 SIGTTOU를 무시한다; argv는 끝까지 바이트로 다룬다(`args_os`, 비 UTF-8 허용); 데몬 재시작 뒤 supervisor는 namespace init으로 재부모화되므로 회수는 상태 파일 sweep으로 한다.
+
 ### 2.5 I/O
 
 - `Stdio`: 위 Launch 그대로 (파이프가 그대로 이어짐).

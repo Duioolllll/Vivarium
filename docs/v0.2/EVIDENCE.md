@@ -10,6 +10,9 @@
 | SP-3b | K | 진행 중 | `OOMPolicy=stop`에서 급증·상위 한도 도달·형제 증가·회수 실패·OOM 뒤 관측 가능한 긍정 증거, `continue` 대조 | — | `v0.2-sp3b/` |
 | L4 | K | 2026-12-10 | 실행 중 T3 scope `OOMPolicy`: claude=`stop`, opencode=`continue` (읽기만) | 기록 | DECISIONS L4 |
 | SP-5 | K+P(프로토타입) | 2026-12-10 | probe 판정 6종과 도메인 회계 12검사 (Python 프로토타입, Rust 구현 아님) | PASS | `v0.2-sp5/` |
+| SP-1 | K+T | 2026-12-10 | `SCM_RIGHTS` stdio 전달 + supervise(subreaper, GO 전 exec 금지): 256 MiB 해시 일치, EOF, SIGPIPE→141, 종료 코드 0~255, 시그널 14종→128+sig, 비 UTF-8 argv | 31/31 PASS | `v0.2-sp1/` |
+| SP-2 | K+T | 2026-12-10 | 데몬 openpty, master를 클라이언트에 전달·중계: `/dev/tty`, ^D, winsize 24x80→40x120 SIGWINCH, ^C→SIGINT, `opencode --help`·`claude --help` PTY 경유(help만) | 10/10 PASS | `v0.2-sp2/` |
+| SP-4 | K+T | 2026-12-10 | 데몬 SIGKILL 중 supervisor·워크로드 계속, 상태 파일 완결, 재시작 sweep·reap로 회수, `vvtest-` scope cgroup 유지 | 12/12 PASS | `v0.2-sp4/` |
 | PL-10 | P | Phase 2 뒤 | D77 대응 순서·memory.max 옵트인·OOM 뒤 정리를 Vivarium 구현으로 검증 | 미실행 | — |
 | memgate | T | 2026-12-10 | 원자성, 동시 경쟁, 비정상 종료 반환, PID 재사용, 중복 차감 없음, 상위 cgroup 도메인, exclusive 창 | 15/15 PASS | `v0.2-memgate/` |
 | installs | T | 2026-12-10 | Gemini CLI 0.73.0, Copilot CLI 1.0.123 사용자 영역 설치 (`--version`/`--help`만, 호환성 검증 아님) | 설치 완료 | `v0.2-installs/` |

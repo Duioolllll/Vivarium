@@ -75,10 +75,50 @@ fn optional_text(path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Matches `vivarium config`, which reads the repository file without following
+/// a final symlink and only accepts a regular file of at most 1 MiB.
+const REPO_CONFIG_MAX_BYTES: u64 = 1024 * 1024;
+
+fn optional_repo_text(path: &Path) -> Result<Option<String>> {
+    let file = match File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            bail!(
+                "refusing symlinked repository config ({}); use a regular file",
+                path.display()
+            )
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to read config ({})", path.display()))
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to read config ({})", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    let mut contents = String::new();
+    (&file)
+        .take(REPO_CONFIG_MAX_BYTES + 1)
+        .read_to_string(&mut contents)
+        .with_context(|| format!("failed to read config ({})", path.display()))?;
+    if contents.len() as u64 > REPO_CONFIG_MAX_BYTES {
+        bail!("{} exceeds the 1 MiB size limit", path.display());
+    }
+    Ok(Some(contents))
+}
+
 pub(crate) fn load_config(global: &Path, repo: Option<&Path>) -> Result<Config> {
     let global = optional_text(global)?;
     let local = repo
-        .map(|path| optional_text(&path.join(".vivarium/vivarium.toml")))
+        .map(|path| optional_repo_text(&path.join(".vivarium/vivarium.toml")))
         .transpose()?
         .flatten();
     Ok(Config::from_toml(global.as_deref(), local.as_deref())?)
@@ -381,6 +421,53 @@ fn fingerprint(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repository_config_must_be_a_regular_file_like_the_cli_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.toml");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join(".vivarium")).unwrap();
+        let config = repo.join(".vivarium/vivarium.toml");
+        let target = dir.path().join("elsewhere.toml");
+        fs::write(&target, "[gate.build]\nmax_wait_s = 30\n").unwrap();
+
+        std::os::unix::fs::symlink(&target, &config).unwrap();
+        let error = load_config(&global, Some(&repo)).unwrap_err().to_string();
+        assert!(
+            error.contains("refusing symlinked repository config"),
+            "{error}"
+        );
+
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        let error = load_config(&global, Some(&repo)).unwrap_err().to_string();
+        assert!(error.contains("is not a regular file"), "{error}");
+
+        fs::remove_dir(&config).unwrap();
+        fs::write(&config, "x".repeat(1024 * 1024 + 1)).unwrap();
+        let error = load_config(&global, Some(&repo)).unwrap_err().to_string();
+        assert!(error.contains("1 MiB"), "{error}");
+
+        fs::write(&config, "[gate.build]\nmax_wait_s = 30\n").unwrap();
+        assert_eq!(
+            load_config(&global, Some(&repo))
+                .unwrap()
+                .gate
+                .build
+                .max_wait_s,
+            30
+        );
+        fs::remove_file(&config).unwrap();
+        assert_eq!(
+            load_config(&global, Some(&repo))
+                .unwrap()
+                .gate
+                .build
+                .max_wait_s,
+            Config::default().gate.build.max_wait_s
+        );
+    }
+
     use super::*;
 
     #[test]

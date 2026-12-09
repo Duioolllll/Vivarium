@@ -515,6 +515,7 @@ impl<B: Backend> Engine<B> {
         };
         engine.recover_builds()?;
         engine.recover(&config)?;
+        engine.reload_pending_history(Duration::ZERO);
         Ok(engine)
     }
 
@@ -774,8 +775,9 @@ impl<B: Backend> Engine<B> {
                 restored.map(|result| result.saved),
             )
             .context("failed to save agent")?;
-        if let (Some((launch, sample)), Some(err)) = (history, history_error) {
-            self.retry_finished_history(&id, launch, sample, &err);
+        if let (Some((launch, _)), Some(err)) = (history, history_error) {
+            eprintln!("vivarium: cannot save agent history for {id}: {err}");
+            self.retry_finished_history(launch);
         }
         self.agents.insert(id.clone(), agent);
         if ended && self.retire_agent_shims(&id).is_err() {

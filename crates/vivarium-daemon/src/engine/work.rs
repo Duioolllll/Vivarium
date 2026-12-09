@@ -108,7 +108,7 @@ enum HistorySample {
         provider: String,
         sample: crate::store::Sample,
     },
-    Finished(i64, FinishedSample),
+    Finished(i64),
 }
 
 pub(super) struct RetryState {
@@ -600,48 +600,39 @@ impl<B: Backend> Engine<B> {
             "{}:{}:{}",
             agent.id.0, ownership.root_pid, ownership.root_start_ticks
         );
-        self.queue_history(
+        if !self.queue_history(
             sample_id,
-            &agent.id,
             HistorySample::Legacy {
                 repo: agent.repo.clone(),
                 provider: agent.provider.clone(),
                 sample,
             },
-        )
-    }
-
-    pub(super) fn retry_finished_history(
-        &mut self,
-        agent: &AgentId,
-        launch: i64,
-        sample: FinishedSample,
-        cause: &rusqlite::Error,
-    ) {
-        eprintln!("vivarium: cannot save agent history for {agent}: {cause}");
-        if let Err(err) = self.queue_history(
-            FinishedSample::sample_id(launch),
-            agent,
-            HistorySample::Finished(launch, sample),
         ) {
-            eprintln!("vivarium: cannot retain agent history: {err}");
+            self.history_failures = self.history_failures.saturating_add(1);
+            bail!(
+                "history queue full; failed to retain sample for {}",
+                agent.id
+            );
+        }
+        self.submit_pending_history(self.start.elapsed());
+        Ok(())
+    }
+
+    pub(super) fn retry_finished_history(&mut self, launch: i64) {
+        if self.queue_history(
+            FinishedSample::sample_id(launch),
+            HistorySample::Finished(launch),
+        ) {
+            self.submit_pending_history(self.start.elapsed());
         }
     }
 
-    fn queue_history(
-        &mut self,
-        sample_id: String,
-        id: &AgentId,
-        sample: HistorySample,
-    ) -> Result<()> {
+    fn queue_history(&mut self, sample_id: String, sample: HistorySample) -> bool {
         if self.pending_history_ids.contains(&sample_id) {
-            return Ok(());
+            return true;
         }
-        if self.pending_history.len() >= HISTORY_PENDING_CAPACITY {
-            self.history_failures = self.history_failures.saturating_add(1);
-            return Err(anyhow!(
-                "history queue full; failed to retain sample for {id}"
-            ));
+        if self.pending_history_ids.len() >= HISTORY_PENDING_CAPACITY {
+            return false;
         }
         self.pending_history_ids.insert(sample_id.clone());
         self.pending_history.push_back(HistoryRecord {
@@ -651,8 +642,26 @@ impl<B: Backend> Engine<B> {
             retry_at: Duration::ZERO,
             failed: false,
         });
-        self.submit_pending_history(self.start.elapsed());
-        Ok(())
+        true
+    }
+
+    pub(super) fn reload_pending_history(&mut self, now: Duration) {
+        if self.pending_history_ids.len() < HISTORY_PENDING_CAPACITY {
+            match self.store.pending_history(HISTORY_PENDING_CAPACITY) {
+                Ok(launches) => {
+                    for launch in launches {
+                        if !self.queue_history(
+                            FinishedSample::sample_id(launch),
+                            HistorySample::Finished(launch),
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => eprintln!("vivarium: cannot reload pending agent history: {err}"),
+            }
+        }
+        self.submit_pending_history(now);
     }
 
     pub(super) fn submit_pending_history(&mut self, now: Duration) {
@@ -689,8 +698,8 @@ impl<B: Backend> Engine<B> {
                                 )?;
                             }
                         }
-                        HistorySample::Finished(launch, sample) => {
-                            Store::connect(&database)?.finished_sample_once(*launch, sample)?;
+                        HistorySample::Finished(launch) => {
+                            Store::connect(&database)?.retry_finished_sample(*launch)?;
                         }
                     }
                     Ok(())
@@ -2155,12 +2164,13 @@ mod tests {
     }
 
     #[test]
-    fn restart_loses_a_finished_history_sample_still_waiting_for_retry() {
+    fn restart_retries_pending_finished_history_and_clears_it_after_insert() {
         let dir = tempfile::TempDir::new().unwrap();
         let paths = paths(&dir);
         paths.prepare().unwrap();
         let mut engine = Engine::new(FakePlatform::default(), paths.clone()).unwrap();
         let agent = running_launch(&mut engine, dir.path());
+        let launch = agent.launch.as_ref().unwrap().seq;
         let db = rusqlite::Connection::open(paths.state.join("vivarium.sqlite3")).unwrap();
         db.execute_batch(
             "CREATE TRIGGER reject_history BEFORE INSERT ON history
@@ -2171,16 +2181,29 @@ mod tests {
         finish_launch(&mut engine, agent.clone(), clean_launch_sample());
         engine.await_work();
         assert_eq!(engine.pending_history.len(), 1);
+        assert_eq!(engine.store.pending_history(1).unwrap(), [launch]);
         drop(engine);
+
+        let mut engine = Engine::new(FakePlatform::default(), paths.clone()).unwrap();
+        engine.await_work();
+        let terminal = engine.store.agent(&agent.id).unwrap();
+        assert_eq!(terminal.state, AgentState::Done);
+        assert!(terminal.launch.is_none());
+        assert!(engine.store.samples("finished-agent").unwrap().is_empty());
+        assert_eq!(engine.pending_history.front().unwrap().attempts, 1);
+        assert_eq!(engine.store.pending_history(1).unwrap(), [launch]);
+
         db.execute_batch("DROP TRIGGER reject_history").unwrap();
+        allow_history_retry(&mut engine);
+        assert!(engine.pending_history_ids.is_empty());
+        assert!(engine.store.pending_history(1).unwrap().is_empty());
+        drop(engine);
 
         let engine = Engine::new(FakePlatform::default(), paths).unwrap();
-        assert_eq!(
-            engine.store.agent(&agent.id).unwrap().state,
-            AgentState::Done
-        );
+        let samples = engine.store.samples("finished-agent").unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].peak_bytes, 600);
         assert!(engine.pending_history_ids.is_empty());
-        assert!(engine.store.samples("finished-agent").unwrap().is_empty());
     }
 
     #[test]
@@ -2221,6 +2244,22 @@ mod tests {
         assert_eq!(engine.pending_history.len(), HISTORY_PENDING_CAPACITY);
         assert_eq!(engine.pending_history_ids.len(), HISTORY_PENDING_CAPACITY);
         assert_eq!(engine.history_failures, 1);
+
+        let agent = running_launch(&mut engine, dir.path());
+        let launch = agent.launch.as_ref().unwrap().seq;
+        let db = rusqlite::Connection::open(engine.paths.state.join("vivarium.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_history BEFORE INSERT ON history
+             BEGIN SELECT RAISE(ABORT, 'temporary database failure'); END;",
+        )
+        .unwrap();
+        finish_launch(&mut engine, agent, clean_launch_sample());
+        assert_eq!(engine.pending_history_ids.len(), HISTORY_PENDING_CAPACITY);
+        assert!(!engine
+            .pending_history_ids
+            .contains(&FinishedSample::sample_id(launch)));
+        assert_eq!(engine.store.pending_history(1).unwrap(), [launch]);
+
         drop(release);
         engine.await_work();
     }

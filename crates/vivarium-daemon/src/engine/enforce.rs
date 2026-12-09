@@ -325,7 +325,7 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn tick_at(&mut self, now: Duration) -> Result<()> {
-        self.submit_pending_history(now);
+        self.reload_pending_history(now);
         vivarium_sys::reap_deferred_commands();
         self.reconcile_orphaned_starts();
         self.retry_pending_restore(now);

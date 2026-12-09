@@ -88,7 +88,7 @@ pub(crate) struct AgentLaunch {
     pub start_events: Option<MemoryEvents>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct FinishedSample {
     pub outcome: SampleOutcome,
     pub peak: Option<u64>,
@@ -422,6 +422,17 @@ impl Store {
             tx.pragma_update(None, "user_version", 5)?;
             tx.commit()?;
         }
+        if version < 6 {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE pending_history (
+                     launch_seq INTEGER PRIMARY KEY,
+                     sample TEXT NOT NULL
+                 );",
+            )?;
+            tx.pragma_update(None, "user_version", 6)?;
+            tx.commit()?;
+        }
         Ok(Self(db))
     }
 
@@ -644,7 +655,7 @@ impl Store {
         agent: &Agent,
         event: Option<&Event>,
         history: Option<(i64, FinishedSample)>,
-    ) -> Result<Option<rusqlite::Error>> {
+    ) -> Result<Option<anyhow::Error>> {
         self.save_agent(agent, event, history, None)
     }
 
@@ -654,7 +665,7 @@ impl Store {
         event: Option<&Event>,
         history: Option<(i64, FinishedSample)>,
         restored: Option<u64>,
-    ) -> Result<Option<rusqlite::Error>> {
+    ) -> Result<Option<anyhow::Error>> {
         let mut tx = self.0.transaction()?;
         tx.execute(
             "INSERT INTO agents (id, record) VALUES (?1, ?2)
@@ -666,9 +677,14 @@ impl Store {
         }
         let mut history_error = None;
         if let Some((launch, sample)) = history {
-            // Let the caller retry a failed history insert after the state commits.
+            // Commit the sample with the terminal state if moving it to history fails.
+            tx.execute(
+                "INSERT INTO pending_history (launch_seq, sample) VALUES (?1, ?2)
+                 ON CONFLICT (launch_seq) DO NOTHING",
+                params![launch, serde_json::to_string(&sample)?],
+            )?;
             let savepoint = tx.savepoint()?;
-            match Self::insert_finished_sample(&savepoint, launch, &sample) {
+            match Self::drain_finished_sample(&savepoint, launch) {
                 Ok(()) => savepoint.commit()?,
                 Err(err) => {
                     savepoint.finish()?;
@@ -701,8 +717,40 @@ impl Store {
         Ok(history_error)
     }
 
-    pub fn finished_sample_once(&self, launch: i64, sample: &FinishedSample) -> Result<()> {
-        Self::insert_finished_sample(&self.0, launch, sample)?;
+    pub fn pending_history(&self, limit: usize) -> Result<Vec<i64>> {
+        let mut statement = self
+            .0
+            .prepare("SELECT launch_seq FROM pending_history ORDER BY launch_seq LIMIT ?1")?;
+        let launches = statement.query_map([limit], |row| row.get(0))?;
+        Ok(launches.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn retry_finished_sample(&mut self, launch: i64) -> Result<()> {
+        // Take the write lock before reading so a concurrent replay can finish
+        // first without leaving this transaction with a stale read snapshot.
+        let tx = self
+            .0
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::drain_finished_sample(&tx, launch)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn drain_finished_sample(db: &Connection, launch: i64) -> Result<()> {
+        let pending: Option<String> = db
+            .query_row(
+                "SELECT sample FROM pending_history WHERE launch_seq = ?1",
+                [launch],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(pending) = pending {
+            Self::insert_finished_sample(db, launch, &serde_json::from_str(&pending)?)?;
+            db.execute(
+                "DELETE FROM pending_history WHERE launch_seq = ?1",
+                [launch],
+            )?;
+        }
         Ok(())
     }
 
@@ -1220,7 +1268,7 @@ mod tests {
                     .0
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap();
-                assert_eq!(version_after, 5);
+                assert_eq!(version_after, 6);
                 let has_unique_partial_index: bool = store
                     .0
                     .query_row(
@@ -1689,7 +1737,9 @@ mod tests {
         let path = directory.path().join("db");
         let previous = Store::open(&path).unwrap().0;
         previous
-            .execute_batch("DROP TABLE restore_operations; DROP TABLE restore_snapshots;")
+            .execute_batch(
+                "DROP TABLE restore_operations; DROP TABLE restore_snapshots; DROP TABLE pending_history;",
+            )
             .unwrap();
         previous.pragma_update(None, "user_version", 0).unwrap();
         let binary = BinaryIdentity {
@@ -1722,7 +1772,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": "test", "provider": "test-agent", "repo": "/repo",

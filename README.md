@@ -348,12 +348,12 @@ The workspace has four crates: `vivarium-core` (scheduling logic, no I/O), `viva
 
 ## Notice
 
-- **Pre-release.** Vivarium is at v0.1 pre-release. Commands, configuration and the socket API may change before 1.0. Do not rely on it as the only safeguard for work you cannot afford to lose; commit your work as usual.
+- **Early release.** v0.1 is the first release. Commands, configuration and the socket API may change before 1.0. Do not rely on it as the only safeguard for work you cannot afford to lose; commit your work as usual.
 - **Platform coverage.** Tested on WSL2 (kernel 6.18, tmux 3.6, systemd user session). Other Linux distributions are expected to work but have not been tested yet. On WSL2 the I/O controller is not delegated, so disk pressure is handled with fewer build slots only, and memory pressure on the Windows host side is not visible.
-- **Benchmarks pending.** Each control mechanism was measured on its own ([results](docs/spike-results/003-ownership-resource.md)), but the end-to-end benchmark (six agents on a 16GB machine, compared with other schedulers) has not been published yet. Treat performance claims as design goals until then.
+- **One benchmark so far.** The [v0.1 release notes](https://github.com/Duioolllll/Vivarium/releases/tag/v0.1) include one end-to-end run on a WSL2 host: six agents in a 2560 MiB slice with no swap. Without Vivarium, at most 4 of 6 finished; the others were killed when memory ran out. With Vivarium, 6 of 6 finished with no OOM kills, and took longer because agents waited in the queue. This is one synthetic workload on one host, not a guarantee that OOM kills are prevented. Each control mechanism was also measured on its own ([results](docs/spike-results/003-ownership-resource.md)). No comparison with other schedulers has been published.
 - **Known gaps.** Desktop notifications for `WaitingInput` are not implemented yet. Idle dev server detection is not implemented, so memory response goes from throttling straight to eviction. Docker tracking was tested with native Docker on WSL2 only; Docker Desktop and remote Docker endpoints are untested.
 - **Optional tuning is unvalidated.** Dynamic headroom (`dynamic_headroom`, `pressure_beta`) and estimate inflation (`estimate_quantile`, `estimate_gamma`) are off by default. Their coefficients have not been validated against real workloads yet.
-- **Reliability testing in progress.** Fault-injection and long-running stress tests are the next milestone before a v0.1 release.
+- **No long-running stress test yet.** v0.1 was checked with the test suite, real-cgroup tests and a smoke run ([release notes](https://github.com/Duioolllll/Vivarium/releases/tag/v0.1)). Long-running stress tests have not been run yet.
 - **License.** Vivarium is licensed under the [Apache License 2.0](LICENSE).
 
 ### Known limits in v0.1

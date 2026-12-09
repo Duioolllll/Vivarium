@@ -9,7 +9,7 @@ use vivarium_core::runtime_model::{
 use vivarium_core::{Metric, Platform};
 use vivarium_sys::backend::adapter::CorePlatformAdapter;
 use vivarium_sys::backend::fake::{FakeBackend, PressureField};
-use vivarium_sys::backend::{DomainId, PlatformBackend, ResourceDomainBackend};
+use vivarium_sys::backend::{DomainId, PlatformBackend};
 
 fn sample(adapter: &CorePlatformAdapter<FakeBackend>) -> AdmissionSample {
     AdmissionSample::from_domains(adapter.host_memory().unwrap(), adapter.admission_domains())

@@ -333,6 +333,19 @@ esac
         let at_start = fs::read_to_string(home.0.path().join("unit-at-start")).unwrap();
         if replace {
             assert_eq!(at_start, include_str!("../systemd/vivarium.service"));
+            for directive in [
+                "StartLimitIntervalSec=60s",
+                "StartLimitBurst=5",
+                "Delegate=yes",
+                "KillMode=process",
+                "Restart=on-failure",
+                "RestartSec=2s",
+            ] {
+                assert!(
+                    at_start.lines().any(|line| line == directive),
+                    "{directive}"
+                );
+            }
         } else {
             assert_eq!(at_start, custom);
         }

@@ -1,0 +1,63 @@
+# Vivarium v0.2 결정 기록
+
+번호는 v0.1 내부 결정 로그(D1~D41)에 이어 붙인다. v0.1 결정 중 v0.2에서도 유효한 것은 맨 아래에 요약했다.
+
+상태 표기: **제안** = 설계 검토 대기, **확정** = 사용자 승인, **기각** = 검토했으나 택하지 않음.
+
+## v0.2 결정
+
+| ID | 상태 | 결정 | 근거 | 기각한 대안 |
+|---|---|---|---|---|
+| D42 | 제안 | 기존 v0.2 명세(O), 설계 문서 v0.2 항목(DD), v0.1 이관(K), 추가 명세(N)를 [MASTER_SPEC](MASTER_SPEC_V0.2.md) 하나로 합친다. 어떤 요구도 지우지 않고, 충돌은 C1~C13으로 기록한다 | N-0 지시 | 추가 명세로 기존 명세를 대체 (N-0이 금지) |
+| D43 | 제안 | 실행 모드 = Terminal · Stdio · Pty, enum 디스패치. 상태 기계·회계·강제·이벤트·복구는 모드를 보지 않는다 | 모드가 닫힌 집합이고 공유 로직이 대부분 (O-5) | trait 객체 백엔드(공유 로직이 백엔드마다 새어 나갈 위험), 모드별 별도 엔진(스케줄링 중복) |
+| D44 | **확정 (2026-12-09, 개정)** | 실행을 Placement(Standalone · Nested · Adopt) × Launch(Terminal · InPlaceExec · DaemonSpawn · None) × I/O로 추상화한다. 전략은 하네스 이름이 아니라 **하네스 capability + 실행 시점 cgroup 검사**로 고른다. 호출자가 위임 cgroup의 유일한 payload면 Nested(그 안의 하위 cgroup), 위임이 아니고 상한 있는 조상이 없으면 Standalone, 그 밖은 진단과 함께 거절. 하네스 scope에서 프로세스를 빼내지 않는다 (ARCHITECTURE §2) | 조사(§근거 R3): T3 Code는 provider마다 `Delegate=yes` scope와 `MemoryMax`가 걸린 slice를 이미 만든다 → 처음 안(데몬이 별도 Vivarium scope에서 생성 + fd 전달)은 하네스 한도와 `cgroup.kill` 정리를 벗어난다. 조사(R3·R4): 두 하네스 모두 provider PID를 추적 → 같은 PID로 exec 필요. 사용자 승인 시 추가 지시: 범용 계층 관리, capability 기반 선택, 우회·중복 집계 방지, 위임 검증, 책임 구분, 하네스 재시작 정리, 거절 진단, adopt 재검증, 계층형 텔레메트리 | 처음 안 D44(모든 워크로드를 데몬이 Vivarium scope에서 생성): 하네스 한도 우회. T3 전용 분기: 새 하네스마다 코드 추가. 하네스 scope에서 Vivarium scope로 이동: 단일 writer 위반, 한도 우회 |
+| D45 | 확정 (D44에 포함) | Tty I/O: InPlaceExec는 호출자의 PTY를 그대로 물려받는다. tmux 없는 Standalone 대화형(`run --mode pty`)만 데몬이 PTY를 만들고 master fd를 클라이언트에 돌려줘 **클라이언트가 중계** | 데몬이 바이트 경로에 없어야 T-3·R-5 충족. fd 전달만으로는 제어 터미널을 줄 수 없음 | 데몬 중계, tmux 강제 |
+| D46 | 제안 | DaemonSpawn 워크로드의 최상위는 `vivarium __supervise` (subreaper, GO 전 exec 금지, 종료 상태 파일). InPlaceExec에는 supervisor가 없다 (같은 PID 유지가 우선) — 데몬 재시작 뒤 종료 코드는 `unavailable`, OOM 여부는 `memory.events`로 | R-3, R-6. v0.1 pane supervisor 재사용 | InPlaceExec에도 supervisor(PID가 바뀌어 하네스 추적이 깨짐) |
+| D47 | 제안 | INV-6 레그 4종: Terminal(v0.1) · Supervised · InPlace · Observed. Supervised·InPlace = SQLite(generation) + pid·start ticks + boot_id + Vivarium이 만든 cgroup 경로·inode + 환경의 owner nonce. 모호하면 관찰 전용. pidfd는 프로세스 안에서만 | O-7, v0.1 D3 구체화 | PID+start time만(재부팅·cgroup 재사용 구분 불가), pidfd 영속 가정 |
+| D48 | 제안 | 예약 상태 기계 하나를 예약 API와 워커 API가 공유. `worker.start` = reserve+claim+launch. Reserved는 R_i에 U=0으로 포함, claim은 R을 더하지 않음 | C1, A-4(이중 예약 금지) | 예약 API와 워커 API를 별도 상태로 |
+| D49 | 제안 | 변경 요청 인증 = 소켓 UID + lease token. 멱등성 = idempotency_key (24 h 보관) | H-2, O-10 | UID만(같은 UID의 다른 하네스가 남의 워커를 멈출 수 있음) |
+| D50 | 제안 | 새 crate `vivarium-providers`. adapter trait + capability 4값(supported/unsupported/unavailable/unverified). provider 이름 분기는 이 crate 안에서만 | N-3 | Core 안에 provider별 분기 |
+| D51 | 제안 | 설정은 `[agents.<name>]` 확장(`adapter`, `args`, `mode`). `[providers.*]` 테이블은 만들지 않음. 새 키는 전역 전용 | C13, D30 신뢰 경계, 하위 호환 | 새 `[providers]` 테이블 (두 군데에 같은 개념) |
+| D52 | 제안 | 텔레메트리: tick당 한 번 수집, 스키마 v1(`{"value"}`/`{"unavailable"}`), seq 공유, 구독자별 유한 큐, 넘치면 `resync_required` 후 끊기 | T-1~T-4 | 클라이언트별 수집(비용이 클라이언트 수에 비례), 무한 버퍼 |
+| D53 | 제안 | SDK(TS, Python)는 의존성 없는 얇은 클라이언트. 타입은 JSON Schema 하나에서 생성 | N-7 "SDK에 스케줄러 없음" | SDK에 재시도 큐·로컬 대기열 |
+| D54 | 제안 | 하네스 통합 Tier A(래퍼, upstream 무변경) → Tier B(하네스 안 runtime backend adapter, 별도 통합 브랜치, upstream PR은 승인 뒤) | C3, I-4 | 처음부터 upstream 패치 |
+| D55 | 제안 | 데몬이 없을 때 `exec` = 75, Placement 거절 = 78(EX_CONFIG) + 진단 코드. 하네스 래퍼만 `--on-daemon-unavailable=direct` / `--on-refusal=direct`를 **래퍼 파일에 명시**할 수 있고, 그때 워크로드는 Adopt(관찰 전용)로 등록 | O-8 "조용히 약하게 하지 않음". 조사(R3): T3 쪽은 데몬 장애로 provider 실행이 막히면 안 된다는 요구 — 명시적 opt-in으로 양립 | 자동 fallback, 하네스 쪽 무조건 fail-closed |
+| D56 | 제안 | 외부 worktree: 생성·삭제·prune·reset 금지. 스냅샷은 커밋 객체만. restore는 외부에서 기본 거부 | W-1, W-2, v0.1 D4 | — |
+| D57 | 제안 | 실험 정책(동적 H, 압박 기반 동시성, background aging)은 기본 off. 벤치마크+회귀 통과 뒤 기본값 변경을 별도 결정으로 | C7, O-11, N-6 | — |
+| D58 | 제안 | Docker 컨테이너 소유 키 = (daemon ID, socket). daemon ID 불명이면 행을 지우지 않음. 읽을 수 없는 `cgroup.events` = unknown | K-1, K-2, D7 | 소켓 경로 유지 + 예외 처리 추가 |
+| D59 | 제안 | PATH shim: 디렉터리 (dev, ino, mtime) 캐시 + 취소 가능한 스캔. 게이트 대상·해석 순서 불변. 전후 D32a 지표 없이는 병합 안 함 | K-3, K-4, D37 조건 | `/mnt` 건너뛰기 (D37에서 게이트 우회로 판정) |
+| D60 | 제안 | 워커 수: 실행 시점 `MemAvailable`로 정한다. 구현 워커 최대 3, Rust 빌드는 호스트 전체 직렬(D11 cargo lock, CARGO_BUILD_JOBS=4) | N-12 | 워커 전원 동시 실행 |
+| D61 | 확정 (D44) | 상위 한도 우회 방지: Vivarium은 `control_boundary` 위의 cgroup 파일에 쓰지 않는다 (예외: Nested 호스트 cgroup의 `subtree_control` 활성화 1회, 위임 payload 권한). 상한 있는 조상 아래의 호출자를 Standalone으로 옮기는 것은 기본 거절(`parent_limit_escape`), 전역 설정 `placement.allow_parent_limit_escape`로만 허용 | 사용자 지시 "상위 cgroup 자원 제한 우회 방지" | 조상 한도를 Vivarium이 따라 써 주기(다른 관리자 파일에 쓰기) |
+| D62 | 확정 (D44) | 중복 집계 방지: 예약 하나 = accounting node 하나, 서로 조상·자손인 accounting node 금지(`accounting_overlap`), 도메인 d에는 d의 자손 예약의 미사용분만 더함. Admission 식은 그대로 `A - H - \sum_{i=1}^{n} \max(0,\ R_i - U_i) \ge R_{new}` (도메인마다 적용, 가장 빡빡한 도메인이 결정) | Nested로 도메인이 사슬에서 트리가 됨 | 모든 예약을 모든 도메인에 합산(과대 예약), 부모·자식 둘 다 등록 허용(이중 계산) |
+| D63 | 확정 (D44) | 위임 판정 = systemd `Delegate=` 속성(unit 이름은 cgroup 경로에서) 또는 전역 설정 `placement.delegated_roots`. cgroupfs xattr는 쓰지 않음 | LOCAL: T3 scope에서 일반 사용자에게 xattr가 보이지 않음, `systemctl --user show`는 `Delegate=yes` 반환 | xattr 판정 |
+| D64 | 확정 (D44) | 종료 책임: Standalone = Vivarium, Nested = 하네스(Vivarium은 한도·스로틀, kill은 `accepts_vivarium_kill` 또는 `evict_callback` 있을 때 `<host>/vivarium/workload`까지만), Adopt = 원래 주인. 모든 종료는 `ended_by`로 기록 | 사용자 지시 "소유권 및 종료 책임 구분" | Nested 워커도 Standalone처럼 축출(하네스는 원인 모를 크래시로 봄) |
+| D65 | 확정 (D44) | 하네스 lease와 정리: `harness.register` → lease + heartbeat. 끊기면 미시작 예약은 해제, 실행 중 워커는 죽이지 않고 `harness_lost`, cgroup이 비거나 사라지면(긍정 증거) 해제. 재등록 시 `state.resync` | 사용자 지시 "하네스 종료·재시작 시 예약량 정리와 상태 복구", v0.1 D7 | 하네스 끊기면 워커 kill (종료 책임 위반), 시간만으로 해제 |
+| D66 | 확정 (D44) | Adopt: 식별(pid, start ticks, boot_id, cgroup 경로·inode, UID) → 트리 → 사용량(cgroup 단독이면 정확, 아니면 PSS 근사 `approximate`, 근사는 U로 안 씀) → 중복 집계 검사 → 관찰 전용 등록 → 매 tick 재검증, 바뀌면 해제 | 사용자 지시 "Adopt 재검증", DD `adopt <pid>` | adopt 즉시 제어, 근사값을 U로 사용(과소 예약) |
+| D67 | 확정 (D44) | 하네스 capability 목록: `tracks_pid`, `provides_delegated_cgroup`, `owns_termination`, `accepts_vivarium_kill`, `evict_callback`, `shared_process_workers`, `restart_policy`, `session_id_env`. 새 하네스는 이 값만 채운다 | PL-1 범용성 | 하네스별 코드 분기 |
+| D68 | 확정 (D44) | 텔레메트리 계층 path = Host → Harness → Session → Worker (→ Build, Docker). 상위 값은 실측 우선, 없으면 `derived`, 모르면 `unavailable` | 사용자 지시 PL-9 | 평면 워커 목록만 |
+| D69 | 제안 | 거절 진단 코드 집합: `cgroup_v1`, `not_delegated`, `foreign_owner`, `not_sole_process`, `threaded_cgroup`, `controller_missing:<c>`, `controller_enable_failed`, `controller_lost`(런타임), `parent_limit_escape`, `accounting_overlap`, `windows_binary`, `no_systemd_user`. CLI 종료 코드 78, RPC `-32015` | PL-7 | 자유 문장 오류만 |
+| D70 | 제안 | DaemonSpawn(fd 전달)은 PID를 추적하지 않는 호출자(SDK, 스크립트, `worker.start`)용으로 유지. `tracks_pid` 하네스에는 쓰지 않음 | D44 개정 뒤에도 바이트 경로 밖 headless 실행에 필요 | 폐기(SDK가 직접 실행할 수단이 없어짐) |
+
+## 조사 근거 요약 (2026-12-09, 원문 `.vivarium-dev/v0.2/research/`)
+
+| ID | 출처 | 설계에 준 영향 |
+|---|---|---|
+| R1 | Provider A (Codex 0.172.0, Claude Code 2.1.339, Gemini CLI 0.45.2 Windows shim, OpenCode v2.3.2) | 4종 모두 L2 가능, 단독 L3 없음. Gemini는 이 호스트에 Linux 설치가 없어 BLOCKED. OpenCode는 `--standalone` 강제(공유 서비스가 cgroup을 벗어남), Codex app-server는 `--no-daemon`, Claude `--bare`는 훅을 끔 → PROVIDER_COMPATIBILITY §4 |
+| R2 | Provider B (Copilot 1.0.123, Aider 0.86.2, Cursor CLI, Qwen Code 0.29.7) | Copilot·Cursor·Qwen L2 가능(문서·소스), Aider는 구조화 출력·세션 ID가 upstream에 없음, 자동 커밋 기본 on → 외부 worktree에서 강제 off. `gh copilot` 확장은 퇴역 |
+| R3 | T3 Code v0.1.13 (`bc0f04da`) | `binaryPath`/`commandPath` 래퍼 지점, provider별 위임 scope + slice 한도, PID 추적, 공유 서버 드라이버, `t3-resource-monitor` 사이드카, 기능 PR 자동 종료 정책 → D44 개정, D54, INTEGRATION §2 |
+| R4 | Orca v1.4.266 (`903c91e`) | 에이전트별 Command override, 자체 scope 없음(→ Standalone + InPlaceExec), Windows 로컬 에이전트는 제어 불가, 이 호스트에 현재 Orca 없음 → INTEGRATION §3, Q2 |
+| L1 | LOCAL 2026-12-09 | `systemd-run --user --scope`는 같은 PID로 명령을 실행 (PID 33949 유지, `app.slice/vivarium-sp0c-33949.scope`) → InPlaceExec Standalone 가능 |
+| L2 | LOCAL 2026-12-09 | 현재 T3 scope: `cgroup.type=domain`, `controllers=cpu memory pids`, `subtree_control` 비어 있음, `Delegate=yes`, 소유자 본인 UID, xattr 보이지 않음 → D63, SP-3(컨트롤러 활성화 실측) |
+
+## 사용자 결정 대기
+
+| ID | 질문 | 권장 |
+|---|---|---|
+| Q1 | macOS(설계 문서 v0.2)를 v0.2 Release Gate에서 빼고 v0.3로 옮길까 (C4) | 옮김. v0.2에서는 Platform 경계 정리만 |
+| Q2 | Orca가 Windows 앱이고 확장 지점이 없을 때 범위 (C9) | WSL 쪽 실행 제어만 L3 후보, GUI는 BLOCKED로 기록 |
+| Q3 | Release Gate provider 범위 | 필수: Claude Code, Gemini CLI, 사용자 정의 CLI + Codex·OpenCode 회귀. 나머지는 검증된 만큼만 표시 |
+| Q4 | 실제 AI CLI 테스트에 쓸 계정과 호출 상한 | provider당 짧은 프롬프트 소수 회, 사용자 지정 |
+
+## v0.1에서 그대로 유효한 결정
+
+D3(INV-6 stdio 방향), D4(외부 worktree 불변), D7(Docker 긍정 증거 해제), D9(체크포인트 필수 축출), D10(Stop 경로 항상 수용), D11(빌드 직렬화), D16·D22(설정 변경은 새 실행부터), D23~D26(이력 결과 분류와 한계), D28(상한 걸린 에이전트 swap 0), D29(A·H 같은 도메인), D30·D30a(설정 신뢰 경계), D31(info/exclude), D32·D32a(shim 오버헤드 측정), D34(accept 오류), D35(원칙). D1(T3 래퍼 경계)과 D2(백엔드 추상화)는 D43~D45·D54로 구체화했다.

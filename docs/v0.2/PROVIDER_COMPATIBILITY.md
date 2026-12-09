@@ -1,0 +1,93 @@
+# Provider 호환성
+
+상태: **조사 완료, 검증 전** (2026-12-09)
+
+이 문서는 두 열을 구분한다.
+
+- **조사상 가능 수준:** 공식 문서·소스·로컬 `--help`로 확인한, 도달할 수 있는 최대 수준
+- **검증된 수준:** 실제 실행 테스트(V-5)를 통과한 수준. 아직 v0.2 검증 전이므로 지금은 비어 있다
+
+검증되지 않은 provider는 README와 CLI에서 정식 지원으로 표시하지 않는다 (P-3, N-15).
+
+근거 원문: `.vivarium-dev/v0.2/research/providers-a.md`, `providers-b.md`. 증거 수준 표기: LOCAL(이 호스트에서 실행), SOURCE(upstream 소스, 커밋 명시), DOCS(공식 문서), UNCONFIRMED.
+
+## 1. 지원 수준 정의
+
+| 수준 | 내용 | 필요한 것 |
+|---|---|---|
+| L1 Generic Runtime | 프로세스 실행, 프로세스 트리 추적, cgroup 격리, 메모리 예약·admission, CPU·메모리 모니터링, 종료·취소, 빌드 게이트 | 실행 파일 하나. provider 협조 불필요 |
+| L2 Provider Integration | provider별 실행 옵션, headless, stdio 또는 PTY, 구조화된 이벤트, 세션 ID 매핑, provider 상태 감지, 지원되는 세션 재개 | provider가 해당 기능을 upstream에서 제공 + adapter |
+| L3 Harness Integration | 하네스 워커 생명주기, 작업·세션 ID 매핑, 대기열 동기화, GUI 모니터링, 하네스 연동 종료·복구, 정책 제어 | 하네스 쪽 연결 ([INTEGRATION.md](INTEGRATION.md)). provider 단독으로는 도달 불가 |
+
+L3는 provider 속성이 아니라 (provider × 하네스) 조합의 속성이다. 조사한 provider CLI 어느 것도 단독으로 L3 표면을 제공하지 않는다.
+
+## 2. 요약
+
+| Provider | 이 호스트 | 최신 (확인일) | 조사상 가능 | 검증된 수준 | Release Gate |
+|---|---|---|---|---|---|
+| OpenAI Codex CLI | 0.172.0 Linux (LOCAL) | 0.175.0 (2026-12-09) | L2 | v0.1 README에서 지원 표시 (Terminal + notify 훅). v0.2 기준으로 재검증 필요 | 회귀 |
+| Anthropic Claude Code | 2.1.339 Linux ELF (LOCAL) | 2.1.340 (2026-12-08) | L2 | 미검증 | **필수** |
+| Google Gemini CLI | **Linux 설치 없음.** Windows npm shim 0.45.2만 보임 (`--version` 6.3 s) | 0.73.0 (2026-12-08) | L2 (Linux 설치 후) | 미검증 · **현재 BLOCKED** | **필수** |
+| OpenCode | v2.3.2 Linux (LOCAL) | v2.5.0 (2026-12-09) | L2 | v0.1 README에서 지원 표시 (Terminal). v0.2 기준으로 재검증 필요 | 회귀 |
+| GitHub Copilot CLI (`@github/copilot`) | Windows shim 1.0.61만 | 1.0.123 (2026-12-08) | L2 | 미검증 · Linux 설치 필요 | 선택 |
+| Aider | 없음 | 0.86.2 (2026-02-12) | L1 + 부분 L2 (구조화 출력·세션 ID 없음, upstream 미지원) | 미검증 | 선택 |
+| Cursor CLI (`cursor-agent`) | 없음 | 설치 스크립트 2026.12.04 | L2 (문서상, `--help` 미확인) | 미검증 | 선택 |
+| Qwen Code | 없음 | 0.29.7 (2026-12-08) | L2 | 미검증 | 선택 |
+| 사용자 정의 CLI | — | — | L1 | 미검증 | **필수** (L1) |
+| `gh copilot` 확장 (구) | 없음 | 2025-10-25 퇴역 (DOCS) | 대상 아님 | — | — |
+
+## 3. Provider별 L2 항목
+
+`S` = 지원, `U` = upstream 미지원, `?` = 문서상 있으나 미확인(UNCONFIRMED), `B` = 이 호스트에서 BLOCKED.
+
+| 항목 | Codex | Claude Code | Gemini | OpenCode | Copilot | Aider | Cursor | Qwen |
+|---|---|---|---|---|---|---|---|---|
+| headless 진입 | `exec` (LOCAL) | `-p` (LOCAL) | `-p` (SOURCE) / B | `run` (LOCAL) | `-p` (DOCS) | `--message --yes-always` (SOURCE) | `-p` (DOCS) | `-p` (SOURCE) |
+| 구조화 출력 | `exec --json` JSONL (LOCAL); app-server JSON-RPC (experimental) | `--output-format json\|stream-json`, `--input-format stream-json` (LOCAL) | `-o json\|stream-json` (SOURCE) | `run --format json` (LOCAL) | `--output-format json` JSONL + 스키마 파일 (LOCAL/DOCS) | U | `json\|stream-json` (DOCS) | `json\|stream-json` (SOURCE) |
+| 세션 ID 얻는 곳 | `thread.started.thread_id` 이벤트 (DOCS) | 출력의 `session_id`, `--session-id` 지정 (LOCAL) | `init` 이벤트, `--session-id` (SOURCE) | 서버 할당, `-s` 지정·생성 (LOCAL) | `--session-id`/`--name` (DOCS) | U (파일 기록만) | `session_id` 이벤트 (DOCS) | `--session-id`, 이벤트 (SOURCE) |
+| headless 재개 | `exec resume <id>\|--last` (LOCAL) | `-p --resume <id>` / `-c` (LOCAL) | `-r` (LOCAL), `-p`와 조합 ? | `run -s <id>` / `-c` (LOCAL) | `-p --resume=<id>` ? | 부분 (`--restore-chat-history`) | `--resume` ? | `--resume <id> -p` (SOURCE) |
+| 턴 종료 신호 (W-5) | JSONL `turn.completed` ?; notify 훅 (v0.1 사용 중) | `Stop` 훅, stream `result` (DOCS) | hooks (SOURCE) | 이벤트 (DOCS) | 이벤트 스키마 (LOCAL) | U | stream 이벤트 ? | 훅 (SOURCE) |
+| 승인 대기 관찰 | app-server `requestApproval` (exec에는 없음) | `PermissionRequest`/`Notification` 훅 (DOCS) | ACP `request_permission` (SOURCE) | API 권한 이벤트 (DOCS) | 훅 (DOCS) | U | ACP ? | `PermissionRequest`/`Notification` 훅 (SOURCE) |
+| 프로토콜 취소 | app-server `turn/interrupt` (DOCS) | SDK interrupt (DOCS) | ACP `cancel` (SOURCE) | API (DOCS) | ? | U | ? | ? |
+| 시그널 처리 | ? | SIGTERM → 143 + SessionEnd 훅 (DOCS) | SIGINT/SIGTERM → AbortController (SOURCE) | SIGINT/SIGTERM → 세션·작업 취소 (SOURCE) | ? | ? | ? | ? |
+
+모든 provider에 대해 SIGTERM 유예 동작은 테스트 전까지 믿지 않는다. Vivarium은 provider와 무관하게 **시그널 → 유예 → `cgroup.kill`** 순서를 강제한다 (ARCHITECTURE §5 `stop_plan`).
+
+## 4. 래핑할 때 주의 (adapter가 처리할 것)
+
+| Provider | 문제 | adapter 처리 |
+|---|---|---|
+| Codex | app-server가 daemon으로 남을 수 있음 | app-server 모드는 `--no-daemon` 고정 (cgroup 밖으로 새지 않게). 기본 L2 경로는 `exec --json` |
+| Claude Code | `--bare`는 훅을 끈다 → 상태 신호가 사라짐. `--bg` 백그라운드 세션 | `--bare` 금지(상태 훅이 필요할 때), `--bg` 금지. 자동 업데이트는 `DISABLE_AUTOUPDATER` 권장 |
+| Gemini CLI | WSL에서 PATH의 `gemini`가 Windows npm shim (`/mnt/c/...`)이라 Linux 프로세스가 아님 → cgroup 제어 불가 | 감지 단계에서 `/mnt/` 아래 실행 파일과 Windows shim을 `unavailable: windows binary`로 표시. Linux 설치 필요 |
+| OpenCode | 공유 백그라운드 서비스에 붙으면 실제 작업이 그 서비스(다른 cgroup)에서 돎 | `--standalone` 강제 (사설 서버가 워크로드 cgroup 안에 생김) |
+| Copilot | 이 호스트는 Windows shim만 | Gemini와 같음 |
+| Aider | 기본값으로 자동 커밋·dirty 커밋을 함 → 외부 worktree에서 사용자 변경을 커밋할 수 있음 | 외부 worktree에서는 `--no-auto-commits --no-dirty-commits`를 강제하고, 사용자가 켜려면 전역 설정에 명시해야 함 |
+| Cursor | `--force`와 편집 의미가 문서마다 다름 | 실측 전까지 L1만 |
+| 공통 | MCP 서버, LSP, 셸 도구 같은 자식 프로세스 | 전부 워크로드 cgroup 안 (L1이 보장). 자식이 `setsid`로 떨어져도 cgroup에서 못 나감 |
+| 공통 | Windows 실행 파일 (`/mnt/c/...`, `.exe`) | Vivarium이 제어할 수 없는 프로세스. 실행은 허용하되 `cgroup_control = unavailable`로 표시하거나, 전역 설정에서 거절 (기본: 거절하고 이유를 알려 줌 — 제어를 조용히 약하게 하지 않음) |
+
+## 5. 사용자 정의 CLI (P-5)
+
+Vivarium이 임의의 CLI에 대해 가정하는 것은 OS 계약뿐이다: 실행 파일 경로, argv, cwd, env, PTY 또는 파이프, 시그널, 종료 코드. 나머지는 선언이 있어야 한다.
+
+- 선언 없음 → L1만 (`generic` adapter, 모든 L2 capability = `unsupported`).
+- PTY 출력 긁기로 상태를 추정하는 것은 v0.1 Terminal 모드의 낮은 신뢰도 신호로만 남긴다 (`source = "pane_heuristic"`로 표시).
+- 사용자가 선언을 더 하고 싶으면 전역 설정의 `[agents.<name>]`에 `adapter = "generic"`과 함께 `mode`, `args`만 둔다. 구조화 이벤트 같은 L2 선언을 사용자 설정으로 여는 기능은 v0.2 범위 밖이다 (근거 없이 L2를 표시할 위험).
+
+## 6. 검증 계획 (V-5)
+
+provider마다 지원 수준별 테스트를 돌리고 이 문서의 "검증된 수준"을 채운다.
+
+| 수준 | 테스트 | 실제 AI 호출 |
+|---|---|---|
+| L1 | 실행, 프로세스 트리 전부 scope 안, admission 대기·통과, `memory.max` 적용, CPU·메모리 측정, stop 뒤 남은 프로세스 0, 빌드 게이트 경유, 데몬 재시작 뒤 소유권 재확인 | 없음 (`--version`, `--help`, 대화형은 시작 직후 종료) |
+| L2 | headless 실행 → 구조화 이벤트 파싱, 세션 ID 매핑, 재개, 취소(프로토콜·시그널), 정상·비정상 종료 코드, stderr 분리 | 있음 (짧은 프롬프트, provider당 상한은 사용자 결정 Q4) |
+| L3 | [INTEGRATION.md](INTEGRATION.md) §검증 | 있음 |
+
+실제 AI CLI 테스트와 합성 테스트는 결과를 따로 적고, 모델 응답 시간은 Vivarium 오버헤드와 분리한다 (V-4): 같은 명령을 Vivarium 없이 / 있이 실행해 시작 지연(프로세스 생성 → 첫 출력 바이트), 종료 지연(stop 요청 → 트리 소멸)만 비교한다.
+
+### 이 호스트의 선행 조건
+
+- Gemini CLI와 Copilot CLI는 **Linux용 설치가 필요하다.** 지금은 Windows shim뿐이라 L1부터 BLOCKED. 설치(npm, 사용자 범위)는 사용자 승인 뒤 한다.
+- Aider, Cursor, Qwen은 설치되어 있지 않다. 선택 범위이므로 설치 여부는 사용자 결정.

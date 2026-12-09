@@ -1,6 +1,7 @@
 //! v0.2 runtime contract: placement, launch, I/O, ownership, reservations,
-//! admission domains and memory pressure (ARCHITECTURE §2–§4, §2.11;
-//! DECISIONS D43–D47, D62, D64–D69, D77).
+//! admission domains, memory pressure, TOCTOU fingerprint and platform
+//! capabilities (ARCHITECTURE §2–§4, §2.11–§2.13;
+//! DECISIONS D43–D47, D62, D64–D69, D77, D80, D81).
 //!
 //! Pure types and pure functions only (Phase 1): nothing in this module is
 //! wired into the daemon yet, and it changes no v0.1 behavior. The admission
@@ -360,6 +361,12 @@ pub enum PlacementDiagnostic {
     /// A domain's usage or limit could not be read; admission is refused
     /// fail-closed for that domain (D77/§2.11).
     DomainMetricsUnavailable,
+    /// The placement environment changed between probe and prepare
+    /// (TOCTOU re-verification, §2.12/D80); carries the changed field.
+    PlacementChanged(FingerprintField),
+    /// A platform capability required for the placement/feature is not
+    /// supported here (§2.13/D81); carries the capability.
+    PlatformCapabilityMissing(PlatformCapability),
 }
 
 impl PlacementDiagnostic {
@@ -383,6 +390,12 @@ impl PlacementDiagnostic {
             PlacementDiagnostic::NoSystemdUser => "no_systemd_user".into(),
             PlacementDiagnostic::HardLimitNotAccepted => "hard_limit_not_accepted".into(),
             PlacementDiagnostic::DomainMetricsUnavailable => "domain_metrics_unavailable".into(),
+            PlacementDiagnostic::PlacementChanged(field) => {
+                format!("placement_changed:{}", field.as_str())
+            }
+            PlacementDiagnostic::PlatformCapabilityMissing(capability) => {
+                format!("platform_capability_missing:{}", capability.as_str())
+            }
         }
     }
 
@@ -403,6 +416,14 @@ impl PlacementDiagnostic {
             "hard_limit_not_accepted" => Self::HardLimitNotAccepted,
             "domain_metrics_unavailable" => Self::DomainMetricsUnavailable,
             _ => {
+                if let Some(field) = code.strip_prefix("placement_changed:") {
+                    return Some(Self::PlacementChanged(FingerprintField::from_name(field)?));
+                }
+                if let Some(capability) = code.strip_prefix("platform_capability_missing:") {
+                    return Some(Self::PlatformCapabilityMissing(
+                        PlatformCapability::from_name(capability)?,
+                    ));
+                }
                 let controller = code.strip_prefix("controller_missing:")?;
                 if controller.is_empty() {
                     return None;
@@ -1334,6 +1355,512 @@ pub fn pressure_status(
     }
 }
 
+/// One field of a [`PlacementFingerprint`] that can change between probe
+/// and prepare (§2.12/D80). Declaration order is the canonical diff order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FingerprintField {
+    /// A cgroup path on the caller-to-root chain changed.
+    Path,
+    /// A cgroup inode on the chain changed (path replaced/recreated).
+    Inode,
+    /// An owner UID on the chain changed.
+    Owner,
+    /// A `cgroup.type` on the chain changed.
+    CgroupType,
+    /// A finite ancestor's `memory.max`/`memory.high` changed.
+    AncestorLimit,
+    /// The host unit's `Delegate`/`DelegateControllers` changed.
+    Delegate,
+    /// The host unit's `OOMPolicy` changed.
+    OomPolicy,
+    /// The host cgroup's `cgroup.controllers` changed.
+    Controllers,
+    /// The caller stopped being (or became) the sole process.
+    SoleProcess,
+}
+
+impl FingerprintField {
+    /// Every field, in canonical diff order.
+    pub const ALL: [FingerprintField; 9] = [
+        FingerprintField::Path,
+        FingerprintField::Inode,
+        FingerprintField::Owner,
+        FingerprintField::CgroupType,
+        FingerprintField::AncestorLimit,
+        FingerprintField::Delegate,
+        FingerprintField::OomPolicy,
+        FingerprintField::Controllers,
+        FingerprintField::SoleProcess,
+    ];
+
+    /// Stable snake_case name (the `placement_changed:<field>` suffix).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FingerprintField::Path => "path",
+            FingerprintField::Inode => "inode",
+            FingerprintField::Owner => "owner",
+            FingerprintField::CgroupType => "cgroup_type",
+            FingerprintField::AncestorLimit => "ancestor_limit",
+            FingerprintField::Delegate => "delegate",
+            FingerprintField::OomPolicy => "oom_policy",
+            FingerprintField::Controllers => "controllers",
+            FingerprintField::SoleProcess => "sole_process",
+        }
+    }
+
+    /// Parse a stable name back (inverse of [`Self::as_str`]).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|field| field.as_str() == name)
+    }
+}
+
+impl fmt::Display for FingerprintField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One node of the caller-to-root cgroup chain in a fingerprint (§2.12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FingerprintNode {
+    /// cgroup path relative to the cgroup root.
+    pub path: String,
+    /// cgroup directory inode.
+    pub inode: u64,
+    /// Owning UID of the cgroup directory.
+    pub owner_uid: u32,
+    /// `cgroup.type` contents (e.g. `domain`, `threaded`).
+    pub cgroup_type: String,
+}
+
+/// Finite-limit ancestor limits recorded in a fingerprint (§2.12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AncestorLimit {
+    /// cgroup path of the ancestor.
+    pub path: String,
+    /// Its `memory.max` reading.
+    pub memory_max: LimitReading,
+    /// Its `memory.high` reading.
+    pub memory_high: LimitReading,
+}
+
+/// Host-unit delegation state recorded in a fingerprint (§2.12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegateState {
+    /// Host unit `Delegate` property.
+    pub delegated: bool,
+    /// Host unit `DelegateControllers` list.
+    pub controllers: Vec<String>,
+}
+
+/// Probe-time snapshot of everything placement depends on (§2.12/D80):
+/// the caller-to-root chain (path, inode, owner UID, `cgroup.type`),
+/// finite ancestors' `memory.max`/`memory.high`, the host unit's
+/// `Delegate`/`DelegateControllers`/`OOMPolicy`, the host's
+/// `cgroup.controllers`, and whether the caller is the sole process.
+/// `prepare` re-reads the environment and diffs against this fingerprint;
+/// any difference refuses execution with `placement_changed:<field>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlacementFingerprint {
+    /// Chain nodes from the caller's cgroup up to the root.
+    pub nodes: Vec<FingerprintNode>,
+    /// Ancestors carrying a finite limit, with their readings.
+    pub ancestor_limits: Vec<AncestorLimit>,
+    /// Host unit delegation state.
+    pub delegate: DelegateState,
+    /// Host unit `OOMPolicy` (e.g. `stop`, `continue`).
+    pub oom_policy: String,
+    /// Host cgroup's `cgroup.controllers`.
+    pub host_controllers: Vec<String>,
+    /// Whether the caller was the only process in its cgroup.
+    pub sole_process: bool,
+}
+
+/// Canonical key for a limit reading in fingerprint comparison: reason
+/// text of an unavailable reading does not by itself count as a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitKey {
+    Finite(u64),
+    Unlimited,
+    Unavailable,
+}
+
+fn limit_key(reading: &LimitReading) -> LimitKey {
+    match reading {
+        LimitReading::Finite(bytes) => LimitKey::Finite(*bytes),
+        LimitReading::Unlimited => LimitKey::Unlimited,
+        LimitReading::Unavailable { .. } => LimitKey::Unavailable,
+    }
+}
+
+fn sorted_unique(mut values: Vec<String>) -> Vec<String> {
+    values.sort();
+    values.dedup();
+    values
+}
+
+impl PlacementFingerprint {
+    /// Fields that differ from `other`, in canonical
+    /// [`FingerprintField::ALL`] order. Empty means identical.
+    ///
+    /// Controller lists compare as sets (order is not significant);
+    /// unavailable-limit reasons are ignored (see `limit_key`).
+    pub fn diff(&self, other: &PlacementFingerprint) -> Vec<FingerprintField> {
+        let mut changed = Vec::new();
+        let paths_differ = self.nodes.len() != other.nodes.len()
+            || self
+                .nodes
+                .iter()
+                .zip(&other.nodes)
+                .any(|(a, b)| a.path != b.path);
+        if paths_differ {
+            changed.push(FingerprintField::Path);
+        }
+        let inodes_differ = self.nodes.len() != other.nodes.len()
+            || self
+                .nodes
+                .iter()
+                .zip(&other.nodes)
+                .any(|(a, b)| a.inode != b.inode);
+        if inodes_differ {
+            changed.push(FingerprintField::Inode);
+        }
+        let owners_differ = self.nodes.len() != other.nodes.len()
+            || self
+                .nodes
+                .iter()
+                .zip(&other.nodes)
+                .any(|(a, b)| a.owner_uid != b.owner_uid);
+        if owners_differ {
+            changed.push(FingerprintField::Owner);
+        }
+        let types_differ = self.nodes.len() != other.nodes.len()
+            || self
+                .nodes
+                .iter()
+                .zip(&other.nodes)
+                .any(|(a, b)| a.cgroup_type != b.cgroup_type);
+        if types_differ {
+            changed.push(FingerprintField::CgroupType);
+        }
+        let limits_differ = self.ancestor_limits.len() != other.ancestor_limits.len()
+            || self
+                .ancestor_limits
+                .iter()
+                .zip(&other.ancestor_limits)
+                .any(|(a, b)| {
+                    a.path != b.path
+                        || limit_key(&a.memory_max) != limit_key(&b.memory_max)
+                        || limit_key(&a.memory_high) != limit_key(&b.memory_high)
+                });
+        if limits_differ {
+            changed.push(FingerprintField::AncestorLimit);
+        }
+        if self.delegate.delegated != other.delegate.delegated
+            || sorted_unique(self.delegate.controllers.clone())
+                != sorted_unique(other.delegate.controllers.clone())
+        {
+            changed.push(FingerprintField::Delegate);
+        }
+        if self.oom_policy != other.oom_policy {
+            changed.push(FingerprintField::OomPolicy);
+        }
+        if sorted_unique(self.host_controllers.clone())
+            != sorted_unique(other.host_controllers.clone())
+        {
+            changed.push(FingerprintField::Controllers);
+        }
+        if self.sole_process != other.sole_process {
+            changed.push(FingerprintField::SoleProcess);
+        }
+        changed
+    }
+
+    /// True when any field differs from `other`.
+    pub fn is_changed(&self, other: &PlacementFingerprint) -> bool {
+        !self.diff(other).is_empty()
+    }
+
+    /// One `placement_changed:<field>` diagnostic per differing field,
+    /// in canonical order (§2.12 prepare refusal).
+    pub fn changed_diagnostics(&self, other: &PlacementFingerprint) -> Vec<PlacementDiagnostic> {
+        self.diff(other)
+            .into_iter()
+            .map(PlacementDiagnostic::PlacementChanged)
+            .collect()
+    }
+}
+
+/// One platform capability of the Platform Backend (§2.13/D81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformCapability {
+    /// Kernel-enforced `memory.max` hard limit.
+    HardMemoryLimit,
+    /// `memory.high` soft/throttle limit.
+    SoftMemoryLimit,
+    /// `memory.reclaim`.
+    MemoryReclaim,
+    /// `cpu.max` / `cpu.weight` enforcement.
+    CpuLimit,
+    /// cgroup freeze.
+    Freeze,
+    /// Killing a whole workload process tree (`cgroup.kill`).
+    KillTree,
+    /// Per-domain pressure readings (`memory.pressure`, events).
+    DomainPressure,
+    /// Host-wide pressure readings (host PSI).
+    HostPressure,
+    /// Creating sub-cgroups inside a delegated host cgroup (Nested).
+    DelegatedNesting,
+    /// Process start identity (pid + start ticks + boot id).
+    ProcessStartIdentity,
+    /// Exit notification (pidfd / exit status).
+    ExitNotification,
+}
+
+impl PlatformCapability {
+    /// Every platform capability, in §2.13 order.
+    pub const ALL: [PlatformCapability; 11] = [
+        PlatformCapability::HardMemoryLimit,
+        PlatformCapability::SoftMemoryLimit,
+        PlatformCapability::MemoryReclaim,
+        PlatformCapability::CpuLimit,
+        PlatformCapability::Freeze,
+        PlatformCapability::KillTree,
+        PlatformCapability::DomainPressure,
+        PlatformCapability::HostPressure,
+        PlatformCapability::DelegatedNesting,
+        PlatformCapability::ProcessStartIdentity,
+        PlatformCapability::ExitNotification,
+    ];
+
+    /// Stable snake_case name (the `platform_capability_missing:<cap>` suffix).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlatformCapability::HardMemoryLimit => "hard_memory_limit",
+            PlatformCapability::SoftMemoryLimit => "soft_memory_limit",
+            PlatformCapability::MemoryReclaim => "memory_reclaim",
+            PlatformCapability::CpuLimit => "cpu_limit",
+            PlatformCapability::Freeze => "freeze",
+            PlatformCapability::KillTree => "kill_tree",
+            PlatformCapability::DomainPressure => "domain_pressure",
+            PlatformCapability::HostPressure => "host_pressure",
+            PlatformCapability::DelegatedNesting => "delegated_nesting",
+            PlatformCapability::ProcessStartIdentity => "process_start_identity",
+            PlatformCapability::ExitNotification => "exit_notification",
+        }
+    }
+
+    /// Parse a stable name back (inverse of [`Self::as_str`]).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|cap| cap.as_str() == name)
+    }
+}
+
+impl fmt::Display for PlatformCapability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Support status of one platform capability (§2.13): a platform may report
+/// a feature unsupported (absent by design) or unavailable (present in
+/// principle, not obtainable here now) — both refuse dependent features.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum CapabilityStatus {
+    /// The capability works on this platform.
+    Supported,
+    /// The platform does not have this capability.
+    Unsupported,
+    /// The capability could not be obtained here, with the reason.
+    Unavailable {
+        /// Why the capability is unavailable.
+        reason: String,
+    },
+}
+
+impl CapabilityStatus {
+    /// True only for [`CapabilityStatus::Supported`].
+    pub fn is_supported(&self) -> bool {
+        matches!(self, CapabilityStatus::Supported)
+    }
+
+    /// The reason, for unavailable capabilities.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            CapabilityStatus::Unavailable { reason } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+/// Platform capability report of one backend (§2.13). Capabilities with no
+/// entry are treated as unavailable ("not reported"), never as supported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformCapabilities {
+    items: std::collections::BTreeMap<PlatformCapability, CapabilityStatus>,
+}
+
+impl PlatformCapabilities {
+    /// An empty report (everything missing).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the status of one capability.
+    pub fn insert(&mut self, capability: PlatformCapability, status: CapabilityStatus) {
+        self.items.insert(capability, status);
+    }
+
+    /// Builder-style claim.
+    pub fn with(mut self, capability: PlatformCapability, status: CapabilityStatus) -> Self {
+        self.insert(capability, status);
+        self
+    }
+
+    /// Recorded status, if the backend reported one.
+    pub fn get(&self, capability: PlatformCapability) -> Option<&CapabilityStatus> {
+        self.items.get(&capability)
+    }
+
+    /// Effective status: unreported capabilities are
+    /// `Unavailable { reason: "not reported by platform backend" }`.
+    pub fn status(&self, capability: PlatformCapability) -> CapabilityStatus {
+        self.items
+            .get(&capability)
+            .cloned()
+            .unwrap_or_else(|| CapabilityStatus::Unavailable {
+                reason: "not reported by platform backend".to_string(),
+            })
+    }
+
+    /// True when the capability is reported supported.
+    pub fn is_supported(&self, capability: PlatformCapability) -> bool {
+        self.status(capability).is_supported()
+    }
+}
+
+/// A platform-dependent feature whose capability requirements
+/// [`required_capabilities`] computes (§2.13). Checking a feature gates
+/// attempting it: a missing capability refuses the feature (for placement
+/// prerequisites, the launch itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformFeature {
+    /// Enforce a kernel `memory.max` hard limit on the workload leaf.
+    HardLimit,
+    /// Throttle with `memory.high`.
+    SoftLimit,
+    /// Reclaim memory (`memory.reclaim`, §2.11 step 3).
+    Reclaim,
+    /// Enforce CPU limits (`cpu.max`/`cpu.weight`).
+    CpuLimit,
+    /// Freeze (build children only, v0.1 rule).
+    Freeze,
+    /// Terminate the workload tree (`cgroup.kill`).
+    KillTree,
+    /// Pressure-driven response (§2.11 steps 1–7 data).
+    PressureResponse,
+    /// Process identity for ownership proof (D47).
+    ProcessIdentity,
+    /// Exit notification for completion tracking.
+    ExitNotification,
+}
+
+impl PlatformFeature {
+    /// Stable snake_case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlatformFeature::HardLimit => "hard_limit",
+            PlatformFeature::SoftLimit => "soft_limit",
+            PlatformFeature::Reclaim => "reclaim",
+            PlatformFeature::CpuLimit => "cpu_limit",
+            PlatformFeature::Freeze => "freeze",
+            PlatformFeature::KillTree => "kill_tree",
+            PlatformFeature::PressureResponse => "pressure_response",
+            PlatformFeature::ProcessIdentity => "process_identity",
+            PlatformFeature::ExitNotification => "exit_notification",
+        }
+    }
+}
+
+/// Platform capabilities a placement needs before anything else:
+/// Standalone/Adopt need process identity and exit tracking for ownership
+/// and completion; Nested additionally needs delegated nesting and the
+/// §2.11 pressure readings that its policy is built on.
+fn placement_base_capabilities(placement: Placement) -> Vec<PlatformCapability> {
+    match placement {
+        Placement::Standalone | Placement::Adopt => vec![
+            PlatformCapability::ProcessStartIdentity,
+            PlatformCapability::ExitNotification,
+        ],
+        Placement::Nested => vec![
+            PlatformCapability::DelegatedNesting,
+            PlatformCapability::ProcessStartIdentity,
+            PlatformCapability::DomainPressure,
+            PlatformCapability::HostPressure,
+        ],
+    }
+}
+
+/// Pure requirement table (§2.13): placement base capabilities plus the
+/// feature's own, deduplicated, base first. Mechanical union — it does not
+/// judge whether the placement/feature combination itself is legal
+/// ([`validate_combination`] does that). Examples from §2.13: Standalone
+/// hard-limit enforcement requires `hard_memory_limit`; Nested requires
+/// `delegated_nesting` for every feature.
+pub fn required_capabilities(
+    placement: Placement,
+    feature: PlatformFeature,
+) -> Vec<PlatformCapability> {
+    let mut required = placement_base_capabilities(placement);
+    let feature_caps: &[PlatformCapability] = match feature {
+        PlatformFeature::HardLimit => &[PlatformCapability::HardMemoryLimit],
+        PlatformFeature::SoftLimit => &[PlatformCapability::SoftMemoryLimit],
+        PlatformFeature::Reclaim => &[PlatformCapability::MemoryReclaim],
+        PlatformFeature::CpuLimit => &[PlatformCapability::CpuLimit],
+        PlatformFeature::Freeze => &[PlatformCapability::Freeze],
+        PlatformFeature::KillTree => &[PlatformCapability::KillTree],
+        PlatformFeature::PressureResponse => &[
+            PlatformCapability::DomainPressure,
+            PlatformCapability::HostPressure,
+        ],
+        PlatformFeature::ProcessIdentity => &[PlatformCapability::ProcessStartIdentity],
+        PlatformFeature::ExitNotification => &[PlatformCapability::ExitNotification],
+    };
+    for capability in feature_caps {
+        if !required.contains(capability) {
+            required.push(*capability);
+        }
+    }
+    required
+}
+
+/// Gate a placement/feature on a platform capability report: `Ok` when
+/// every required capability is supported, else one
+/// `platform_capability_missing:<cap>` diagnostic per missing capability
+/// (unsupported, unavailable, and unreported all count as missing), in
+/// [`required_capabilities`] order.
+pub fn check_platform_capabilities(
+    capabilities: &PlatformCapabilities,
+    placement: Placement,
+    feature: PlatformFeature,
+) -> Result<(), Vec<PlacementDiagnostic>> {
+    let missing: Vec<PlacementDiagnostic> = required_capabilities(placement, feature)
+        .into_iter()
+        .filter(|capability| !capabilities.is_supported(*capability))
+        .map(PlacementDiagnostic::PlatformCapabilityMissing)
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1415,6 +1942,10 @@ mod tests {
             PlacementDiagnostic::NoSystemdUser,
             PlacementDiagnostic::HardLimitNotAccepted,
             PlacementDiagnostic::DomainMetricsUnavailable,
+            PlacementDiagnostic::PlacementChanged(FingerprintField::Inode),
+            PlacementDiagnostic::PlacementChanged(FingerprintField::SoleProcess),
+            PlacementDiagnostic::PlatformCapabilityMissing(PlatformCapability::HardMemoryLimit),
+            PlacementDiagnostic::PlatformCapabilityMissing(PlatformCapability::DelegatedNesting),
         ]
     }
 
@@ -1436,6 +1967,10 @@ mod tests {
             "no_systemd_user",
             "hard_limit_not_accepted",
             "domain_metrics_unavailable",
+            "placement_changed:inode",
+            "placement_changed:sole_process",
+            "platform_capability_missing:hard_memory_limit",
+            "platform_capability_missing:delegated_nesting",
         ];
         for (diag, code) in all_diagnostics().into_iter().zip(expected) {
             assert_eq!(diag.code(), code);
@@ -2096,5 +2631,462 @@ mod tests {
         let status = pressure_status(&unknown, PressureContext::default());
         assert_eq!(status.level, PressureLevel::Unknown);
         assert!(!status.allows_new_admission());
+    }
+
+    // ---- placement fingerprint (§2.12/D80) --------------------------------
+
+    fn fingerprint() -> PlacementFingerprint {
+        PlacementFingerprint {
+            nodes: vec![
+                FingerprintNode {
+                    path: "user.slice/session.scope".into(),
+                    inode: 10,
+                    owner_uid: 1000,
+                    cgroup_type: "domain".into(),
+                },
+                FingerprintNode {
+                    path: "user.slice".into(),
+                    inode: 9,
+                    owner_uid: 1000,
+                    cgroup_type: "domain".into(),
+                },
+                FingerprintNode {
+                    path: "".into(),
+                    inode: 1,
+                    owner_uid: 0,
+                    cgroup_type: "domain".into(),
+                },
+            ],
+            ancestor_limits: vec![AncestorLimit {
+                path: "user.slice".into(),
+                memory_max: LimitReading::Finite(300_000_000),
+                memory_high: LimitReading::Finite(200_000_000),
+            }],
+            delegate: DelegateState {
+                delegated: true,
+                controllers: vec!["cpu".into(), "memory".into(), "pids".into()],
+            },
+            oom_policy: "stop".into(),
+            host_controllers: vec!["cpu".into(), "memory".into(), "pids".into()],
+            sole_process: true,
+        }
+    }
+
+    #[test]
+    fn fingerprint_identical_and_field_names_round_trip() {
+        let base = fingerprint();
+        assert_eq!(base.diff(&base.clone()), Vec::<FingerprintField>::new());
+        assert!(!base.is_changed(&base.clone()));
+        assert_eq!(base.changed_diagnostics(&base.clone()), vec![]);
+        for field in FingerprintField::ALL {
+            assert_eq!(FingerprintField::from_name(field.as_str()), Some(field));
+        }
+        assert_eq!(FingerprintField::from_name("bogus"), None);
+        let expected = [
+            "path",
+            "inode",
+            "owner",
+            "cgroup_type",
+            "ancestor_limit",
+            "delegate",
+            "oom_policy",
+            "controllers",
+            "sole_process",
+        ];
+        assert_eq!(FingerprintField::ALL.len(), 9);
+        for (field, name) in FingerprintField::ALL.into_iter().zip(expected) {
+            assert_eq!(field.as_str(), name);
+        }
+        // Unknown suffixes in placement_changed codes parse to None.
+        assert_eq!(
+            PlacementDiagnostic::from_code("placement_changed:bogus"),
+            None
+        );
+        assert_eq!(PlacementDiagnostic::from_code("placement_changed:"), None);
+    }
+
+    #[test]
+    fn fingerprint_diff_detects_each_field() {
+        use FingerprintField as F;
+        let base = fingerprint();
+        let mut cases: Vec<(PlacementFingerprint, Vec<FingerprintField>)> = Vec::new();
+
+        let mut x = fingerprint();
+        x.nodes[1].path = "other.slice".into();
+        cases.push((x, vec![F::Path]));
+
+        let mut x = fingerprint();
+        x.nodes[0].inode += 1;
+        cases.push((x, vec![F::Inode]));
+
+        let mut x = fingerprint();
+        x.nodes[2].owner_uid = 1000;
+        cases.push((x, vec![F::Owner]));
+
+        let mut x = fingerprint();
+        x.nodes[0].cgroup_type = "threaded".into();
+        cases.push((x, vec![F::CgroupType]));
+
+        let mut x = fingerprint();
+        x.ancestor_limits[0].memory_max = LimitReading::Finite(200_000_000);
+        cases.push((x, vec![F::AncestorLimit]));
+
+        let mut x = fingerprint();
+        x.ancestor_limits[0].memory_high = LimitReading::Unlimited;
+        cases.push((x, vec![F::AncestorLimit]));
+
+        let mut x = fingerprint();
+        x.delegate.delegated = false;
+        cases.push((x, vec![F::Delegate]));
+
+        let mut x = fingerprint();
+        x.delegate.controllers.retain(|c| c != "pids");
+        cases.push((x, vec![F::Delegate]));
+
+        let mut x = fingerprint();
+        x.oom_policy = "continue".into();
+        cases.push((x, vec![F::OomPolicy]));
+
+        let mut x = fingerprint();
+        x.host_controllers.retain(|c| c != "cpu");
+        cases.push((x, vec![F::Controllers]));
+
+        let mut x = fingerprint();
+        x.sole_process = false;
+        cases.push((x, vec![F::SoleProcess]));
+
+        // A longer chain differs in every per-node field at once.
+        let mut x = fingerprint();
+        x.nodes.push(FingerprintNode {
+            path: "extra".into(),
+            inode: 5,
+            owner_uid: 1000,
+            cgroup_type: "domain".into(),
+        });
+        cases.push((x, vec![F::Path, F::Inode, F::Owner, F::CgroupType]));
+
+        for (other, want) in cases {
+            assert_eq!(base.diff(&other), want);
+            assert!(base.is_changed(&other));
+        }
+    }
+
+    #[test]
+    fn fingerprint_diff_ignores_non_significant_differences() {
+        let base = fingerprint();
+        // Controller list order is not significant.
+        let mut reordered = fingerprint();
+        reordered.host_controllers.reverse();
+        reordered.delegate.controllers.reverse();
+        assert_eq!(base.diff(&reordered), vec![]);
+        // Unavailable-limit reason text alone is not a change.
+        let mut a = fingerprint();
+        a.ancestor_limits[0].memory_max = LimitReading::Unavailable {
+            reason: "permission denied".into(),
+        };
+        let mut b = a.clone();
+        b.ancestor_limits[0].memory_max = LimitReading::Unavailable {
+            reason: "file missing".into(),
+        };
+        assert_eq!(a.diff(&b), vec![]);
+        // ...but finite -> unavailable is.
+        let mut c = a.clone();
+        c.ancestor_limits[0].memory_max = LimitReading::Finite(1);
+        assert_eq!(a.diff(&c), vec![FingerprintField::AncestorLimit]);
+    }
+
+    #[test]
+    fn fingerprint_diff_order_and_diagnostics() {
+        use FingerprintField as F;
+        let base = fingerprint();
+        let mut x = fingerprint();
+        x.sole_process = false;
+        x.oom_policy = "continue".into();
+        x.nodes[0].inode += 1;
+        x.host_controllers.clear();
+        // Canonical order regardless of mutation order.
+        assert_eq!(
+            base.diff(&x),
+            vec![F::Inode, F::OomPolicy, F::Controllers, F::SoleProcess]
+        );
+        let codes: Vec<String> = base
+            .changed_diagnostics(&x)
+            .iter()
+            .map(PlacementDiagnostic::code)
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                "placement_changed:inode",
+                "placement_changed:oom_policy",
+                "placement_changed:controllers",
+                "placement_changed:sole_process",
+            ]
+        );
+        for diag in base.changed_diagnostics(&x) {
+            assert_eq!(diag.cli_exit_code(), 78);
+            assert_eq!(diag.rpc_error_code(), RpcErrorCode::PlacementRefused);
+        }
+    }
+
+    // ---- platform capabilities (§2.13/D81) ---------------------------------
+
+    #[test]
+    fn platform_capability_names_round_trip() {
+        assert_eq!(PlatformCapability::ALL.len(), 11);
+        let expected = [
+            "hard_memory_limit",
+            "soft_memory_limit",
+            "memory_reclaim",
+            "cpu_limit",
+            "freeze",
+            "kill_tree",
+            "domain_pressure",
+            "host_pressure",
+            "delegated_nesting",
+            "process_start_identity",
+            "exit_notification",
+        ];
+        for (cap, name) in PlatformCapability::ALL.into_iter().zip(expected) {
+            assert_eq!(cap.as_str(), name);
+            assert_eq!(PlatformCapability::from_name(name), Some(cap));
+        }
+        assert_eq!(PlatformCapability::from_name("bogus"), None);
+        assert_eq!(
+            PlacementDiagnostic::from_code("platform_capability_missing:bogus"),
+            None
+        );
+        let caps = PlatformCapabilities::new();
+        assert_eq!(caps.get(PlatformCapability::Freeze), None);
+        assert_eq!(
+            caps.status(PlatformCapability::Freeze),
+            CapabilityStatus::Unavailable {
+                reason: "not reported by platform backend".into()
+            }
+        );
+        assert!(!caps.is_supported(PlatformCapability::Freeze));
+    }
+
+    #[test]
+    fn required_capabilities_table() {
+        use PlatformCapability as C;
+        let cases: Vec<(Placement, PlatformFeature, Vec<C>)> = vec![
+            (
+                Placement::Standalone,
+                PlatformFeature::HardLimit,
+                vec![
+                    C::ProcessStartIdentity,
+                    C::ExitNotification,
+                    C::HardMemoryLimit,
+                ],
+            ),
+            (
+                Placement::Standalone,
+                PlatformFeature::SoftLimit,
+                vec![
+                    C::ProcessStartIdentity,
+                    C::ExitNotification,
+                    C::SoftMemoryLimit,
+                ],
+            ),
+            (
+                Placement::Standalone,
+                PlatformFeature::PressureResponse,
+                vec![
+                    C::ProcessStartIdentity,
+                    C::ExitNotification,
+                    C::DomainPressure,
+                    C::HostPressure,
+                ],
+            ),
+            (
+                Placement::Nested,
+                PlatformFeature::HardLimit,
+                vec![
+                    C::DelegatedNesting,
+                    C::ProcessStartIdentity,
+                    C::DomainPressure,
+                    C::HostPressure,
+                    C::HardMemoryLimit,
+                ],
+            ),
+            (
+                Placement::Nested,
+                PlatformFeature::SoftLimit,
+                vec![
+                    C::DelegatedNesting,
+                    C::ProcessStartIdentity,
+                    C::DomainPressure,
+                    C::HostPressure,
+                    C::SoftMemoryLimit,
+                ],
+            ),
+            // Nested pressure is base: the feature adds nothing new.
+            (
+                Placement::Nested,
+                PlatformFeature::PressureResponse,
+                vec![
+                    C::DelegatedNesting,
+                    C::ProcessStartIdentity,
+                    C::DomainPressure,
+                    C::HostPressure,
+                ],
+            ),
+            (
+                Placement::Nested,
+                PlatformFeature::Freeze,
+                vec![
+                    C::DelegatedNesting,
+                    C::ProcessStartIdentity,
+                    C::DomainPressure,
+                    C::HostPressure,
+                    C::Freeze,
+                ],
+            ),
+            (
+                Placement::Adopt,
+                PlatformFeature::ProcessIdentity,
+                vec![C::ProcessStartIdentity, C::ExitNotification],
+            ),
+            (
+                Placement::Adopt,
+                PlatformFeature::Reclaim,
+                vec![
+                    C::ProcessStartIdentity,
+                    C::ExitNotification,
+                    C::MemoryReclaim,
+                ],
+            ),
+            (
+                Placement::Adopt,
+                PlatformFeature::KillTree,
+                vec![C::ProcessStartIdentity, C::ExitNotification, C::KillTree],
+            ),
+        ];
+        for (placement, feature, want) in cases {
+            assert_eq!(
+                required_capabilities(placement, feature),
+                want,
+                "{placement} {feature:?}"
+            );
+        }
+        // §2.13 examples spelled out.
+        assert!(
+            required_capabilities(Placement::Standalone, PlatformFeature::HardLimit)
+                .contains(&C::HardMemoryLimit)
+        );
+        for feature in [
+            PlatformFeature::HardLimit,
+            PlatformFeature::SoftLimit,
+            PlatformFeature::KillTree,
+        ] {
+            assert!(
+                required_capabilities(Placement::Nested, feature).contains(&C::DelegatedNesting),
+                "{feature:?}"
+            );
+            assert!(
+                !required_capabilities(Placement::Adopt, feature).contains(&C::DelegatedNesting),
+                "{feature:?}"
+            );
+        }
+    }
+
+    fn capabilities_all_supported() -> PlatformCapabilities {
+        let mut caps = PlatformCapabilities::new();
+        for cap in PlatformCapability::ALL {
+            caps.insert(cap, CapabilityStatus::Supported);
+        }
+        caps
+    }
+
+    #[test]
+    fn check_platform_capabilities_gates_on_supported() {
+        use PlatformCapability as C;
+        // Everything supported: every placement/feature passes.
+        let all = capabilities_all_supported();
+        for placement in [Placement::Standalone, Placement::Nested, Placement::Adopt] {
+            for feature in [
+                PlatformFeature::HardLimit,
+                PlatformFeature::SoftLimit,
+                PlatformFeature::Reclaim,
+                PlatformFeature::CpuLimit,
+                PlatformFeature::Freeze,
+                PlatformFeature::KillTree,
+                PlatformFeature::PressureResponse,
+                PlatformFeature::ProcessIdentity,
+                PlatformFeature::ExitNotification,
+            ] {
+                assert_eq!(
+                    check_platform_capabilities(&all, placement, feature),
+                    Ok(()),
+                    "{placement} {feature:?}"
+                );
+            }
+        }
+
+        // macOS-like: hard limit unsupported fails Standalone hard-limit
+        // enforcement with exactly that diagnostic.
+        let mut macos = capabilities_all_supported();
+        macos.insert(C::HardMemoryLimit, CapabilityStatus::Unsupported);
+        let err =
+            check_platform_capabilities(&macos, Placement::Standalone, PlatformFeature::HardLimit)
+                .unwrap_err();
+        assert_eq!(
+            err,
+            vec![PlacementDiagnostic::PlatformCapabilityMissing(
+                C::HardMemoryLimit
+            )]
+        );
+        assert_eq!(
+            err[0].code(),
+            "platform_capability_missing:hard_memory_limit"
+        );
+        // ...but soft limits still pass there.
+        assert_eq!(
+            check_platform_capabilities(&macos, Placement::Standalone, PlatformFeature::SoftLimit),
+            Ok(())
+        );
+
+        // Unavailable (with reason) and unreported both count as missing,
+        // in required-capability order.
+        let partial = PlatformCapabilities::new()
+            .with(C::ProcessStartIdentity, CapabilityStatus::Supported)
+            .with(C::ExitNotification, CapabilityStatus::Supported)
+            .with(
+                C::DelegatedNesting,
+                CapabilityStatus::Unavailable {
+                    reason: "no delegate property".into(),
+                },
+            );
+        let err = check_platform_capabilities(&partial, Placement::Nested, PlatformFeature::Freeze)
+            .unwrap_err();
+        let codes: Vec<String> = err.iter().map(PlacementDiagnostic::code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                "platform_capability_missing:delegated_nesting",
+                "platform_capability_missing:domain_pressure",
+                "platform_capability_missing:host_pressure",
+                "platform_capability_missing:freeze",
+            ]
+        );
+        for diag in &err {
+            assert_eq!(diag.cli_exit_code(), 78);
+            assert_eq!(diag.rpc_error_code(), RpcErrorCode::PlacementRefused);
+        }
+        // Empty report: base capabilities for Adopt are missing too.
+        let err = check_platform_capabilities(
+            &PlatformCapabilities::new(),
+            Placement::Adopt,
+            PlatformFeature::ProcessIdentity,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            vec![
+                PlacementDiagnostic::PlatformCapabilityMissing(C::ProcessStartIdentity),
+                PlacementDiagnostic::PlatformCapabilityMissing(C::ExitNotification),
+            ]
+        );
     }
 }

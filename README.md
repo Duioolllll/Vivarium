@@ -106,7 +106,7 @@ $$
 A-H-\sum_{i=1}^{n}\max(0,R_i-U_i)\geq R_{\mathrm{new}}
 $$
 
-`A` and `H` always come from the same domain. Vivarium evaluates every domain `d` in `D`: the host and each of `vivarium.slice` and its ancestors that has a finite `memory.max` or `memory.high`. The tightest domain sets the effective budget:
+$`A`$ and $`H`$ always come from the same domain. Vivarium evaluates every domain $`d \in D`$: the host and each of `vivarium.slice` and its ancestors that has a finite `memory.max` or `memory.high`. The tightest domain sets the effective budget:
 
 $$
 B_{\mathrm{eff}}=\min_{d\in D}(A_d-H_d)
@@ -117,17 +117,17 @@ B_{\mathrm{eff}}-\sum_{i=1}^{n}\max(0,R_i-U_i)
 \geq R_{\mathrm{new}}
 $$
 
-This is the first inequality with `A` and `H` taken from the binding domain.
+This is the first inequality with $`A`$ and $`H`$ taken from the binding domain.
 
 | | Meaning | Source |
 |---|---|---|
-| `A_d` | memory available now in domain `d` | Host: `MemAvailable`. Cgroup: the lower finite value of `memory.max` and `memory.high`, minus that cgroup's `memory.current`. |
-| `H_d` | headroom kept free for you in domain `d` | 15% of the domain's total by default: `MemTotal` for the host, the lower finite value of `memory.max` and `memory.high` for a cgroup. Optional dynamic headroom uses `max(headroom_min_mb in bytes, headroom × total) + pressure_beta × total × P`, where `P` is memory PSI `some avg10` divided by 100 and clamped to 0–1. |
-| `R_i` | reservation for a starting or running agent, build, or Docker container | Agent and build history supplies the estimate. A lingering build reserves its measured usage when available. Docker uses the configured container estimate. |
-| `U_i` | memory already in use by reservation *i* | Zero for starting agents, `memory.current` for delegated agents and builds, and `docker stats` for containers. Missing usage counts as zero. |
-| `R_new` | reservation for a new agent or build | By default, p90 of past runs or 1.5GB without history. The optional estimate settings select a quantile, multiply it by `estimate_gamma`, and apply the floor `estimate_min_mb`. The configured fallback takes the quantile's place when history is empty. |
+| $`A_d`$ | memory available now in domain $`d`$ | Host: `MemAvailable`. Cgroup: the lower finite value of `memory.max` and `memory.high`, minus that cgroup's `memory.current`. |
+| $`H_d`$ | headroom kept free for you in domain $`d`$ | 15% of the domain's total by default: `MemTotal` for the host, the lower finite value of `memory.max` and `memory.high` for a cgroup. Optional dynamic headroom uses $`H_d=\max(m,\ h\,T_d)+\beta\,T_d\,P`$, where $`m`$ is `headroom_min_mb` in bytes, $`h`$ is `headroom`, $`\beta`$ is `pressure_beta`, $`T_d`$ is the domain's total, and $`P`$ is memory PSI `some avg10` divided by 100 and clamped to 0–1. |
+| $`R_i`$ | reservation for a starting or running agent, build, or Docker container | Agent and build history supplies the estimate. A lingering build reserves its measured usage when available. Docker uses the configured container estimate. |
+| $`U_i`$ | memory already in use by reservation $`i`$ | Zero for starting agents, `memory.current` for delegated agents and builds, and `docker stats` for containers. Missing usage counts as zero. |
+| $`R_{\mathrm{new}}`$ | reservation for a new agent or build | By default, p90 of past runs or 1.5GB without history. The optional estimate settings select a quantile, multiply it by `estimate_gamma`, and apply the floor `estimate_min_mb`. The configured fallback takes the quantile's place when history is empty. |
 
-Counting only the unused portion of each reservation avoids double-counting memory workloads already hold. Decisions happen one at a time and an admitted agent is reserved immediately, so a burst of requests cannot all slip through at once. Everything else waits in a queue, interactive before background. If cgroup files cannot be read, only the host domain is used. `vivarium doctor` and admission events report which domain bound the budget. A reservation that could not fit even with nothing else running, larger than the smallest `T_d - H_d` where `T_d` is the domain's total, is rejected when you run the agent instead of waiting forever.
+Counting only the unused portion of each reservation avoids double-counting memory workloads already hold. Decisions happen one at a time and an admitted agent is reserved immediately, so a burst of requests cannot all slip through at once. Everything else waits in a queue, interactive before background. If cgroup files cannot be read, only the host domain is used. `vivarium doctor` and admission events report which domain bound the budget. A reservation that could not fit even with nothing else running, larger than $`\min_{d\in D}(T_d-H_d)`$ where $`T_d`$ is the domain's total, is rejected when you run the agent instead of waiting forever.
 
 Dynamic headroom and estimate inflation are off by default. The optional coefficients have yet to be validated against workloads. Headroom settings apply daemon-wide and are read from the global configuration.
 
@@ -236,7 +236,7 @@ At launch, including after queueing or `vivarium resume`, Vivarium checks the sa
 
 ```toml
 [admission]
-headroom = 0.15              # share of RAM always kept free for you
+headroom = 0.15              # share of each memory domain kept free for you
 dynamic_headroom = false
 headroom_min_mb = 0
 pressure_beta = 0.0

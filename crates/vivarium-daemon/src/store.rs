@@ -10,7 +10,8 @@ use vivarium_core::config::{AgentConfig, CapacityLostPolicy, ResourceSources};
 use vivarium_core::gate::{BuildCgroup, GateKey};
 use vivarium_core::history::{BinaryIdentity, BoundSample, SampleOutcome};
 use vivarium_core::runtime_model::{
-    reservation_transition, InvalidTransition, ReservationEvent, ReservationState,
+    reservation_transition, InvalidTransition, Launch, Placement, ReservationEvent,
+    ReservationState,
 };
 use vivarium_core::{
     AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, PlatformError, Priority,
@@ -223,6 +224,29 @@ pub(crate) struct ReservationRecord {
     pub created_at: i64,
     pub updated_at: i64,
     pub diagnostic: Option<String>,
+}
+
+/// Persisted v0.2 ownership fields for one agent (migration 8, ARCH §3).
+/// `placement`/`launch` are the frozen core enum names
+/// (`Placement::Standalone`, `Launch::Terminal`); `leg` is
+/// `OwnershipLeg::Terminal`'s name. Identity fields (`owner_nonce`,
+/// `boot_id`, `cgroup_inode`, `host_cgroup`) are NULL for rows migrated
+/// from v0.1, which keep using the v0.1 triple-match rule exactly.
+#[allow(dead_code)] // read by recovery/tests; written at register_launch
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OwnershipFields {
+    pub agent: AgentId,
+    pub generation: i64,
+    pub placement: String,
+    pub launch: String,
+    pub leg: String,
+    pub owner_nonce: Option<String>,
+    pub boot_id: Option<String>,
+    pub cgroup_inode: Option<i64>,
+    pub host_cgroup: Option<String>,
+    pub root_pid: Option<i64>,
+    pub root_start_ticks: Option<i64>,
+    pub cgroup: Option<String>,
 }
 
 /// Creation parameters for [`Store::create_reservation`]. `id: None`
@@ -612,6 +636,51 @@ impl Store {
             tx.pragma_update(None, "user_version", 7)?;
             tx.commit()?;
         }
+        // v0.2 Phase 1 (B): persisted v0.2 ownership fields (ARCH §3).
+        // Existing rows become standalone/terminal/terminal with the new
+        // identity fields NULL (unknown -> v0.1 triple-match rule). The
+        // backfill carries only the identity the v0.1 record already had
+        // (root pid/ticks, cgroup path, launch generation); generation is
+        // the launch seq when one was persisted, else 0. IF NOT EXISTS /
+        // INSERT OR IGNORE keep a reset user_version (outcome migration
+        // test) from failing or overwriting newer rows on reopen.
+        if version < 8 {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_ownership (
+                     agent TEXT PRIMARY KEY,
+                     generation INTEGER NOT NULL,
+                     placement TEXT NOT NULL,
+                     launch TEXT NOT NULL,
+                     leg TEXT NOT NULL,
+                     owner_nonce TEXT,
+                     boot_id TEXT,
+                     cgroup_inode INTEGER,
+                     host_cgroup TEXT,
+                     root_pid INTEGER,
+                     root_start_ticks INTEGER,
+                     cgroup TEXT
+                 );",
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_ownership
+                     (agent, generation, placement, launch, leg, owner_nonce,
+                      boot_id, cgroup_inode, host_cgroup, root_pid,
+                      root_start_ticks, cgroup)
+                 SELECT id,
+                        COALESCE(json_extract(record, '$.launch.seq'), 0),
+                        'standalone', 'terminal', 'terminal',
+                        NULL, NULL, NULL, NULL,
+                        json_extract(record, '$.ownership.root_pid'),
+                        json_extract(record, '$.ownership.root_start_ticks'),
+                        json_extract(record, '$.ownership.cgroup')
+                 FROM agents
+                 WHERE json_extract(record, '$.ownership') IS NOT NULL",
+                [],
+            )?;
+            tx.pragma_update(None, "user_version", 8)?;
+            tx.commit()?;
+        }
         Ok(Self(db))
     }
 
@@ -659,6 +728,7 @@ impl Store {
             scoped,
             start_events,
         };
+        let generation = launch.seq;
         Self::write_launch(
             &tx,
             &record.agent,
@@ -666,7 +736,95 @@ impl Store {
             Some(record),
             Some(launch),
         )?;
+        Self::upsert_terminal_ownership(&tx, record, generation)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Persist the v0.2 Terminal ownership fields for a new launch in the
+    /// same transaction as the launch. Boot id / cgroup inode are filled
+    /// in separately by the caller that knows them (see
+    /// `fill_ownership_identity`); they are never cleared here.
+    fn upsert_terminal_ownership(
+        db: &Connection,
+        record: &OwnershipRecord,
+        generation: i64,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO agent_ownership
+                 (agent, generation, placement, launch, leg, owner_nonce,
+                  boot_id, cgroup_inode, host_cgroup, root_pid,
+                  root_start_ticks, cgroup)
+             VALUES (?1, ?2, ?3, ?4, 'terminal', ?5, NULL, NULL, NULL, ?6, ?7, ?8)
+             ON CONFLICT (agent) DO UPDATE SET
+                 generation = excluded.generation,
+                 placement = excluded.placement,
+                 launch = excluded.launch,
+                 leg = excluded.leg,
+                 owner_nonce = excluded.owner_nonce,
+                 root_pid = excluded.root_pid,
+                 root_start_ticks = excluded.root_start_ticks,
+                 cgroup = excluded.cgroup",
+            params![
+                record.agent.0,
+                generation,
+                Placement::Standalone.as_str(),
+                Launch::Terminal.as_str(),
+                record.owner_token,
+                i64::from(record.root_pid),
+                record.root_start_ticks as i64,
+                record.cgroup,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Read the persisted v0.2 ownership fields for one agent, if any.
+    #[allow(dead_code)] // recovery/tests read it; launch writes it
+    pub fn ownership_fields(&self, id: &AgentId) -> Result<Option<OwnershipFields>> {
+        let row = self
+            .0
+            .query_row(
+                "SELECT generation, placement, launch, leg, owner_nonce, boot_id,
+                        cgroup_inode, host_cgroup, root_pid, root_start_ticks, cgroup
+                 FROM agent_ownership WHERE agent = ?1",
+                [&id.0],
+                |row| {
+                    Ok(OwnershipFields {
+                        agent: id.clone(),
+                        generation: row.get(0)?,
+                        placement: row.get(1)?,
+                        launch: row.get(2)?,
+                        leg: row.get(3)?,
+                        owner_nonce: row.get(4)?,
+                        boot_id: row.get(5)?,
+                        cgroup_inode: row.get(6)?,
+                        host_cgroup: row.get(7)?,
+                        root_pid: row.get(8)?,
+                        root_start_ticks: row.get(9)?,
+                        cgroup: row.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Fill boot id / cgroup inode for a persisted ownership row when the
+    /// launcher knows them. Unknown values leave the stored ones alone.
+    pub fn fill_ownership_identity(
+        &self,
+        id: &AgentId,
+        boot_id: Option<&str>,
+        cgroup_inode: Option<u64>,
+    ) -> Result<()> {
+        self.0.execute(
+            "UPDATE agent_ownership
+             SET boot_id = COALESCE(?2, boot_id),
+                 cgroup_inode = COALESCE(?3, cgroup_inode)
+             WHERE agent = ?1",
+            params![id.0, boot_id, cgroup_inode.map(|n| n as i64)],
+        )?;
         Ok(())
     }
 
@@ -2182,7 +2340,7 @@ mod tests {
                     .0
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap();
-                assert_eq!(version_after, 7);
+                assert_eq!(version_after, 8);
                 let has_unique_partial_index: bool = store
                     .0
                     .query_row(
@@ -2842,7 +3000,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            7
+            8
         );
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": "test", "provider": "test-agent", "repo": "/repo",
@@ -2962,7 +3120,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 7);
+            assert_eq!(version, 8);
             // v0.1 rows are intact.
             assert_eq!(
                 store.agent(&AgentId("old-agent".into())).unwrap().id.0,
@@ -2985,6 +3143,119 @@ mod tests {
             assert_eq!(created.state, ReservationState::Queued);
             store.0.execute("DELETE FROM reservations", []).unwrap();
         }
+    }
+
+    #[test]
+    fn migration8_backfills_terminal_fields_and_reopen_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        // Build a v7-shaped database: a v0.1 agent row carrying an
+        // ownership record, plus one agent with no ownership at all.
+        let mut store = Store::open(&path).unwrap();
+        let owned: Agent = serde_json::from_value(serde_json::json!({
+            "id": "owned-agent", "provider": "codex", "repo": "/repo",
+            "state": "Done", "priority": "interactive", "estimate": 100, "memory_max": 200,
+            "ownership": {
+                "agent": "owned-agent", "owner_token": "tok-1",
+                "tmux_socket": "/sock", "tmux_session": "$1",
+                "root_pid": 4242, "root_start_ticks": 98765,
+                "cgroup": "system.slice/agent-owned-agent.scope/workload/pane",
+                "worktree": "/wt"
+            },
+            "launch": {"seq": 17, "scoped": true, "start_events": null}
+        }))
+        .unwrap();
+        let plain: Agent = serde_json::from_value(serde_json::json!({
+            "id": "plain-agent", "provider": "codex", "repo": "/repo",
+            "state": "Done", "priority": "interactive", "estimate": 100, "memory_max": 200
+        }))
+        .unwrap();
+        store.save(&owned, None).unwrap();
+        store.save(&plain, None).unwrap();
+        store.0.execute("DROP TABLE agent_ownership", []).unwrap();
+        store.0.pragma_update(None, "user_version", 7).unwrap();
+        drop(store);
+
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            let version: u32 = store
+                .0
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 8);
+            let fields = store
+                .ownership_fields(&AgentId("owned-agent".into()))
+                .unwrap()
+                .expect("migrated ownership row");
+            assert_eq!(fields.generation, 17);
+            assert_eq!(fields.placement, "standalone");
+            assert_eq!(fields.launch, "terminal");
+            assert_eq!(fields.leg, "terminal");
+            // New identity fields are unknown for migrated rows.
+            assert_eq!(fields.owner_nonce, None);
+            assert_eq!(fields.boot_id, None);
+            assert_eq!(fields.cgroup_inode, None);
+            assert_eq!(fields.host_cgroup, None);
+            // Identity the v0.1 record already had is carried over.
+            assert_eq!(fields.root_pid, Some(4242));
+            assert_eq!(fields.root_start_ticks, Some(98765));
+            assert_eq!(
+                fields.cgroup.as_deref(),
+                Some("system.slice/agent-owned-agent.scope/workload/pane")
+            );
+            // No ownership record -> no v0.2 row.
+            assert!(store
+                .ownership_fields(&AgentId("plain-agent".into()))
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn ownership_fields_round_trip_through_register_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": "roundtrip", "provider": "test-agent", "repo": directory.path(),
+            "state": "Starting", "priority": "interactive", "estimate": 100, "memory_max": 100,
+            "worktree": directory.path()
+        }))
+        .unwrap();
+        store.save(&agent, None).unwrap();
+        let record = OwnershipRecord {
+            agent: AgentId("roundtrip".into()),
+            owner_token: "nonce-tok".into(),
+            tmux_socket: "/sock".into(),
+            tmux_session: "$3".into(),
+            root_pid: 777,
+            root_start_ticks: 31337,
+            cgroup: "system.slice/agent-roundtrip.scope/workload/pane".into(),
+            worktree: directory.path().to_path_buf(),
+        };
+        store
+            .register_launch(&record, "target", None, None, true, None)
+            .unwrap();
+        let seq = store.agent(&record.agent).unwrap().launch.unwrap().seq;
+        let fields = store.ownership_fields(&record.agent).unwrap().unwrap();
+        assert_eq!(fields.generation, seq);
+        assert_eq!(fields.placement, "standalone");
+        assert_eq!(fields.launch, "terminal");
+        assert_eq!(fields.leg, "terminal");
+        assert_eq!(fields.owner_nonce.as_deref(), Some("nonce-tok"));
+        assert_eq!(fields.boot_id, None);
+        assert_eq!(fields.cgroup_inode, None);
+
+        // The launcher fills in what it knows; unknowns never clear it.
+        store
+            .fill_ownership_identity(&record.agent, Some("boot-xyz"), Some(123456))
+            .unwrap();
+        store
+            .fill_ownership_identity(&record.agent, None, None)
+            .unwrap();
+        let fields = store.ownership_fields(&record.agent).unwrap().unwrap();
+        assert_eq!(fields.boot_id.as_deref(), Some("boot-xyz"));
+        assert_eq!(fields.cgroup_inode, Some(123456));
+        assert_eq!(fields.host_cgroup, None);
     }
 
     #[test]

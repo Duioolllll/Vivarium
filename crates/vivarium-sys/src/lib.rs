@@ -4,6 +4,7 @@ pub mod cgroup;
 pub mod doctor;
 pub mod ownership;
 pub mod procfs;
+pub mod supervise;
 pub mod tmux;
 pub mod worktree;
 

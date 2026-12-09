@@ -116,7 +116,7 @@ impl LinuxPlatform {
     pub fn check_ownership(&self, record: &OwnershipRecord) -> Result<(), PlatformError> {
         let dir = self.slot_dir(&record.agent)?;
         let slot = load_owned(&dir, &record.agent)?;
-        ownership::verify(&dir, &slot, record).map(|_| ())
+        ownership::verify_terminal_leg(&dir, &slot, record).map(|_| ())
     }
 
     pub fn agent_exited(&self, record: &OwnershipRecord) -> Result<bool, PlatformError> {
@@ -187,13 +187,21 @@ impl LinuxPlatform {
         }
     }
 
-    /// Exit status if the pane observed the workload finish and reaped its children.
+    /// Exit status if the pane observed the workload finish and reaped its
+    /// children. This is the daemon recovery path (`Backend::exit_code`):
+    /// a supervisor status file whose generation, boot_id and root
+    /// pid/start-ticks match the DB record (via the slot receipt tied to
+    /// it by `record_matches`) is consumed — read once and removed — and
+    /// otherwise the v0.1 `exited` raw-status file is used unchanged.
     pub fn agent_exit_code(&self, record: &OwnershipRecord) -> Result<Metric<i32>, PlatformError> {
         let _guard = self.lock(&record.agent)?;
         if !self.agent_exited_locked(record)? {
             return Ok(Metric::Unavailable);
         }
-        let status = self.workload_exit_status(record);
+        if let Some(status) = self.consume_supervisor_status(record) {
+            return Ok(procfs::metric(status.metric()));
+        }
+        let status = self.exited_file_status(record);
         Ok(procfs::metric(status.and_then(|status| {
             if libc::WIFEXITED(status) {
                 Some(libc::WEXITSTATUS(status))
@@ -205,7 +213,68 @@ impl LinuxPlatform {
         })))
     }
 
-    fn workload_exit_status(&self, record: &OwnershipRecord) -> Option<i32> {
+    fn supervisor_identity(
+        dir: &Path,
+        slot: &Slot,
+        record: &OwnershipRecord,
+    ) -> crate::supervise::ExpectedIdentity {
+        let started = crate::read_json::<tmux::Started>(&dir.join(tmux::STARTED)).ok();
+        crate::supervise::ExpectedIdentity {
+            generation: slot.generation,
+            boot_id: slot.boot_id.clone(),
+            root_pid: record.root_pid,
+            root_start_ticks: record.root_start_ticks,
+            workload_pid: started.as_ref().map(|s| s.pid),
+            workload_start_ticks: started.and_then(|s| s.ticks),
+        }
+    }
+
+    /// Peek (without consuming) a matched supervisor status. Used by
+    /// `exited_normally`, which may run before `agent_exit_code` consumes
+    /// the file. Ignored files produce a diagnostic and are never trusted.
+    fn peek_supervisor_status(
+        &self,
+        record: &OwnershipRecord,
+    ) -> Option<crate::supervise::SupervisorStatus> {
+        let dir = self.slot_dir(&record.agent).ok()?;
+        let slot = load_owned(&dir, &record.agent).ok()?;
+        ownership::record_matches(&dir, &slot, record).ok()?;
+        let expected = Self::supervisor_identity(&dir, &slot, record);
+        match crate::supervise::read_status(&dir, &expected) {
+            crate::supervise::StatusRead::Matched(status) => Some(*status),
+            crate::supervise::StatusRead::Missing => None,
+            crate::supervise::StatusRead::Ignored(diag) => {
+                eprintln!(
+                    "vivarium: supervisor status ignored for {}: {diag}",
+                    record.agent
+                );
+                None
+            }
+        }
+    }
+
+    fn consume_supervisor_status(
+        &self,
+        record: &OwnershipRecord,
+    ) -> Option<crate::supervise::SupervisorStatus> {
+        let dir = self.slot_dir(&record.agent).ok()?;
+        let slot = load_owned(&dir, &record.agent).ok()?;
+        ownership::record_matches(&dir, &slot, record).ok()?;
+        let expected = Self::supervisor_identity(&dir, &slot, record);
+        match crate::supervise::consume_status(&dir, &expected) {
+            crate::supervise::StatusRead::Matched(status) => Some(*status),
+            crate::supervise::StatusRead::Missing => None,
+            crate::supervise::StatusRead::Ignored(diag) => {
+                eprintln!(
+                    "vivarium: supervisor status ignored for {}: {diag}",
+                    record.agent
+                );
+                None
+            }
+        }
+    }
+
+    fn exited_file_status(&self, record: &OwnershipRecord) -> Option<i32> {
         let dir = self.slot_dir(&record.agent).ok()?;
         let slot = load_owned(&dir, &record.agent).ok()?;
         ownership::record_matches(&dir, &slot, record).ok()?;
@@ -214,6 +283,15 @@ impl LinuxPlatform {
             .trim()
             .parse()
             .ok()
+    }
+
+    fn workload_exit_status(&self, record: &OwnershipRecord) -> Option<i32> {
+        // Peek only: consumption happens in agent_exit_code so an early
+        // exited_normally cannot delete the sole copy before it is read.
+        if let Some(status) = self.peek_supervisor_status(record) {
+            return Some(status.raw_status);
+        }
+        self.exited_file_status(record)
     }
 
     /// Launch an agent in its worktree. Persist the returned record and pass
@@ -274,7 +352,7 @@ impl LinuxPlatform {
             previous => self.prepare_slot(agent, &dir, previous, limits)?,
         };
         let setup = (|| {
-            ownership::verify(&dir, &slot, &slot.record)?;
+            ownership::verify_terminal_leg(&dir, &slot, &slot.record)?;
             // Limits apply before the gate opens, including to pre-created slots.
             if let Some(scope) = &slot.scope {
                 let group = cgroup::Dir::open(&scope.group, scope.inode)?;
@@ -288,7 +366,7 @@ impl LinuxPlatform {
             self.clear_unstarted(&dir, &slot);
             return Err(err);
         }
-        let launch = tmux::Launch {
+        let mut launch = tmux::Launch {
             pid: slot.record.root_pid,
             ticks: slot.record.root_start_ticks,
             group: slot.record.cgroup.clone(),
@@ -306,13 +384,30 @@ impl LinuxPlatform {
             argv: argv.to_owned(),
             path,
             session_bus: env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
+            generation: slot.generation,
+            boot_id: slot.boot_id.clone(),
         };
         if let Err(err) = register(&slot.record) {
             self.clear_unstarted(&dir, &slot);
             return Err(err);
         }
+        // The daemon may have handed over the persisted launch generation
+        // (it writes GENERATION_HANDOFF into the slot dir inside the
+        // registration callback). Adopt it so the supervisor status file's
+        // generation matches the DB row, then remove the handoff file so a
+        // later launch can never pick up a stale value.
+        if let Ok(text) = fs::read_to_string(dir.join(crate::supervise::GENERATION_HANDOFF)) {
+            let _ = fs::remove_file(dir.join(crate::supervise::GENERATION_HANDOFF));
+            if let Ok(generation) = text.trim().parse::<u64>() {
+                if generation != 0 && generation != slot.generation {
+                    slot.generation = generation;
+                    launch.generation = generation;
+                    let _ = write_json(&dir.join(ownership::METADATA), &slot);
+                }
+            }
+        }
         // Registration can block. Check again before releasing the gate.
-        if let Err(err) = ownership::verify(&dir, &slot, &slot.record) {
+        if let Err(err) = ownership::verify_terminal_leg(&dir, &slot, &slot.record) {
             self.clear_unstarted(&dir, &slot);
             return Err(err);
         }
@@ -381,7 +476,7 @@ impl LinuxPlatform {
             let verified = (|| {
                 let dir = self.slot_dir(&record.agent)?;
                 let slot = load_owned(&dir, &record.agent)?;
-                ownership::verify(&dir, &slot, record)
+                ownership::verify_terminal_leg(&dir, &slot, record)
             })();
             match verified {
                 Ok(members) => {
@@ -677,24 +772,44 @@ impl LinuxPlatform {
         if placed.cgroup != expected || initial.process.start_ticks != placed.process.start_ticks {
             return Err(refused(agent, "pane is outside the expected agent cgroup"));
         }
-        let slot = Slot {
-            record: OwnershipRecord {
-                agent: agent.clone(),
-                owner_token: token,
-                tmux_socket: socket.to_owned(),
-                tmux_session: session,
-                root_pid: pane.pane_pid,
-                root_start_ticks: placed.process.start_ticks,
-                cgroup: placed.cgroup.unwrap_or_default(),
-                worktree: dir.to_owned(),
-            },
+        let cgroup_inode = placed
+            .cgroup
+            .as_deref()
+            .and_then(cgroup::absolute)
+            .and_then(|path| cgroup::inode(&path).ok());
+        let record = OwnershipRecord {
+            agent: agent.clone(),
+            owner_token: token,
+            tmux_socket: socket.to_owned(),
+            tmux_session: session,
+            root_pid: pane.pane_pid,
+            root_start_ticks: placed.process.start_ticks,
+            cgroup: placed.cgroup.unwrap_or_default(),
+            worktree: dir.to_owned(),
+        };
+        // Terminal leg (v0.2 naming over the unchanged v0.1 triple match).
+        let mut slot = Slot {
+            generation: mint_generation()?,
+            placement: vivarium_core::runtime_model::Placement::Standalone
+                .as_str()
+                .to_owned(),
+            launch: vivarium_core::runtime_model::Launch::Terminal
+                .as_str()
+                .to_owned(),
+            leg: String::new(),
+            record,
             boot_id: ownership::boot_id()?,
             pane_id: pane.pane_id,
             server_pid: pane.server_pid,
             server_ticks: server.process.start_ticks,
             scope,
+            cgroup_inode,
+            host_cgroup: None,
         };
-        ownership::verify(dir, &slot, &slot.record)?;
+        slot.leg = ownership::terminal_leg(&slot.record, &slot)
+            .as_str()
+            .to_owned();
+        ownership::verify_terminal_leg(dir, &slot, &slot.record)?;
         tmux::configure_session(dir, &slot.record.tmux_session)?;
         if scoped {
             tmux::retain_failed_pane(dir, &slot.record.tmux_session)?;
@@ -729,7 +844,7 @@ impl LinuxPlatform {
         }
         let dir = self.slot_dir(agent)?;
         let slot = load_owned(&dir, agent)?;
-        let members = ownership::verify(&dir, &slot, &record)?;
+        let members = ownership::verify_terminal_leg(&dir, &slot, &record)?;
         Ok((dir, slot, members))
     }
 
@@ -741,7 +856,7 @@ impl LinuxPlatform {
         let _guard = self.lock(&record.agent)?;
         let dir = self.slot_dir(&record.agent)?;
         let slot = load_owned(&dir, &record.agent)?;
-        let members = ownership::verify(&dir, &slot, record)?;
+        let members = ownership::verify_terminal_leg(&dir, &slot, record)?;
         let Some(scope) = slot.scope else {
             return Ok(None);
         };
@@ -796,6 +911,15 @@ impl LinuxPlatform {
         let group = cgroup::Dir::open(&scope.group, scope.inode)?;
         operation(&group.path())
     }
+}
+
+/// Random nonzero slot generation. The daemon usually overwrites it with
+/// the persisted launch generation through the handoff file (see
+/// `launch_agent_with_registration`); direct sys launches keep this value.
+fn mint_generation() -> Result<u64, PlatformError> {
+    let hex = random_hex()?;
+    let value = u64::from_str_radix(&hex[..16], 16).unwrap_or(1);
+    Ok(if value == 0 { 1 } else { value })
 }
 
 fn load_owned(dir: &Path, agent: &AgentId) -> Result<Slot, PlatformError> {
@@ -1085,7 +1209,7 @@ impl Platform for LinuxPlatform {
             if Instant::now() >= deadline {
                 return Err(other("could not settle the child cgroup"));
             }
-            members = ownership::verify(&dir, &slot, &slot.record)?;
+            members = ownership::verify_terminal_leg(&dir, &slot, &slot.record)?;
         })();
         if result.is_err() {
             let _ = cgroup::freeze(&children.path(), false);
@@ -1242,7 +1366,7 @@ fn thaw_for_stop(slot: &Slot) {
 }
 
 fn recheck(dir: &Path, slot: &Slot) -> Result<Option<Members>, PlatformError> {
-    match ownership::verify(dir, slot, &slot.record) {
+    match ownership::verify_terminal_leg(dir, slot, &slot.record) {
         Ok(members) => Ok(Some(members)),
         Err(_) if ownership::agent_exited(dir, slot, &slot.record)? => Ok(None),
         Err(err) => Err(err),

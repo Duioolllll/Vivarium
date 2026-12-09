@@ -36,6 +36,22 @@ impl Scope {
     }
 }
 
+fn default_placement() -> String {
+    vivarium_core::runtime_model::Placement::Standalone
+        .as_str()
+        .to_owned()
+}
+
+fn default_launch() -> String {
+    vivarium_core::runtime_model::Launch::Terminal
+        .as_str()
+        .to_owned()
+}
+
+fn default_leg() -> String {
+    "terminal".into()
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Slot {
     pub(crate) record: OwnershipRecord,
@@ -44,6 +60,27 @@ pub(crate) struct Slot {
     pub(crate) server_pid: u32,
     pub(crate) server_ticks: u64,
     pub(crate) scope: Option<Scope>,
+    /// Slot generation minted at prepare time; the daemon may overwrite it
+    /// with the persisted launch generation via the handoff file before the
+    /// GO file is written. The supervisor copies it into its status file.
+    #[serde(default)]
+    pub(crate) generation: u64,
+    /// Inode of the pane cgroup recorded at prepare time (v0.2 field).
+    #[serde(default)]
+    pub(crate) cgroup_inode: Option<u64>,
+    /// Harness host cgroup for Nested rows; always unknown for Terminal.
+    #[serde(default)]
+    pub(crate) host_cgroup: Option<String>,
+    /// v0.2 placement name (frozen `Placement::as_str`); rows written by
+    /// v0.1 have no such field and default to standalone.
+    #[serde(default = "default_placement")]
+    pub(crate) placement: String,
+    /// v0.2 launch name (frozen `Launch::as_str`).
+    #[serde(default = "default_launch")]
+    pub(crate) launch: String,
+    /// v0.2 ownership leg name (`OwnershipLeg::Terminal` -> "terminal").
+    #[serde(default = "default_leg")]
+    pub(crate) leg: String,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -70,7 +107,27 @@ pub(crate) fn refused(agent: &AgentId, reason: impl std::fmt::Display) -> Platfo
     }
 }
 
-pub(crate) fn verify(
+/// Build the frozen `OwnershipLeg::Terminal` proof for a verified v0.1
+/// triple-match record (SQLite row + tmux owner token + /proc identity).
+/// Naming/type only: the checks in [`verify_terminal_leg`] are unchanged.
+pub(crate) fn terminal_leg(
+    record: &OwnershipRecord,
+    slot: &Slot,
+) -> vivarium_core::runtime_model::OwnershipLeg {
+    vivarium_core::runtime_model::OwnershipLeg::Terminal(
+        vivarium_core::runtime_model::TerminalOwnershipProof {
+            owner_token: record.owner_token.clone(),
+            root_pid: record.root_pid,
+            root_start_ticks: record.root_start_ticks,
+            cgroup: record.cgroup.clone(),
+            ancestry: vec![slot.server_pid, record.root_pid],
+        },
+    )
+}
+
+/// The Terminal ownership leg (ARCH §3): the v0.1 triple match, same
+/// checks, same order, same outcomes as before v0.2.
+pub(crate) fn verify_terminal_leg(
     dir: &Path,
     slot: &Slot,
     record: &OwnershipRecord,
@@ -428,4 +485,69 @@ pub(crate) fn main_member<'a>(
     Ok(members
         .get(&started.pid)
         .filter(|member| Some(member.process.start_ticks) == started.ticks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_leg_carries_the_v01_triple_match_evidence() {
+        let record = OwnershipRecord {
+            agent: AgentId("a1".into()),
+            owner_token: "tok".into(),
+            tmux_socket: "/s".into(),
+            tmux_session: "$1".into(),
+            root_pid: 42,
+            root_start_ticks: 777,
+            cgroup: "system.slice/agent-a1.scope/workload/pane".into(),
+            worktree: PathBuf::from("/wt"),
+        };
+        let slot = Slot {
+            record: record.clone(),
+            boot_id: "boot".into(),
+            pane_id: "%1".into(),
+            server_pid: 9,
+            server_ticks: 100,
+            scope: None,
+            generation: 0,
+            cgroup_inode: None,
+            host_cgroup: None,
+            placement: default_placement(),
+            launch: default_launch(),
+            leg: default_leg(),
+        };
+        let leg = terminal_leg(&record, &slot);
+        assert_eq!(leg.as_str(), "terminal");
+        assert!(leg.can_control());
+        assert_eq!(leg.root_pid(), 42);
+        assert_eq!(leg.root_start_ticks(), 777);
+        match &leg {
+            vivarium_core::runtime_model::OwnershipLeg::Terminal(proof) => {
+                assert_eq!(proof.owner_token, "tok");
+                assert_eq!(proof.ancestry, vec![9, 42]);
+            }
+            other => panic!("expected Terminal leg, got {other:?}"),
+        }
+        // A v0.1 slot JSON without any v0.2 fields still loads, with the
+        // Terminal defaults (existing rows keep the triple-match rule).
+        let legacy = serde_json::to_value(&slot).unwrap();
+        let mut legacy = legacy.as_object().unwrap().clone();
+        for field in [
+            "generation",
+            "cgroup_inode",
+            "host_cgroup",
+            "placement",
+            "launch",
+            "leg",
+        ] {
+            legacy.remove(field);
+        }
+        let loaded: Slot = serde_json::from_value(serde_json::Value::Object(legacy)).unwrap();
+        assert_eq!(loaded.generation, 0);
+        assert_eq!(loaded.cgroup_inode, None);
+        assert_eq!(loaded.placement, "standalone");
+        assert_eq!(loaded.launch, "terminal");
+        assert_eq!(loaded.leg, "terminal");
+    }
 }

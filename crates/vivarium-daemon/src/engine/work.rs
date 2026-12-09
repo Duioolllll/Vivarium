@@ -1842,6 +1842,30 @@ pub(super) fn verify<B: Backend>(backend: &B, record: &OwnershipRecord) -> Resul
         .context("cannot register agent ownership")
 }
 
+/// Best-effort fill of the migration-8 boot id / cgroup inode for a new
+/// Terminal launch. Read-only evidence gathering: any failure leaves the
+/// fields unknown (v0.1 triple-match still applies) and never refuses.
+fn fill_terminal_ownership_identity(store: &Store, record: &OwnershipRecord) {
+    use std::os::unix::fs::MetadataExt;
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    let cgroup_inode = if record.cgroup.is_empty() {
+        None
+    } else {
+        let path = Path::new("/sys/fs/cgroup").join(record.cgroup.trim_start_matches('/'));
+        std::fs::metadata(&path).ok().map(|m| m.ino())
+    };
+    if boot_id.is_some() || cgroup_inode.is_some() {
+        if let Err(err) =
+            store.fill_ownership_identity(&record.agent, boot_id.as_deref(), cgroup_inode)
+        {
+            eprintln!("vivarium: cannot record ownership identity: {err}");
+        }
+    }
+}
+
 fn launch<B: Backend>(
     backend: &B,
     paths: &Paths,
@@ -1919,6 +1943,29 @@ fn launch<B: Backend>(
                     backend.platform().memory_events(record),
                 )?;
                 *persisted = Some(record.clone());
+                // v0.2 Terminal ownership evidence (best effort, never a
+                // new refusal): record the boot id and pane cgroup inode
+                // the launcher already knows, when they can be read.
+                fill_terminal_ownership_identity(&store, record);
+                // Hand the persisted launch generation to the platform so
+                // the supervisor status file carries the DB generation.
+                // The platform slot dir is runtime/p/agent-<id>; a missing
+                // dir (non-Linux backends, tests) keeps the slot's own
+                // generation and the status file still matches the slot.
+                if let Ok(current) = store.agent(&record.agent) {
+                    if let Some(seq) = current.launch.map(|launch| launch.seq) {
+                        let slot_dir = paths
+                            .runtime
+                            .join("p")
+                            .join(format!("agent-{}", record.agent));
+                        if slot_dir.is_dir() {
+                            let _ = std::fs::write(
+                                slot_dir.join(vivarium_sys::supervise::GENERATION_HANDOFF),
+                                seq.to_string(),
+                            );
+                        }
+                    }
+                }
                 check_cancelled(token)
             },
         )

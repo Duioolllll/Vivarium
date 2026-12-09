@@ -69,7 +69,7 @@ impl CgroupMemoryLimit {
 /// `current_bytes`/`a_bytes` are `Unavailable` when the platform cannot
 /// read them; a domain with unavailable usage is *unknown* and admission
 /// must fail closed for it (§2.11), never treat it as 0 or unbounded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdmissionDomainSnapshot {
     pub domain: String,
     pub control: MemoryControl,

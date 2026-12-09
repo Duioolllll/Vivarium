@@ -12,6 +12,9 @@
 
 pub mod adapter;
 
+#[cfg(feature = "fake-backend")]
+pub mod fake;
+
 use std::path::PathBuf;
 
 use vivarium_core::admission::MemoryControl;
@@ -919,5 +922,228 @@ impl PlatformBackend for LinuxBackend {
     }
     fn launch(&self) -> &dyn LaunchBackend {
         self
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use crate::platform::LinuxBackend;
+    use vivarium_core::runtime_model::PlatformCapability;
+
+    /// Shared backend contract (PLATFORM_BACKEND §3): checks that are
+    /// safe on any host — no units, no cgroup writes (placement
+    /// prepare runs with default limits, which is a no-op).
+    fn run_backend_contract<B: PlatformBackend>(make: impl Fn() -> B) {
+        let backend = make();
+        let boot = backend.processes().boot_id().expect("boot id");
+        assert!(!boot.is_empty(), "boot id must be reported");
+        assert_eq!(backend.processes().boot_id().unwrap(), boot, "boot id stable");
+
+        let host = backend.resources().host_memory().expect("host memory");
+        assert!(host.total > 0, "host total reported");
+        assert!(host.available <= host.total, "available within total");
+
+        let _ = backend
+            .resources()
+            .pressure(PressureKind::Memory)
+            .expect("host pressure call succeeds (metric may be unavailable)");
+
+        assert!(
+            backend
+                .resources()
+                .capabilities()
+                .supported(PlatformCapability::ProcessStartIdentity),
+            "process start identity must be supported"
+        );
+
+        assert_eq!(
+            backend.processes().identity(0).unwrap(),
+            None,
+            "pid 0 has no identity"
+        );
+
+        let plan = backend
+            .placement()
+            .probe(&PlacementContext {
+                pid: std::process::id(),
+                requested: Some(PlacementKind::Standalone),
+                allow_parent_limit_escape: false,
+                delegated_roots: Vec::new(),
+            })
+            .expect("standalone probe");
+        assert_eq!(plan.kind, PlacementKind::Standalone);
+        let prepared = backend
+            .placement()
+            .prepare(&plan, &DomainLimits::default())
+            .expect("prepare with default limits");
+        assert!(!prepared.domain.as_str().is_empty());
+    }
+
+    #[test]
+    fn linux_backend_contract_safe_subset() {
+        let dir = tempfile::tempdir().unwrap();
+        run_backend_contract(|| {
+            LinuxBackend::with_pane_executable(dir.path(), std::env::current_exe().unwrap())
+                .unwrap()
+        });
+    }
+
+    #[test]
+    #[ignore = "needs tmux + a delegated systemd scope; D78 isolation (vvtest-*) required — run manually on a disposable host"]
+    fn linux_terminal_contract_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend =
+            LinuxBackend::with_pane_executable(dir.path(), std::env::current_exe().unwrap())
+                .unwrap();
+        let session = backend
+            .terminal()
+            .create_session(&CreateTerminalRequest {
+                agent: AgentId("vvtest-backend-contract".to_owned()),
+                owner_nonce_hex: "00".repeat(32),
+                cwd: dir.path().to_path_buf(),
+                command: vec!["true".to_owned()],
+                env: Vec::new(),
+            })
+            .unwrap();
+        assert!(backend.terminal().session_identity(&session).unwrap().is_some());
+        let _ = backend.terminal().capture(&session, 10).unwrap();
+        backend.terminal().destroy_session(&session).unwrap();
+    }
+
+    #[test]
+    #[ignore = "creates a real cgroup under the host hierarchy; D78 isolation required — run manually on a disposable host"]
+    fn linux_create_domain_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend =
+            LinuxBackend::with_pane_executable(dir.path(), std::env::current_exe().unwrap())
+                .unwrap();
+        let parent = backend.resources().manager_domain().unwrap();
+        let id = backend
+            .resources()
+            .create_domain(&CreateDomainRequest {
+                parent,
+                name: "vvtest-domain".to_owned(),
+                limits: DomainLimits::default(),
+            })
+            .unwrap();
+        backend.resources().remove_domain(&id).unwrap();
+    }
+
+    #[cfg(feature = "fake-backend")]
+    mod fake_contract {
+        use super::super::fake::{FakeBackend, PressureField};
+        use super::*;
+        use crate::backend::adapter::CorePlatformAdapter;
+        use vivarium_core::admission::{Admission, AdmissionSample};
+        use vivarium_core::config::AdmissionConfig;
+        use vivarium_core::runtime_model::{
+            check_platform_capabilities, CapabilityStatus, Placement, PlatformCapability,
+            PlatformFeature,
+        };
+        use vivarium_core::Platform;
+
+        #[test]
+        fn fake_backend_contract() {
+            run_backend_contract(FakeBackend::new);
+        }
+
+        #[test]
+        fn every_pressure_read_can_be_programmed_unavailable() {
+            let domain = DomainId("/fake.slice".to_owned());
+            for field in [
+                PressureField::Usage,
+                PressureField::Limit,
+                PressureField::Events,
+                PressureField::Psi,
+                PressureField::Reclaim,
+            ] {
+                let fake = FakeBackend::new();
+                fake.set_domain_unavailable(&domain, field);
+                let sample = fake.resources().pressure_sample(&domain).unwrap();
+                match field {
+                    PressureField::Usage => {
+                        assert_eq!(sample.memory_current_bytes, Metric::Unavailable)
+                    }
+                    PressureField::Limit => {
+                        assert_eq!(sample.effective_limit_bytes, Metric::Unavailable)
+                    }
+                    PressureField::Events => {
+                        assert_eq!(sample.events_high, Metric::Unavailable);
+                        assert_eq!(sample.events_max, Metric::Unavailable);
+                        assert_eq!(sample.events_oom, Metric::Unavailable);
+                        assert_eq!(sample.events_oom_kill, Metric::Unavailable);
+                    }
+                    PressureField::Psi => assert_eq!(sample.psi_memory, Metric::Unavailable),
+                    PressureField::Reclaim => {
+                        assert_eq!(
+                            fake.resources().reclaim(&domain, 1024).unwrap(),
+                            Metric::Unavailable
+                        )
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn psi_only_unavailable_domain_is_still_decidable() {
+            let fake = FakeBackend::new();
+            let domain = DomainId("/fake.slice".to_owned());
+            fake.set_domain_unavailable(&domain, PressureField::Psi);
+            let sample = fake.resources().pressure_sample(&domain).unwrap();
+            assert_eq!(sample.psi_memory, Metric::Unavailable);
+            assert!(matches!(sample.memory_current_bytes, Metric::Value(_)));
+            assert!(matches!(sample.effective_limit_bytes, Metric::Value(_)));
+
+            let adapter = CorePlatformAdapter::from_backend(fake);
+            let mut sample = AdmissionSample::from_domains(
+                adapter.host_memory().unwrap(),
+                adapter.admission_domains(),
+            );
+            sample.memory_psi = Metric::Unavailable;
+            let admission = Admission::new(AdmissionConfig::default());
+            let decision = admission.check_memory(&sample, Some(64 * 1024 * 1024));
+            assert!(decision.fits(), "PSI-only unavailable must still admit");
+        }
+
+        #[test]
+        fn usage_unavailable_domain_refuses_admission() {
+            let fake = FakeBackend::new();
+            let domain = DomainId("/fake.slice".to_owned());
+            fake.set_domain_unavailable(&domain, PressureField::Usage);
+            let sample = fake.resources().pressure_sample(&domain).unwrap();
+            assert_eq!(sample.memory_current_bytes, Metric::Unavailable);
+
+            let adapter = CorePlatformAdapter::from_backend(fake);
+            let sample = AdmissionSample::from_domains(
+                adapter.host_memory().unwrap(),
+                adapter.admission_domains(),
+            );
+            assert!(sample.domain_metrics_unavailable());
+            let admission = Admission::new(AdmissionConfig::default());
+            let decision = admission.check_memory(&sample, Some(64 * 1024 * 1024));
+            assert!(!decision.fits(), "usage-unavailable domain must refuse");
+        }
+
+        #[test]
+        fn missing_capability_produces_platform_capability_missing() {
+            let fake = FakeBackend::new();
+            fake.set_capability(
+                PlatformCapability::HardMemoryLimit,
+                CapabilityStatus::Unsupported,
+            );
+            let caps = fake.resources().capabilities().platform;
+            let err = check_platform_capabilities(
+                &caps,
+                Placement::Standalone,
+                PlatformFeature::HardLimit,
+            )
+            .unwrap_err();
+            let codes: Vec<String> = err.iter().map(|d| d.code()).collect();
+            assert!(
+                codes.contains(&"platform_capability_missing:hard_memory_limit".to_owned()),
+                "expected capability diagnostic, got {codes:?}"
+            );
+        }
     }
 }

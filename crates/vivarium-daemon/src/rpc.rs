@@ -1,6 +1,5 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::mem::size_of;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};

@@ -85,6 +85,78 @@ impl LinuxPlatform {
         self
     }
 
+    /// The v0.1 core capability flags detected at construction.
+    pub(crate) fn core_capabilities(&self) -> Capabilities {
+        self.capabilities.clone()
+    }
+
+    /// The frozen §2.13 capability report derived from the same flags.
+    pub(crate) fn platform_capabilities(
+        &self,
+    ) -> vivarium_core::runtime_model::PlatformCapabilities {
+        use vivarium_core::runtime_model::{
+            CapabilityStatus, PlatformCapabilities, PlatformCapability as Cap,
+        };
+        let caps = &self.capabilities;
+        let status = |on: bool| {
+            if on {
+                CapabilityStatus::Supported
+            } else {
+                CapabilityStatus::Unsupported
+            }
+        };
+        PlatformCapabilities::new()
+            .with(Cap::HardMemoryLimit, status(caps.delegated_memory))
+            .with(Cap::SoftMemoryLimit, status(caps.delegated_memory))
+            .with(Cap::MemoryReclaim, status(caps.memory_reclaim))
+            .with(Cap::CpuLimit, status(caps.delegated_cpu))
+            .with(Cap::Freeze, status(caps.cgroup_freeze))
+            .with(Cap::KillTree, status(caps.cgroup_kill))
+            .with(Cap::DomainPressure, status(caps.psi && caps.delegated_memory))
+            .with(Cap::HostPressure, status(caps.psi))
+            .with(Cap::DelegatedNesting, status(caps.delegated_memory))
+            .with(Cap::ProcessStartIdentity, CapabilityStatus::Supported)
+            .with(Cap::ExitNotification, CapabilityStatus::Supported)
+    }
+
+    pub(crate) fn manager_group_path(&self) -> Option<PathBuf> {
+        self.manager_group.clone()
+    }
+
+    /// Locate a live slot by its tmux session name (backend trait path).
+    pub(crate) fn find_slot_by_session(
+        &self,
+        session: &str,
+    ) -> Result<(PathBuf, Slot), PlatformError> {
+        for entry in fs::read_dir(&self.state).map_err(|e| io_error(&self.state, e))? {
+            let entry = entry.map_err(|e| io_error(&self.state, e))?;
+            let Ok(slot) = ownership::load(&entry.path()) else {
+                continue;
+            };
+            if slot.record.tmux_session == session {
+                return Ok((entry.path(), slot));
+            }
+        }
+        Err(other(format!("no slot for terminal session {session}")))
+    }
+
+    /// Locate a slot by its recorded pane root pid (backend trait path).
+    pub(crate) fn find_slot_by_root_pid(
+        &self,
+        pid: u32,
+    ) -> Result<(PathBuf, Slot), PlatformError> {
+        for entry in fs::read_dir(&self.state).map_err(|e| io_error(&self.state, e))? {
+            let entry = entry.map_err(|e| io_error(&self.state, e))?;
+            let Ok(slot) = ownership::load(&entry.path()) else {
+                continue;
+            };
+            if slot.record.root_pid == pid {
+                return Ok((entry.path(), slot));
+            }
+        }
+        Err(other(format!("no slot for root pid {pid}")))
+    }
+
     /// Supply the daemon's persisted SQLite record. Control checks it again
     /// against the runtime launch evidence, tmux and procfs on every operation.
     pub fn register_ownership(&self, record: OwnershipRecord) -> Result<(), PlatformError> {

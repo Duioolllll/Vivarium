@@ -6,9 +6,12 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use vivarium_core::config::{AgentConfig, ResourceSources};
+use vivarium_core::config::{AgentConfig, CapacityLostPolicy, ResourceSources};
 use vivarium_core::gate::{BuildCgroup, GateKey};
 use vivarium_core::history::{BinaryIdentity, BoundSample, SampleOutcome};
+use vivarium_core::runtime_model::{
+    reservation_transition, InvalidTransition, ReservationEvent, ReservationState,
+};
 use vivarium_core::{
     AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, PlatformError, Priority,
 };
@@ -193,6 +196,149 @@ impl Build {
 
 const RESTORE_RECEIPTS: usize = 1024;
 
+/// Retention for `idempotency_keys` rows (ARCHITECTURE §4: 24 hours).
+#[allow(dead_code)]
+pub(crate) const IDEMPOTENCY_RETENTION_S: i64 = 24 * 60 * 60;
+/// Default lease TTL for a reservation that is not claimed in time.
+#[allow(dead_code)]
+pub(crate) const RESERVATION_TTL_DEFAULT_S: i64 = 60;
+/// Maximum lease TTL for a reservation.
+#[allow(dead_code)]
+pub(crate) const RESERVATION_TTL_MAX_S: i64 = 600;
+
+#[allow(dead_code)]
+/// One persisted daemon-side reservation (migration 7). Times are epoch
+/// seconds supplied by the caller so tests can drive TTL and pruning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReservationRecord {
+    pub id: String,
+    pub generation: i64,
+    pub state: ReservationState,
+    pub reserved_bytes: u64,
+    pub lease_token_hash: Option<String>,
+    pub ttl_s: i64,
+    pub expires_at: Option<i64>,
+    pub idempotency_key: Option<String>,
+    pub params_hash: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub diagnostic: Option<String>,
+}
+
+/// Creation parameters for [`Store::create_reservation`]. `id: None`
+/// generates a random id; `ttl_s: None` uses the 60 s default.
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub(crate) struct NewReservation {
+    pub id: Option<String>,
+    pub reserved_bytes: u64,
+    pub ttl_s: Option<i64>,
+    pub lease_token_hash: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub params_hash: Option<String>,
+}
+
+/// Typed failures of the reservation store. Bad rows are reported here as
+/// diagnostics, never panics.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub(crate) enum ReservationError {
+    NotFound(String),
+    StaleGeneration {
+        id: String,
+        expected: i64,
+        actual: i64,
+    },
+    InvalidTransition(InvalidTransition),
+    IdempotencyConflict(String),
+    LeaseMismatch(String),
+    Invalid(String),
+    Database(rusqlite::Error),
+}
+
+impl std::fmt::Display for ReservationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "reservation not found: {id}"),
+            Self::StaleGeneration {
+                id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "stale generation for reservation {id}: expected {expected}, actual {actual}"
+            ),
+            Self::InvalidTransition(error) => write!(f, "{error}"),
+            Self::IdempotencyConflict(key) => {
+                write!(f, "idempotency key reused with different parameters: {key}")
+            }
+            Self::LeaseMismatch(id) => write!(f, "lease token mismatch for reservation {id}"),
+            Self::Invalid(message) => write!(f, "invalid reservation: {message}"),
+            Self::Database(error) => write!(f, "reservation store: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ReservationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidTransition(error) => Some(error),
+            Self::Database(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for ReservationError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<serde_json::Error> for ReservationError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Invalid(error.to_string())
+    }
+}
+
+/// Parse a persisted snake_case state. Unknown values are a diagnostic,
+/// not a panic (the frozen enum has `as_str` but no inverse).
+fn reservation_state_from_name(name: &str) -> Result<ReservationState, ReservationError> {
+    ReservationState::ALL
+        .iter()
+        .find(|state| state.as_str() == name)
+        .copied()
+        .ok_or_else(|| ReservationError::Invalid(format!("unknown reservation state: {name}")))
+}
+
+/// Deterministic internal fingerprint of reservation parameters, used
+/// only to detect idempotency-key reuse with different parameters
+/// (FNV-1a; not a security hash). Lease tokens arrive already hashed.
+#[allow(dead_code)]
+pub(crate) fn reservation_params_hash(reserved_bytes: u64, ttl_s: i64) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in format!("{reserved_bytes}:{ttl_s}").bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn resolve_ttl(ttl_s: Option<i64>) -> i64 {
+    match ttl_s {
+        Some(value) if value > 0 => value.min(RESERVATION_TTL_MAX_S),
+        _ => RESERVATION_TTL_DEFAULT_S,
+    }
+}
+
+fn random_reservation_id() -> Result<String, ReservationError> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|error| {
+        ReservationError::Invalid(format!("cannot generate a reservation id: {error}"))
+    })?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 pub(crate) struct Store(Connection);
 
 pub(crate) struct PendingRestore {
@@ -285,6 +431,7 @@ impl Store {
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
+             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS agents (
                  id TEXT PRIMARY KEY,
                  record TEXT NOT NULL
@@ -431,6 +578,38 @@ impl Store {
                  );",
             )?;
             tx.pragma_update(None, "user_version", 6)?;
+            tx.commit()?;
+        }
+        // v0.2 Phase 1 (A): persisted reservations and idempotency keys.
+        // IF NOT EXISTS keeps a reset user_version with the tables already
+        // present (see the outcome migration test) from failing to reopen.
+        if version < 7 {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS reservations (
+                     id TEXT PRIMARY KEY,
+                     generation INTEGER NOT NULL,
+                     state TEXT NOT NULL,
+                     reserved_bytes INTEGER NOT NULL,
+                     lease_token_hash TEXT,
+                     ttl_s INTEGER NOT NULL,
+                     expires_at INTEGER NULL,
+                     idempotency_key TEXT NULL,
+                     params_hash TEXT NULL,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     diagnostic TEXT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS reservations_state_expires
+                     ON reservations (state, expires_at);
+                 CREATE TABLE IF NOT EXISTS idempotency_keys (
+                     key TEXT PRIMARY KEY,
+                     params_hash TEXT NOT NULL,
+                     response_json TEXT NOT NULL,
+                     created_at INTEGER NOT NULL
+                 );",
+            )?;
+            tx.pragma_update(None, "user_version", 7)?;
             tx.commit()?;
         }
         Ok(Self(db))
@@ -1124,6 +1303,740 @@ impl Store {
     }
 }
 
+type ReservationRow = (
+    String,
+    i64,
+    String,
+    i64,
+    Option<String>,
+    i64,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+    Option<String>,
+);
+
+impl Store {
+    fn reservation_from_row(row: ReservationRow) -> Result<ReservationRecord, ReservationError> {
+        let (
+            id,
+            generation,
+            state,
+            reserved_bytes,
+            lease_token_hash,
+            ttl_s,
+            expires_at,
+            idempotency_key,
+            params_hash,
+            created_at,
+            updated_at,
+            diagnostic,
+        ) = row;
+        let state = reservation_state_from_name(&state)?;
+        let reserved_bytes = u64::try_from(reserved_bytes).map_err(|_| {
+            ReservationError::Invalid(format!(
+                "negative reserved_bytes for reservation {id}: {reserved_bytes}"
+            ))
+        })?;
+        Ok(ReservationRecord {
+            id,
+            generation,
+            state,
+            reserved_bytes,
+            lease_token_hash,
+            ttl_s,
+            expires_at,
+            idempotency_key,
+            params_hash,
+            created_at,
+            updated_at,
+            diagnostic,
+        })
+    }
+
+    #[allow(dead_code)]
+    fn reservation_row(
+        db: &Connection,
+        id: &str,
+    ) -> Result<Option<ReservationRecord>, ReservationError> {
+        let row = db
+            .query_row(
+                "SELECT id, generation, state, reserved_bytes, lease_token_hash, ttl_s,
+                        expires_at, idempotency_key, params_hash, created_at, updated_at,
+                        diagnostic
+                 FROM reservations WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                        row.get(11)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(Self::reservation_from_row).transpose()
+    }
+
+    /// One reservation by id, or `None`. Unknown states and negative byte
+    /// counts in stored rows are diagnostics (`ReservationError::Invalid`),
+    /// never panics.
+    #[allow(dead_code)]
+    pub fn reservation(&self, id: &str) -> Result<Option<ReservationRecord>, ReservationError> {
+        Self::reservation_row(&self.0, id)
+    }
+
+    #[allow(dead_code)]
+    pub fn reservations(&self) -> Result<Vec<ReservationRecord>, ReservationError> {
+        let mut statement = self.0.prepare(
+            "SELECT id, generation, state, reserved_bytes, lease_token_hash, ttl_s,
+                    expires_at, idempotency_key, params_hash, created_at, updated_at, diagnostic
+             FROM reservations ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+                row.get(10)?,
+                row.get(11)?,
+            ))
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(Self::reservation_from_row(row?)?);
+        }
+        Ok(records)
+    }
+
+    #[allow(dead_code)]
+    pub fn reservations_in_states(
+        &self,
+        states: &[ReservationState],
+    ) -> Result<Vec<ReservationRecord>, ReservationError> {
+        Ok(self
+            .reservations()?
+            .into_iter()
+            .filter(|record| states.contains(&record.state))
+            .collect())
+    }
+
+    /// Create a reservation and queue it (Requested to Queued at
+    /// generation one) in one transaction. With an idempotency key, a
+    /// replay with the same parameters returns the stored response and
+    /// different parameters are an `IdempotencyConflict`.
+    #[allow(dead_code)]
+    pub fn create_reservation(
+        &mut self,
+        new: NewReservation,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        let ttl_s = resolve_ttl(new.ttl_s);
+        let params_hash = new
+            .params_hash
+            .clone()
+            .unwrap_or_else(|| reservation_params_hash(new.reserved_bytes, ttl_s));
+        if new.reserved_bytes > i64::MAX as u64 {
+            return Err(ReservationError::Invalid(format!(
+                "reserved_bytes {} exceeds the SQLite integer range",
+                new.reserved_bytes
+            )));
+        }
+        let id = match new.id {
+            Some(id) if !id.is_empty() => id,
+            _ => random_reservation_id()?,
+        };
+        let tx = self
+            .0
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM idempotency_keys WHERE created_at < ?1",
+            [now.saturating_sub(IDEMPOTENCY_RETENTION_S)],
+        )?;
+        if let Some(key) = &new.idempotency_key {
+            let existing = tx
+                .query_row(
+                    "SELECT params_hash, response_json FROM idempotency_keys WHERE key = ?1",
+                    [key],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            if let Some((stored_hash, response_json)) = existing {
+                if stored_hash != params_hash {
+                    return Err(ReservationError::IdempotencyConflict(key.clone()));
+                }
+                return Ok(serde_json::from_str(&response_json)?);
+            }
+        }
+        let record = ReservationRecord {
+            id: id.clone(),
+            generation: 1,
+            state: ReservationState::Queued,
+            reserved_bytes: new.reserved_bytes,
+            lease_token_hash: new.lease_token_hash.clone(),
+            ttl_s,
+            expires_at: None,
+            idempotency_key: new.idempotency_key.clone(),
+            params_hash: Some(params_hash.clone()),
+            created_at: now,
+            updated_at: now,
+            diagnostic: None,
+        };
+        tx.execute(
+            "INSERT INTO reservations (id, generation, state, reserved_bytes, lease_token_hash,
+                 ttl_s, expires_at, idempotency_key, params_hash, created_at, updated_at, diagnostic)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                record.id,
+                record.generation,
+                record.state.as_str(),
+                i64::try_from(record.reserved_bytes).map_err(|_| {
+                    ReservationError::Invalid("reserved_bytes out of range".into())
+                })?,
+                record.lease_token_hash,
+                record.ttl_s,
+                record.expires_at,
+                record.idempotency_key,
+                record.params_hash,
+                record.created_at,
+                record.updated_at,
+                record.diagnostic,
+            ],
+        )?;
+        if let Some(key) = &new.idempotency_key {
+            tx.execute(
+                "INSERT INTO idempotency_keys (key, params_hash, response_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![key, params_hash, serde_json::to_string(&record)?, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Apply one frozen state-machine event, persisted atomically:
+    /// one transaction, generation bumped by one, `expected_generation`
+    /// (when given) must match or the transition is discarded as stale.
+    /// Entering Reserved stamps the lease expiry; terminal states clear
+    /// it; CapacityRestored clears the diagnostic.
+    #[allow(dead_code)]
+    pub fn transition_reservation(
+        &mut self,
+        id: &str,
+        event: ReservationEvent,
+        expected_generation: Option<i64>,
+        now: i64,
+        diagnostic: Option<String>,
+    ) -> Result<ReservationRecord, ReservationError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = Self::reservation_row(&tx, id)?
+            .ok_or_else(|| ReservationError::NotFound(id.to_string()))?;
+        if let Some(expected) = expected_generation {
+            if expected != current.generation {
+                return Err(ReservationError::StaleGeneration {
+                    id: id.to_string(),
+                    expected,
+                    actual: current.generation,
+                });
+            }
+        }
+        let next = reservation_transition(current.state, event)
+            .map_err(ReservationError::InvalidTransition)?;
+        let expires_at = match next {
+            ReservationState::Reserved => Some(now.saturating_add(current.ttl_s)),
+            ReservationState::Released
+            | ReservationState::Failed
+            | ReservationState::Expired
+            | ReservationState::Rejected => None,
+            _ => current.expires_at,
+        };
+        let diagnostic_value: Option<Option<String>> =
+            if event == ReservationEvent::CapacityRestored {
+                Some(None)
+            } else {
+                diagnostic.clone().map(Some)
+            };
+        let changed = tx.execute(
+            "UPDATE reservations
+             SET state = ?3, generation = generation + 1, updated_at = ?4,
+                 expires_at = ?5,
+                 diagnostic = CASE WHEN ?6 = 1 THEN NULL
+                                   WHEN ?7 IS NOT NULL THEN ?7
+                                   ELSE diagnostic END
+             WHERE id = ?1 AND generation = ?2",
+            params![
+                id,
+                current.generation,
+                next.as_str(),
+                now,
+                expires_at,
+                i64::from(matches!(diagnostic_value, Some(None))),
+                diagnostic_value.flatten(),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(ReservationError::StaleGeneration {
+                id: id.to_string(),
+                expected: current.generation,
+                actual: current.generation.saturating_add(1),
+            });
+        }
+        tx.commit()?;
+        self.reservation(id)?
+            .ok_or_else(|| ReservationError::NotFound(id.to_string()))
+    }
+
+    #[allow(dead_code)]
+    fn transition(
+        &mut self,
+        id: &str,
+        event: ReservationEvent,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition_reservation(id, event, expected_generation, now, None)
+    }
+
+    /// Queued -> Reserved (admission fits). Stamps the lease TTL expiry.
+    #[allow(dead_code)]
+    pub fn fit_reservation(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition(id, ReservationEvent::Admit, expected_generation, now)
+    }
+
+    /// Reserved -> Starting. The lease token hash, when one was stored at
+    /// creation, must match. No second reservation is created (A-4).
+    #[allow(dead_code)]
+    pub fn claim_reservation(
+        &mut self,
+        id: &str,
+        lease_token_hash: Option<&str>,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        let current = self
+            .reservation(id)?
+            .ok_or_else(|| ReservationError::NotFound(id.to_string()))?;
+        if let Some(stored) = &current.lease_token_hash {
+            if lease_token_hash != Some(stored.as_str()) {
+                return Err(ReservationError::LeaseMismatch(id.to_string()));
+            }
+        }
+        self.transition(id, ReservationEvent::Claim, expected_generation, now)
+    }
+
+    /// Starting -> Active (launch succeeded and GO was given).
+    #[allow(dead_code)]
+    pub fn activate_reservation(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition(id, ReservationEvent::LaunchGo, expected_generation, now)
+    }
+
+    /// Starting -> Failed (launch failed before GO).
+    #[allow(dead_code)]
+    pub fn fail_reservation(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+        diagnostic: Option<String>,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition_reservation(
+            id,
+            ReservationEvent::LaunchFailed,
+            expected_generation,
+            now,
+            diagnostic,
+        )
+    }
+
+    /// Caller cancellation (-> Released from Requested/Queued/Reserved/
+    /// CapacityLost, per the frozen machine).
+    #[allow(dead_code)]
+    pub fn cancel_reservation(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition(id, ReservationEvent::Cancel, expected_generation, now)
+    }
+
+    /// Release a reservation. Active/Starting/Stopping follow the frozen
+    /// machine (Exit/Stop); a second release of an already terminal
+    /// reservation is a no-op that only persists a `duplicate_release`
+    /// diagnostic (generation unchanged), so duplicate completions are
+    /// discarded instead of corrupting state.
+    #[allow(dead_code)]
+    pub fn release_reservation(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        let current = self
+            .reservation(id)?
+            .ok_or_else(|| ReservationError::NotFound(id.to_string()))?;
+        if let Some(expected) = expected_generation {
+            if expected != current.generation {
+                return Err(ReservationError::StaleGeneration {
+                    id: id.to_string(),
+                    expected,
+                    actual: current.generation,
+                });
+            }
+        }
+        if current.state.is_terminal() {
+            if current.diagnostic.as_deref() == Some("duplicate_release") {
+                return Ok(current);
+            }
+            let tx = self
+                .0
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE reservations SET diagnostic = 'duplicate_release', updated_at = ?3
+                 WHERE id = ?1 AND generation = ?2",
+                params![id, current.generation, now],
+            )?;
+            if changed != 1 {
+                return Err(ReservationError::StaleGeneration {
+                    id: id.to_string(),
+                    expected: current.generation,
+                    actual: current.generation.saturating_add(1),
+                });
+            }
+            tx.commit()?;
+            return self
+                .reservation(id)?
+                .ok_or_else(|| ReservationError::NotFound(id.to_string()));
+        }
+        let event = match current.state {
+            ReservationState::Active | ReservationState::Stopping => ReservationEvent::Exit,
+            ReservationState::Starting => ReservationEvent::Stop,
+            ReservationState::Requested
+            | ReservationState::Queued
+            | ReservationState::Reserved
+            | ReservationState::CapacityLost => ReservationEvent::Cancel,
+            ReservationState::Evicted => {
+                return Err(ReservationError::InvalidTransition(InvalidTransition {
+                    from: ReservationState::Evicted,
+                    event: ReservationEvent::Cancel,
+                }))
+            }
+            ReservationState::Released
+            | ReservationState::Failed
+            | ReservationState::Expired
+            | ReservationState::Rejected => unreachable!("terminal handled above"),
+        };
+        self.transition_reservation(id, event, expected_generation, now, Some("released".into()))
+    }
+
+    /// Expire one reservation whose lease TTL has elapsed. Only Reserved
+    /// can expire; Active is never TTL-expired (ARCHITECTURE §4).
+    #[allow(dead_code)]
+    pub fn expire_reservation(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        let current = self
+            .reservation(id)?
+            .ok_or_else(|| ReservationError::NotFound(id.to_string()))?;
+        if current.state != ReservationState::Reserved {
+            return Err(ReservationError::InvalidTransition(InvalidTransition {
+                from: current.state,
+                event: ReservationEvent::LeaseExpired,
+            }));
+        }
+        match current.expires_at {
+            Some(expires_at) if expires_at <= now => {}
+            _ => {
+                return Err(ReservationError::Invalid(format!(
+                    "reservation {id} lease has not expired at {now}"
+                )))
+            }
+        }
+        self.transition_reservation(
+            id,
+            ReservationEvent::LeaseExpired,
+            expected_generation,
+            now,
+            Some("ttl_expired".into()),
+        )
+    }
+
+    /// Expire every Reserved reservation past its lease expiry.
+    #[allow(dead_code)]
+    pub fn expire_reservations(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<ReservationRecord>, ReservationError> {
+        let mut statement = self.0.prepare(
+            "SELECT id, generation FROM reservations
+             WHERE state = 'reserved' AND expires_at IS NOT NULL AND expires_at <= ?1
+             ORDER BY expires_at, id",
+        )?;
+        let rows = statement.query_map([now], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+        drop(statement);
+        let mut expired = Vec::new();
+        for (id, generation) in candidates {
+            if let Ok(record) = self.expire_reservation(&id, Some(generation), now) {
+                expired.push(record);
+            }
+        }
+        Ok(expired)
+    }
+
+    /// Queued -> CapacityLost (A-10) with a diagnostic.
+    #[allow(dead_code)]
+    pub fn mark_capacity_lost(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+        diagnostic: String,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition_reservation(
+            id,
+            ReservationEvent::CapacityLost,
+            expected_generation,
+            now,
+            Some(diagnostic),
+        )
+    }
+
+    /// CapacityLost -> Queued (capacity fits again); clears the diagnostic.
+    #[allow(dead_code)]
+    pub fn restore_capacity(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition(
+            id,
+            ReservationEvent::CapacityRestored,
+            expected_generation,
+            now,
+        )
+    }
+
+    /// Requested/CapacityLost -> Rejected (A-10 reject policy).
+    #[allow(dead_code)]
+    pub fn reject_reservation(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+        diagnostic: Option<String>,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition_reservation(
+            id,
+            ReservationEvent::Reject,
+            expected_generation,
+            now,
+            diagnostic,
+        )
+    }
+
+    /// Apply the A-10 policy for one waiting reservation against the
+    /// tightest domain budget `T_eff - H`: `lost` when
+    /// `reserved_bytes > tightest_budget_bytes`. Wait marks/restores;
+    /// reject first marks CapacityLost, then Rejected (the frozen machine
+    /// has no Queued -> Rejected edge). Returns the resulting record, or
+    /// `None` when no transition was needed.
+    #[allow(dead_code)]
+    pub fn apply_capacity_policy(
+        &mut self,
+        record: &ReservationRecord,
+        tightest_budget_bytes: i128,
+        policy: CapacityLostPolicy,
+        now: i64,
+        diagnostic: String,
+    ) -> Result<Option<ReservationRecord>, ReservationError> {
+        let lost = i128::from(record.reserved_bytes) > tightest_budget_bytes;
+        match (record.state, lost, policy) {
+            (ReservationState::Queued, true, CapacityLostPolicy::Wait) => {
+                Ok(Some(self.mark_capacity_lost(
+                    record.id.as_str(),
+                    Some(record.generation),
+                    now,
+                    diagnostic,
+                )?))
+            }
+            (ReservationState::Queued, true, CapacityLostPolicy::Reject) => {
+                let marked = self.mark_capacity_lost(
+                    record.id.as_str(),
+                    Some(record.generation),
+                    now,
+                    diagnostic.clone(),
+                )?;
+                Ok(Some(self.reject_reservation(
+                    record.id.as_str(),
+                    Some(marked.generation),
+                    now,
+                    Some(diagnostic),
+                )?))
+            }
+            (ReservationState::CapacityLost, true, CapacityLostPolicy::Reject) => {
+                Ok(Some(self.reject_reservation(
+                    record.id.as_str(),
+                    Some(record.generation),
+                    now,
+                    Some(diagnostic),
+                )?))
+            }
+            (ReservationState::CapacityLost, false, _) => Ok(Some(self.restore_capacity(
+                record.id.as_str(),
+                Some(record.generation),
+                now,
+            )?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Stop requested (Starting -> Stopping, Active -> Released).
+    #[allow(dead_code)]
+    pub fn stop_reservation(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition(id, ReservationEvent::Stop, expected_generation, now)
+    }
+
+    /// Active -> Evicted under pressure.
+    #[allow(dead_code)]
+    pub fn evict_reservation(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition(id, ReservationEvent::Evict, expected_generation, now)
+    }
+
+    /// Evicted -> Queued for re-admission.
+    #[allow(dead_code)]
+    pub fn requeue_reservation(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition(id, ReservationEvent::Requeue, expected_generation, now)
+    }
+
+    /// Requested -> Queued (creation already lands in Queued; exposed for
+    /// completeness of the frozen machine).
+    #[allow(dead_code)]
+    pub fn queue_reservation(
+        &mut self,
+        id: &str,
+        expected_generation: Option<i64>,
+        now: i64,
+    ) -> Result<ReservationRecord, ReservationError> {
+        self.transition(id, ReservationEvent::Queue, expected_generation, now)
+    }
+
+    /// Stored idempotency response for `key`, if any.
+    #[allow(dead_code)]
+    pub fn idempotency_replay(
+        &self,
+        key: &str,
+    ) -> Result<Option<(String, String)>, ReservationError> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT params_hash, response_json FROM idempotency_keys WHERE key = ?1",
+                [key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Record an idempotency response. Same key + same parameters is a
+    /// replay no-op; same key + different parameters conflicts.
+    #[allow(dead_code)]
+    pub fn idempotency_store(
+        &mut self,
+        key: &str,
+        params_hash: &str,
+        response_json: &str,
+        now: i64,
+    ) -> Result<(), ReservationError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT params_hash FROM idempotency_keys WHERE key = ?1",
+                [key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(stored) = existing {
+            if stored != params_hash {
+                return Err(ReservationError::IdempotencyConflict(key.to_string()));
+            }
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO idempotency_keys (key, params_hash, response_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![key, params_hash, response_json, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete idempotency keys older than the 24 h retention. Returns the
+    /// number of rows removed.
+    #[allow(dead_code)]
+    pub fn prune_idempotency_keys(&self, now: i64) -> Result<usize, ReservationError> {
+        Ok(self.0.execute(
+            "DELETE FROM idempotency_keys WHERE created_at < ?1",
+            [now.saturating_sub(IDEMPOTENCY_RETENTION_S)],
+        )?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,7 +2182,7 @@ mod tests {
                     .0
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap();
-                assert_eq!(version_after, 6);
+                assert_eq!(version_after, 7);
                 let has_unique_partial_index: bool = store
                     .0
                     .query_row(
@@ -1929,7 +2842,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            7
         );
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": "test", "provider": "test-agent", "repo": "/repo",
@@ -1995,5 +2908,546 @@ mod tests {
                 .unwrap(),
             99
         );
+    }
+
+    fn reservation_store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("db")).unwrap();
+        (directory, store)
+    }
+
+    fn new_reservation(id: &str, bytes: u64) -> NewReservation {
+        NewReservation {
+            id: Some(id.into()),
+            reserved_bytes: bytes,
+            ..NewReservation::default()
+        }
+    }
+
+    #[test]
+    fn migration7_preserves_v6_rows_and_reopen_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        // Build a v6-shaped database the way Store::open leaves one at
+        // version 6, minus the migration-7 tables, with v0.1 rows in it.
+        let mut store = Store::open(&path).unwrap();
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": "old-agent", "provider": "codex", "repo": "/repo",
+            "state": "Done", "priority": "interactive", "estimate": 100, "memory_max": 200
+        }))
+        .unwrap();
+        store.save(&agent, None).unwrap();
+        store
+            .sample_once(
+                "sig",
+                &Sample {
+                    peak_bytes: 600,
+                    cpu_usec: 95,
+                    memory_source: UsageSource::Cgroup,
+                    cpu_source: UsageSource::Cgroup,
+                },
+                "sample-1",
+            )
+            .unwrap();
+        store
+            .0
+            .execute_batch("DROP TABLE reservations; DROP TABLE idempotency_keys;")
+            .unwrap();
+        store.0.pragma_update(None, "user_version", 6).unwrap();
+        drop(store);
+
+        for _ in 0..2 {
+            let mut store = Store::open(&path).unwrap();
+            let version: u32 = store
+                .0
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 7);
+            // v0.1 rows are intact.
+            assert_eq!(
+                store.agent(&AgentId("old-agent".into())).unwrap().id.0,
+                "old-agent"
+            );
+            assert_eq!(store.samples("sig").unwrap().len(), 1);
+            // New tables exist and start empty.
+            assert!(store.reservations().unwrap().is_empty());
+            let idem: i64 = store
+                .0
+                .query_row("SELECT COUNT(*) FROM idempotency_keys", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(idem, 0);
+            // And the new tables are usable after migration.
+            let created = store
+                .create_reservation(new_reservation("after-migration", 10), 100)
+                .unwrap();
+            assert_eq!(created.state, ReservationState::Queued);
+            store.0.execute("DELETE FROM reservations", []).unwrap();
+        }
+    }
+
+    #[test]
+    fn create_lands_queued_with_clamped_ttl_and_random_ids() {
+        let (_directory, mut store) = reservation_store();
+        let record = store
+            .create_reservation(new_reservation("r1", 100), 1000)
+            .unwrap();
+        assert_eq!(record.state, ReservationState::Queued);
+        assert_eq!(record.generation, 1);
+        assert_eq!(record.ttl_s, 60);
+        assert_eq!(record.expires_at, None);
+        assert_eq!(record.created_at, 1000);
+
+        let clamped = store
+            .create_reservation(
+                NewReservation {
+                    ttl_s: Some(99_999),
+                    ..new_reservation("r2", 100)
+                },
+                1000,
+            )
+            .unwrap();
+        assert_eq!(clamped.ttl_s, RESERVATION_TTL_MAX_S);
+
+        let random = store
+            .create_reservation(
+                NewReservation {
+                    reserved_bytes: 5,
+                    ..NewReservation::default()
+                },
+                1000,
+            )
+            .unwrap();
+        assert_eq!(random.id.len(), 32);
+        assert_ne!(random.id, "r1");
+        let reread = store.reservation(&random.id).unwrap().unwrap();
+        assert_eq!(reread, random);
+    }
+
+    #[test]
+    fn every_frozen_transition_is_persisted_or_refused_by_the_store() {
+        let (_directory, mut store) = reservation_store();
+        for from in ReservationState::ALL {
+            for event in ReservationEvent::ALL {
+                let id = format!("seed-{from:?}-{event:?}");
+                store
+                    .0
+                    .execute(
+                        "INSERT INTO reservations (id, generation, state, reserved_bytes,
+                             lease_token_hash, ttl_s, expires_at, idempotency_key, params_hash,
+                             created_at, updated_at, diagnostic)
+                         VALUES (?1, 5, ?2, 100, NULL, 60, NULL, NULL, NULL, 10, 10, NULL)",
+                        params![id, from.as_str()],
+                    )
+                    .unwrap();
+                let expected = reservation_transition(from, event);
+                let result = store.transition_reservation(&id, event, Some(5), 20, None);
+                let persisted = store.reservation(&id).unwrap().unwrap();
+                match expected {
+                    Ok(next) => {
+                        let record = result.unwrap();
+                        assert_eq!(record.state, next, "{from:?} --{event:?}");
+                        assert_eq!(persisted.state, next, "{from:?} --{event:?}");
+                        assert_eq!(persisted.generation, 6, "{from:?} --{event:?}");
+                        assert_eq!(persisted.updated_at, 20);
+                        if next == ReservationState::Reserved {
+                            assert_eq!(persisted.expires_at, Some(20 + 60));
+                        }
+                    }
+                    Err(_) => {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(ReservationError::InvalidTransition(error))
+                                    if error.from == from && error.event == event
+                            ),
+                            "{from:?} --{event:?}: {result:?}"
+                        );
+                        assert_eq!(persisted.state, from, "{from:?} --{event:?}");
+                        assert_eq!(persisted.generation, 5, "{from:?} --{event:?}");
+                    }
+                }
+                store
+                    .0
+                    .execute("DELETE FROM reservations WHERE id = ?1", [&id])
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn lifecycle_lease_claim_activate_and_duplicate_completion() {
+        let (_directory, mut store) = reservation_store();
+        let created = store
+            .create_reservation(
+                NewReservation {
+                    lease_token_hash: Some("lease-hash".into()),
+                    ..new_reservation("life", 500)
+                },
+                100,
+            )
+            .unwrap();
+        let reserved = store
+            .fit_reservation("life", Some(created.generation), 110)
+            .unwrap();
+        assert_eq!(reserved.state, ReservationState::Reserved);
+        assert_eq!(reserved.expires_at, Some(110 + 60));
+
+        // Wrong lease is refused and changes nothing.
+        let denied = store.claim_reservation("life", Some("wrong"), Some(reserved.generation), 120);
+        assert!(matches!(denied, Err(ReservationError::LeaseMismatch(_))));
+        assert_eq!(
+            store.reservation("life").unwrap().unwrap().state,
+            ReservationState::Reserved
+        );
+
+        let starting = store
+            .claim_reservation("life", Some("lease-hash"), Some(reserved.generation), 120)
+            .unwrap();
+        assert_eq!(starting.state, ReservationState::Starting);
+        // No second reservation row was created by the claim.
+        assert_eq!(store.reservations().unwrap().len(), 1);
+
+        let active = store
+            .activate_reservation("life", Some(starting.generation), 130)
+            .unwrap();
+        assert_eq!(active.state, ReservationState::Active);
+
+        let released = store
+            .release_reservation("life", Some(active.generation), 140)
+            .unwrap();
+        assert_eq!(released.state, ReservationState::Released);
+        assert_eq!(released.expires_at, None);
+        let generation = released.generation;
+
+        // Duplicate completion: second release is a no-op + diagnostic.
+        let again = store
+            .release_reservation("life", Some(generation), 150)
+            .unwrap();
+        assert_eq!(again.state, ReservationState::Released);
+        assert_eq!(again.generation, generation);
+        assert_eq!(again.diagnostic.as_deref(), Some("duplicate_release"));
+        let third = store.release_reservation("life", None, 160).unwrap();
+        assert_eq!(third.generation, generation);
+    }
+
+    #[test]
+    fn stale_generation_completions_are_discarded() {
+        let (_directory, mut store) = reservation_store();
+        let created = store
+            .create_reservation(new_reservation("stale", 10), 0)
+            .unwrap();
+        let reserved = store.fit_reservation("stale", Some(1), 1).unwrap();
+        for result in [
+            store.claim_reservation("stale", None, Some(created.generation), 2),
+            store.release_reservation("stale", Some(created.generation), 2),
+            store.cancel_reservation("stale", Some(99), 2),
+        ] {
+            assert!(
+                matches!(result, Err(ReservationError::StaleGeneration { .. })),
+                "{result:?}"
+            );
+        }
+        let persisted = store.reservation("stale").unwrap().unwrap();
+        assert_eq!(persisted.state, ReservationState::Reserved);
+        assert_eq!(persisted.generation, reserved.generation);
+    }
+
+    #[test]
+    fn ttl_expires_reserved_but_never_active() {
+        let (_directory, mut store) = reservation_store();
+        store
+            .create_reservation(new_reservation("ttl", 10), 0)
+            .unwrap();
+        let reserved = store.fit_reservation("ttl", None, 100).unwrap();
+        assert_eq!(reserved.expires_at, Some(160));
+        // Not yet expired.
+        assert!(store.expire_reservations(159).unwrap().is_empty());
+        assert!(matches!(
+            store.expire_reservation("ttl", None, 159),
+            Err(ReservationError::Invalid(_))
+        ));
+        let expired = store.expire_reservations(160).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].state, ReservationState::Expired);
+        assert_eq!(expired[0].expires_at, None);
+
+        // An Active reservation outlives its original expiry untouched.
+        store
+            .create_reservation(new_reservation("live", 10), 0)
+            .unwrap();
+        store.fit_reservation("live", None, 100).unwrap();
+        store.claim_reservation("live", None, None, 110).unwrap();
+        store.activate_reservation("live", None, 120).unwrap();
+        assert!(store.expire_reservations(10_000).unwrap().is_empty());
+        assert_eq!(
+            store.reservation("live").unwrap().unwrap().state,
+            ReservationState::Active
+        );
+        assert!(matches!(
+            store.expire_reservation("live", None, 10_000),
+            Err(ReservationError::InvalidTransition(_))
+        ));
+    }
+
+    #[test]
+    fn cancel_and_evict_paths_follow_the_machine() {
+        let (_directory, mut store) = reservation_store();
+        store
+            .create_reservation(new_reservation("c1", 10), 0)
+            .unwrap();
+        store.fit_reservation("c1", None, 1).unwrap();
+        let cancelled = store.cancel_reservation("c1", None, 2).unwrap();
+        assert_eq!(cancelled.state, ReservationState::Released);
+
+        store
+            .create_reservation(new_reservation("c2", 10), 0)
+            .unwrap();
+        store.fit_reservation("c2", None, 1).unwrap();
+        store.claim_reservation("c2", None, None, 2).unwrap();
+        store.activate_reservation("c2", None, 3).unwrap();
+        let evicted = store.evict_reservation("c2", None, 4).unwrap();
+        assert_eq!(evicted.state, ReservationState::Evicted);
+        // Evicted cannot be released directly; it requeues first.
+        assert!(store.release_reservation("c2", None, 5).is_err());
+        let queued = store.requeue_reservation("c2", None, 6).unwrap();
+        assert_eq!(queued.state, ReservationState::Queued);
+    }
+
+    #[test]
+    fn capacity_policy_wait_reject_and_restore() {
+        let (_directory, mut store) = reservation_store();
+        // Tightest budget is T_eff - H = 85 with nothing running.
+        let created = store
+            .create_reservation(new_reservation("cap", 90), 0)
+            .unwrap();
+        let unchanged = store
+            .apply_capacity_policy(&created, 200, CapacityLostPolicy::Wait, 1, "diag".into())
+            .unwrap();
+        assert!(unchanged.is_none());
+
+        let lost = store
+            .apply_capacity_policy(
+                &created,
+                85,
+                CapacityLostPolicy::Wait,
+                2,
+                "capacity_lost: tightest".into(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(lost.state, ReservationState::CapacityLost);
+        assert_eq!(lost.diagnostic.as_deref(), Some("capacity_lost: tightest"));
+        assert_eq!(lost.generation, created.generation + 1);
+
+        // Still lost under wait: no transition.
+        assert!(store
+            .apply_capacity_policy(&lost, 85, CapacityLostPolicy::Wait, 3, "diag".into())
+            .unwrap()
+            .is_none());
+
+        // Capacity returns: back to Queued, diagnostic cleared.
+        let restored = store
+            .apply_capacity_policy(&lost, 1000, CapacityLostPolicy::Wait, 4, "diag".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.state, ReservationState::Queued);
+        assert_eq!(restored.diagnostic, None);
+
+        // Reject: Queued -> CapacityLost -> Rejected.
+        let created = store
+            .create_reservation(new_reservation("cap2", 90), 0)
+            .unwrap();
+        let rejected = store
+            .apply_capacity_policy(
+                &created,
+                85,
+                CapacityLostPolicy::Reject,
+                5,
+                "too big".into(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected.state, ReservationState::Rejected);
+        assert_eq!(rejected.generation, created.generation + 2);
+        assert_eq!(rejected.expires_at, None);
+    }
+
+    #[test]
+    fn idempotency_replay_conflict_and_pruning() {
+        let (_directory, mut store) = reservation_store();
+        let first = store
+            .create_reservation(
+                NewReservation {
+                    idempotency_key: Some("key-1".into()),
+                    ..new_reservation("idem-base", 100)
+                },
+                1000,
+            )
+            .unwrap();
+        // Same key + same params replays the stored response (same id),
+        // even though the caller passed a different would-be id.
+        let replay = store
+            .create_reservation(
+                NewReservation {
+                    idempotency_key: Some("key-1".into()),
+                    ..new_reservation("idem-other", 100)
+                },
+                2000,
+            )
+            .unwrap();
+        assert_eq!(replay.id, first.id);
+        assert_eq!(store.reservations().unwrap().len(), 1);
+
+        // Same key + different params is an error and creates nothing.
+        let conflict = store.create_reservation(
+            NewReservation {
+                idempotency_key: Some("key-1".into()),
+                ..new_reservation("idem-conflict", 200)
+            },
+            3000,
+        );
+        assert!(matches!(
+            conflict,
+            Err(ReservationError::IdempotencyConflict(_))
+        ));
+        assert_eq!(store.reservations().unwrap().len(), 1);
+
+        // Standalone store/replay/conflict surface.
+        store.idempotency_store("key-2", "h1", "{}", 1000).unwrap();
+        store.idempotency_store("key-2", "h1", "{}", 1001).unwrap();
+        assert!(matches!(
+            store.idempotency_store("key-2", "h2", "{}", 1002),
+            Err(ReservationError::IdempotencyConflict(_))
+        ));
+        assert_eq!(
+            store.idempotency_replay("key-2").unwrap(),
+            Some(("h1".into(), "{}".into()))
+        );
+
+        // Pruning: only rows strictly older than 24 h are removed.
+        let cutoff = 1000 + IDEMPOTENCY_RETENTION_S;
+        assert_eq!(store.prune_idempotency_keys(cutoff).unwrap(), 0);
+        assert_eq!(store.prune_idempotency_keys(cutoff + 1).unwrap(), 2);
+        assert_eq!(store.idempotency_replay("key-1").unwrap(), None);
+
+        // Creation also prunes expired keys before inserting.
+        store.idempotency_store("stale", "h", "{}", 0).unwrap();
+        store
+            .create_reservation(
+                NewReservation {
+                    idempotency_key: Some("fresh".into()),
+                    ..new_reservation("after-prune", 1)
+                },
+                IDEMPOTENCY_RETENTION_S + 1,
+            )
+            .unwrap();
+        assert_eq!(store.idempotency_replay("stale").unwrap(), None);
+        assert!(store.idempotency_replay("fresh").unwrap().is_some());
+    }
+
+    #[test]
+    fn bad_rows_are_diagnostics_not_panics() {
+        let (_directory, mut store) = reservation_store();
+        store
+            .0
+            .execute(
+                "INSERT INTO reservations (id, generation, state, reserved_bytes, ttl_s,
+                     created_at, updated_at) VALUES ('bogus', 1, 'not_a_state', 10, 60, 0, 0)",
+                [],
+            )
+            .unwrap();
+        let error = store.reservation("bogus").unwrap_err().to_string();
+        assert!(error.contains("unknown reservation state"), "{error}");
+        store
+            .0
+            .execute(
+                "INSERT INTO reservations (id, generation, state, reserved_bytes, ttl_s,
+                     created_at, updated_at) VALUES ('neg', 1, 'queued', -5, 60, 0, 0)",
+                [],
+            )
+            .unwrap();
+        let error = store.reservation("neg").unwrap_err().to_string();
+        assert!(error.contains("negative reserved_bytes"), "{error}");
+        assert!(matches!(
+            store.fit_reservation("bogus", None, 0),
+            Err(ReservationError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn concurrent_fit_and_cancel_exactly_one_wins() {
+        use std::sync::Barrier;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        let mut seed = Store::open(&path).unwrap();
+        seed.create_reservation(new_reservation("race", 100), 0)
+            .unwrap();
+        drop(seed);
+
+        let barrier = Barrier::new(2);
+        let fit_path = path.clone();
+        let cancel_path = path.clone();
+        std::thread::scope(|scope| {
+            let fits = scope.spawn(|| {
+                let mut store = Store::open(&fit_path).unwrap();
+                barrier.wait();
+                store.fit_reservation("race", Some(1), 10)
+            });
+            let cancels = scope.spawn(|| {
+                let mut store = Store::open(&cancel_path).unwrap();
+                barrier.wait();
+                store.cancel_reservation("race", Some(1), 10)
+            });
+            let fit = fits.join().unwrap();
+            let cancel = cancels.join().unwrap();
+            let wins = usize::from(fit.is_ok()) + usize::from(cancel.is_ok());
+            assert_eq!(wins, 1, "fit={fit:?} cancel={cancel:?}");
+        });
+
+        let store = Store::open(&path).unwrap();
+        let persisted = store.reservation("race").unwrap().unwrap();
+        assert_eq!(persisted.generation, 2);
+        assert!(matches!(
+            persisted.state,
+            ReservationState::Reserved | ReservationState::Released
+        ));
+    }
+
+    #[test]
+    fn crash_mid_transaction_keeps_the_last_committed_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .create_reservation(new_reservation("crash", 100), 0)
+                .unwrap();
+            store.fit_reservation("crash", None, 10).unwrap();
+            // Simulate a crash after an uncommitted write: the transaction
+            // is dropped without commit and the store with it.
+            let tx = store.0.unchecked_transaction().unwrap();
+            tx.execute(
+                "UPDATE reservations SET state = 'released', generation = 99 WHERE id = 'crash'",
+                [],
+            )
+            .unwrap();
+            drop(tx);
+        }
+        let mut store = Store::open(&path).unwrap();
+        let persisted = store.reservation("crash").unwrap().unwrap();
+        assert_eq!(persisted.state, ReservationState::Reserved);
+        assert_eq!(persisted.generation, 2);
+        assert_eq!(persisted.expires_at, Some(70));
+
+        // A committed transition survives a clean reopen, no leaked R
+        // beyond the persisted reservation itself.
+        store.cancel_reservation("crash", None, 20).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let persisted = store.reservation("crash").unwrap().unwrap();
+        assert_eq!(persisted.state, ReservationState::Released);
+        assert_eq!(persisted.expires_at, None);
     }
 }

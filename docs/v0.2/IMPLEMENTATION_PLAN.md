@@ -43,7 +43,7 @@
 - [ ] 기술적 타당성 스파이크 (Phase 1 시작 전, 각 1~2시간, 결과는 EVIDENCE):
   - SP-1 fd 전달: `SCM_RIGHTS`로 받은 파이프·소켓·tty fd를 다른 세션의 자식에 주었을 때 바이너리 스트림, EOF, `SIGPIPE`, 종료 코드 전달이 맞는지 (합성 워크로드)
   - SP-2 Pty: 데몬이 만든 PTY의 master를 클라이언트로 넘겨 중계할 때 `/dev/tty` 사용 CLI, SIGWINCH, ^C 동작
-  - SP-3 위임 scope 안 하위 cgroup: 테스트용 `systemd-run --user --scope -p Delegate=yes` scope를 직접 만들어 payload가 자기를 leaf로 옮기고 `subtree_control`에 `+memory +cpu`를 켜고 `memory.max`를 쓰는지, `systemctl --user daemon-reload`·scope 속성 변경 뒤에도 유지되는지 (실행 중 T3 scope는 건드리지 않음)
+  - SP-3 **통과 (2026-12-10, DECISIONS L3·D77)** 위임 scope 안 하위 cgroup: 테스트용 `systemd-run --user --scope -p Delegate=yes` scope를 직접 만들어 payload가 자기를 leaf로 옮기고 `subtree_control`에 `+memory +cpu`를 켜고 `memory.max`를 쓰는지, `systemctl --user daemon-reload`·scope 속성 변경 뒤에도 유지되는지 (실행 중 T3 scope는 건드리지 않음)
   - SP-5 상한 있는 slice 아래에서 Standalone 거절(`parent_limit_escape`)과 Nested 도메인 계산이 맞는지 (테스트용 slice, `MemoryMax` 작게)
   - SP-4 supervisor 종료 상태 파일과 데몬 재시작 뒤 회수
 - **종료 조건:** 사용자 설계 승인 + 열린 질문 Q1~Q4 답변 + SP-1~SP-4 결과가 설계를 뒤집지 않음 (뒤집으면 설계 수정 후 재승인)
@@ -110,10 +110,13 @@
 | Critical·High 0 | 최종 리뷰 보고서 |
 | v0.1 회귀 없음 | v0.1 테스트 전체 + Terminal 모드 smoke |
 | 실제 cgroup 검증 | `--ignored` 실 cgroup 테스트 + smoke |
-| Claude Code·Gemini CLI 호환 | V-5 L1·L2 결과 (Gemini는 Linux 설치 선행) |
+| 필수 provider 호환 (Codex, OpenCode, Claude Code, Gemini CLI, 사용자 정의) | V-5 L1·L2 결과, 실제 호출 장부 (provider당 ≤10, D76) |
+| 최선 provider (Copilot, Aider, Cursor, Qwen) | 검증된 항목만 표시, 나머지 `unverified`/BLOCKED (D73) |
+| Core 무수정 범용성 | 설정만 L1 + adapter만 L2, Core 경로 diff 0 가드 (D74) |
+| Platform Backend 경계 | 가짜 백엔드 Core 테스트, Core `cfg(target_os)` 0 (D71) |
 | provider 지원 수준 문서화 | PROVIDER_COMPATIBILITY "검증된 수준" |
 | 사용자 정의 CLI | generic adapter L1 테스트 |
-| T3 Code·Orca 통합 | I-6 테스트 결과 (Orca는 Q2 결정 범위) |
+| T3 Code·Orca 통합 | I-6 테스트 결과 (Orca는 WSL 안 워커, GUI 불가 시 BLOCKED, D72) |
 | GUI 텔레메트리 | Phase 4 검증 |
 | 자원 누수·중복 예약 없음 | 장애 주입 불변식 + 장시간 테스트 |
 | 장애 복구 | O-3 시나리오 결과 |

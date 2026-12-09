@@ -151,7 +151,8 @@ Vivarium을 특정 코딩 CLI용 자원 관리 도구에서 **어떤 AI 에이�
 | K-10 | Idle dev server 감지 미구현 (메모리 대응이 제한에서 바로 축출로) | README Known gaps | A | 권장 |
 | K-11 | 장시간 스트레스 테스트 미실시 | README Notice | 리뷰·벤치 | 필수 (§2.9) |
 | K-12 | Docker Desktop·원격 Docker 미검증 | README | G | 문서화 (검증 가능 환경이 없으면 BLOCKED로 기록) |
-| K-13 | macOS 플랫폼 (설계 문서 "v0.2") | DD | — | **사용자 결정 필요** (§3 C4) |
+| K-13 | macOS 플랫폼 (설계 문서 "v0.2") | DD | v0.3 | **v0.3로 이관 (D71, 2026-12-10 승인)** |
+| K-14 | Platform Backend 경계: 자원 도메인·프로세스 신원·터미널 백엔드를 `vivarium-sys` trait 뒤로, Core는 trait에만 의존, 가짜 백엔드로 Core 테스트, Core에 `cfg(target_os)` 0 | D71 | 필수 | v0.2 |
 
 ### 2.9 검증과 릴리스
 
@@ -186,7 +187,10 @@ Vivarium을 특정 코딩 CLI용 자원 관리 도구에서 **어떤 AI 에이�
 | C12 | v0.1 D30 저장소 설정 신뢰 경계 vs N-4 사용자 정의 provider와 N-7 정책 API | provider 정의(`command`, `args`, hooks)는 전역 설정에서만. API로 provider를 등록하지 못한다 (정책 API는 기존 신뢰 계층과 같은 권한: 본인 UID 소켓 = 전역 설정 작성자와 같은 신뢰 수준). 저장소 설정은 v0.1과 같은 tighten-only |
 | C13 | N-4 예시의 `[providers.custom]`과 기존 `[agents.<name>]` (`cmd`, `hooks`, 자원 키) | 새 테이블을 만들지 않는다. **`[agents.<name>]`을 확장**해 `adapter`, `args`, `mode` 키를 더한다. `cmd`는 그대로 받는다 (하위 호환). ARCHITECTURE §6 |
 
-## 4. 열린 질문 (사용자 결정 필요)
+## 4. 사용자 결정 (2026-12-10 승인, DECISIONS D71~D76)
+
+아래 네 질문은 모두 답을 받았다. 원래 질문은 기록으로 남긴다.
+
 
 1. **macOS (C4):** v0.2 Release Gate에서 빼고 v0.3로 옮겨도 되는가?
 2. **Orca (C9):** Orca가 Windows 앱이고 확장 지점이 없으면, Orca 통합을 "WSL 쪽 워커 실행 제어 + GUI는 BLOCKED"로 줄여도 되는가?

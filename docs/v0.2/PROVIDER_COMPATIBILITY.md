@@ -25,16 +25,18 @@ L3는 provider 속성이 아니라 (provider × 하네스) 조합의 속성이�
 
 | Provider | 이 호스트 | 최신 (확인일) | 조사상 가능 | 검증된 수준 | Release Gate |
 |---|---|---|---|---|---|
-| OpenAI Codex CLI | 0.172.0 Linux (LOCAL) | 0.175.0 (2026-12-09) | L2 | v0.1 README에서 지원 표시 (Terminal + notify 훅). v0.2 기준으로 재검증 필요 | 회귀 |
+| OpenAI Codex CLI | 0.172.0 Linux (LOCAL) | 0.175.0 (2026-12-09) | L2 | v0.1 README에서 지원 표시 (Terminal + notify 훅). v0.2 기준으로 재검증 필요 | **필수** |
 | Anthropic Claude Code | 2.1.339 Linux ELF (LOCAL) | 2.1.340 (2026-12-08) | L2 | 미검증 | **필수** |
-| Google Gemini CLI | **Linux 설치 없음.** Windows npm shim 0.45.2만 보임 (`--version` 6.3 s) | 0.73.0 (2026-12-08) | L2 (Linux 설치 후) | 미검증 · **현재 BLOCKED** | **필수** |
-| OpenCode | v2.3.2 Linux (LOCAL) | v2.5.0 (2026-12-09) | L2 | v0.1 README에서 지원 표시 (Terminal). v0.2 기준으로 재검증 필요 | 회귀 |
-| GitHub Copilot CLI (`@github/copilot`) | Windows shim 1.0.61만 | 1.0.123 (2026-12-08) | L2 | 미검증 · Linux 설치 필요 | 선택 |
-| Aider | 없음 | 0.86.2 (2026-02-12) | L1 + 부분 L2 (구조화 출력·세션 ID 없음, upstream 미지원) | 미검증 | 선택 |
-| Cursor CLI (`cursor-agent`) | 없음 | 설치 스크립트 2026.12.04 | L2 (문서상, `--help` 미확인) | 미검증 | 선택 |
-| Qwen Code | 없음 | 0.29.7 (2026-12-08) | L2 | 미검증 | 선택 |
+| Google Gemini CLI | **Linux 설치 없음.** Windows npm shim 0.45.2만 보임 (`--version` 6.3 s) | 0.73.0 (2026-12-08) | L2 (Linux 설치 후) | 미검증 · Linux 설치 전 BLOCKED (D75로 설치 승인) | **필수** |
+| OpenCode | v2.3.2 Linux (LOCAL) | v2.5.0 (2026-12-09) | L2 | v0.1 README에서 지원 표시 (Terminal). v0.2 기준으로 재검증 필요 | **필수** |
+| GitHub Copilot CLI (`@github/copilot`) | Windows shim 1.0.61만 | 1.0.123 (2026-12-08) | L2 | 미검증 · Linux 설치 필요 (D75 승인) | 최선 |
+| Aider | 없음 | 0.86.2 (2026-02-12) | L1 + 부분 L2 (구조화 출력·세션 ID 없음, upstream 미지원) | 미검증 | 최선 |
+| Cursor CLI (`cursor-agent`) | 없음 | 설치 스크립트 2026.12.04 | L2 (문서상, `--help` 미확인) | 미검증 | 최선 |
+| Qwen Code | 없음 | 0.29.7 (2026-12-08) | L2 | 미검증 | 최선 |
 | 사용자 정의 CLI | — | — | L1 | 미검증 | **필수** (L1) |
 | `gh copilot` 확장 (구) | 없음 | 2025-10-25 퇴역 (DOCS) | 대상 아님 | — | — |
+
+Release Gate 열 (D73): **필수** = 이 수준을 검증해야 v0.2 릴리스. **최선** = 가능한 범위까지 구현·검증하고, 검증된 항목만 표시. 최종 표는 "실행 가능(L1 launch)"과 "정식 Provider Integration(L2 항목별 verified)"을 별도 열로 나눈다. 실제 AI 호출은 provider당 10회 이내 (D76).
 
 ## 3. Provider별 L2 항목
 

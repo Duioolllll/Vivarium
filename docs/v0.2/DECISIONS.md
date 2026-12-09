@@ -37,6 +37,13 @@
 | D68 | 확정 (D44) | 텔레메트리 계층 path = Host → Harness → Session → Worker (→ Build, Docker). 상위 값은 실측 우선, 없으면 `derived`, 모르면 `unavailable` | 사용자 지시 PL-9 | 평면 워커 목록만 |
 | D69 | 제안 | 거절 진단 코드 집합: `cgroup_v1`, `not_delegated`, `foreign_owner`, `not_sole_process`, `threaded_cgroup`, `controller_missing:<c>`, `controller_enable_failed`, `controller_lost`(런타임), `parent_limit_escape`, `accounting_overlap`, `windows_binary`, `no_systemd_user`. CLI 종료 코드 78, RPC `-32015` | PL-7 | 자유 문장 오류만 |
 | D70 | 제안 | DaemonSpawn(fd 전달)은 PID를 추적하지 않는 호출자(SDK, 스크립트, `worker.start`)용으로 유지. `tracks_pid` 하네스에는 쓰지 않음 | D44 개정 뒤에도 바이트 경로 밖 headless 실행에 필요 | 폐기(SDK가 직접 실행할 수단이 없어짐) |
+| D71 | **확정 (2026-12-10)** | macOS 정식 지원은 v0.3로 옮긴다. v0.2는 **Platform Backend 경계를 끝낸다**: 자원 도메인(만들기·한도·kill·이벤트·사용량·압박), 프로세스 신원(start time·boot id), 터미널 백엔드를 `vivarium-sys`의 trait 뒤로 모으고 Core(`vivarium-core`, 스케줄러, 상태 기계, admission)는 그 trait에만 의존한다. v0.2의 구현체는 Linux cgroup v2 하나 + 테스트용 가짜 백엔드. 검증: Core 테스트가 가짜 백엔드로 돌고, Core crate에 `cfg(target_os)` 분기 0 | 사용자 결정 1 (Q1) | v0.2에 macOS 백엔드까지 (범위 초과), 경계 정리 없이 이관 (v0.3에서 Core 대수술) |
+| D72 | **확정 (2026-12-10)** | Orca 통합은 **WSL 안에서 실행되는 워커**를 먼저 지원한다 (Standalone + InPlaceExec, Command override). Windows 네이티브 프로세스를 Linux cgroup으로 제어할 수 있다고 가정하지 않는다: Windows 실행 파일(PE 헤더, `/mnt/<drive>` interop)은 `windows_binary`로 거절하거나 관찰 전용. GUI 통합이 불가능하면 BLOCKED로 기록하되 범용 Harness API와 adapter 계약은 유지 | 사용자 결정 2 (Q2), R4 | Windows 프로세스까지 제어 대상으로 표시 (증거 없음) |
+| D73 | **확정 (2026-12-10)** | Release Gate provider: **필수** = Codex CLI, OpenCode, Claude Code, Gemini CLI, 사용자 정의 CLI. **가능한 범위까지 구현·검증** = Copilot CLI, Aider, Cursor CLI, Qwen Code. 호환성 표는 **실행 가능(L1 launch)** 과 **정식 Provider Integration(L2 항목별 verified)** 을 별도 열로 둔다. 검증하지 않은 항목은 지원으로 표기하지 않는다(`unverified`) | 사용자 결정 3 (Q3) | 조사 결과만으로 지원 표기 |
+| D74 | **확정 (2026-12-10)** | 범용성 Gate: 새 CLI를 **Core 수정 없이** 붙일 수 있음을 증명한다. (a) 설정만: 전역 `[agents.<x>]`(`adapter = "generic"`, `cmd`, `args`, `mode`)로 가짜 CLI가 L1 통과, (b) adapter만: `vivarium-providers`에 adapter 하나를 더하는 변경이 `vivarium-core`·`vivarium-daemon`·`vivarium-sys` diff 0으로 L2 항목을 통과. CI에 경로 diff 가드 | 사용자 결정 3 | provider 추가마다 Core 분기 |
+| D75 | **확정 (2026-12-10)** | Gemini CLI(`@google/gemini-cli`)와 Copilot CLI(`@github/copilot`)를 **Linux 사용자 영역 npm**으로 설치한다. 공식 패키지·배포 경로 확인, 전용 prefix(전역 npm prefix·셸 rc·Windows CLI·Windows 인증 설정 불변), 설치 버전과 바뀐 경로를 증거로 기록. Vivarium 설정은 절대 경로로 가리킨다 | 사용자 결정 4 | 전역 `npm -g`(시스템 prefix 변경), Windows shim 사용 |
+| D76 | **확정 (2026-12-10)** | 실제 AI CLI 호출은 **provider당 최대 10회**. CLI 내부 추가 모델 호출도 이벤트·usage로 볼 수 있는 만큼 센다. 호출량·비용을 통제할 수 없으면 중단하고 BLOCKED. 프로세스·stdio·PTY·취소·종료·cgroup 격리·장애 복구는 Mock Provider와 합성 워크로드로, 실제 호출은 provider별 프로토콜·세션 호환성만. 호출마다 장부(`.vivarium/evidence/v0.2-ai-calls.jsonl`)에 기록 | 사용자 결정 4 (Q4) | 실제 호출로 일반 기능 검증 (비용 통제 불가) |
+| D77 | 제안 (SP-3 실측, 2026-12-10) | **Nested와 호스트 unit의 `OOMPolicy`**: systemd는 unit cgroup의 계층 `memory.events`의 `oom_kill`을 본다. 호스트 scope가 `OOMPolicy=stop`(T3 기본)이면 `vivarium/workload` 안의 OOM kill 하나가 **하네스 scope 전체를 멈춘다** (L3). 그래서 Nested에서는: probe가 `OOMPolicy`를 읽어 `placement.probe`에 보고, 워커 한도는 기본 `memory.high`(스로틀) + admission으로 걸고, `memory.max`(커널 OOM)는 하네스가 `accepts_vivarium_kill`일 때만 쓴다 (그 효과가 하네스 scope 종료와 같으므로). 그렇게 끝난 워커는 `ended_by=harness_oom_policy`. 상위 slice 한도에 의한 OOM은 하네스 원래 동작 그대로(Vivarium 무관) | SP-3 `run-stop-*`: `Failed with result 'oom-kill'` (워크로드 leaf 150 MiB OOM 직후 scope 전체 종료), `run-continue-*`: 같은 OOM에도 supervisor 생존 | Nested에서도 `memory.max` 기본 (하네스 세션 전체를 죽임), 하네스 scope의 OOMPolicy 변경 (하네스 설정을 바꾸는 것 = 상위 경계 침범) |
 
 ## 조사 근거 요약 (2026-12-09, 원문 `.vivarium-dev/v0.2/research/`)
 
@@ -47,16 +54,20 @@
 | R3 | T3 Code v0.1.13 (`bc0f04da`) | `binaryPath`/`commandPath` 래퍼 지점, provider별 위임 scope + slice 한도, PID 추적, 공유 서버 드라이버, `t3-resource-monitor` 사이드카, 기능 PR 자동 종료 정책 → D44 개정, D54, INTEGRATION §2 |
 | R4 | Orca v1.4.266 (`903c91e`) | 에이전트별 Command override, 자체 scope 없음(→ Standalone + InPlaceExec), Windows 로컬 에이전트는 제어 불가, 이 호스트에 현재 Orca 없음 → INTEGRATION §3, Q2 |
 | L1 | LOCAL 2026-12-09 | `systemd-run --user --scope`는 같은 PID로 명령을 실행 (PID 33949 유지, `app.slice/vivarium-sp0c-33949.scope`) → InPlaceExec Standalone 가능 |
+| L3 | LOCAL 2026-12-10 SP-3 (`.vivarium/evidence/v0.2-sp3/`) | 직접 만든 위임 scope(`Delegate=yes`, 부모 slice `MemoryMax=400M`·swap 0)에서 payload가 내부 프로세스일 때 `subtree_control` 쓰기는 EBUSY, 자기를 `vivarium/supervisor` leaf로 옮긴 뒤 `+cpu +memory +pids` 활성화·`memory.max`·`memory.swap.max`·`cpu.max` 쓰기 성공. 워크로드 OOM은 leaf 안에서, leaf 한도를 풀어도 부모 slice 한도가 이김(우회 불가). `workload/cgroup.kill`은 supervisor를 살림. 하네스 쪽 `set-property`(CPUWeight·MemoryHigh) 뒤에도 위임 하위 트리 설정 유지. 하네스가 scope를 멈추면 중첩 `vivarium/`까지 제거. `OOMPolicy=stop`이면 leaf OOM이 scope 전체 종료 → D77 |
 | L2 | LOCAL 2026-12-09 | 현재 T3 scope: `cgroup.type=domain`, `controllers=cpu memory pids`, `subtree_control` 비어 있음, `Delegate=yes`, 소유자 본인 UID, xattr 보이지 않음 → D63, SP-3(컨트롤러 활성화 실측) |
 
-## 사용자 결정 대기
+## 사용자 결정 (2026-12-10 승인)
 
-| ID | 질문 | 권장 |
+| ID | 질문 | 결정 |
 |---|---|---|
-| Q1 | macOS(설계 문서 v0.2)를 v0.2 Release Gate에서 빼고 v0.3로 옮길까 (C4) | 옮김. v0.2에서는 Platform 경계 정리만 |
-| Q2 | Orca가 Windows 앱이고 확장 지점이 없을 때 범위 (C9) | WSL 쪽 실행 제어만 L3 후보, GUI는 BLOCKED로 기록 |
-| Q3 | Release Gate provider 범위 | 필수: Claude Code, Gemini CLI, 사용자 정의 CLI + Codex·OpenCode 회귀. 나머지는 검증된 만큼만 표시 |
-| Q4 | 실제 AI CLI 테스트에 쓸 계정과 호출 상한 | provider당 짧은 프롬프트 소수 회, 사용자 지정 |
+| Q1 | macOS 범위 (C4) | v0.3로 이관, v0.2는 Platform Backend 경계 완료 → D71 |
+| Q2 | Orca 범위 (C9) | WSL 안 워커 우선, Windows 네이티브 제어 가정 금지, GUI 불가 시 BLOCKED, 범용 API·adapter 계약 유지 → D72 |
+| Q3 | Release Gate provider | 필수 5종 + 최선 4종, 실행 가능과 정식 통합 구분, Core 무수정 범용성 검증 → D73, D74 |
+| Q4 | 실제 AI 호출 | Gemini·Copilot 사용자 영역 npm 설치 승인, provider당 10회, Mock·합성 우선 → D75, D76 |
+| — | D44/SP-3 | 실제 T3 scope는 바꾸지 않고 별도 테스트 scope에서 실측 (L3). 실패했다면 T3 한도를 우회하지 않는 대안을 설계해 검토 요청 — SP-3 통과로 불필요 |
+| — | 경쟁 비교 | MemMux·agent-queue·Cordon 소스 분석 + 같은 조건(6 × 600 MB, 2560 MiB, swap 0, 도구당 3회 이상) 벤치마크, 비교 불가 항목은 N/A·BLOCKED, 라이선스 확인 후 코드 복사 금지 |
+| — | 승인 경계 | main 병합, 외부 저장소 변경, upstream PR, 정식 릴리스는 최종 검토 뒤 별도 승인 |
 
 ## v0.1에서 그대로 유효한 결정
 

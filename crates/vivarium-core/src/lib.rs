@@ -229,6 +229,12 @@ pub trait Platform: Send + Sync {
     fn exited_normally(&self, _record: &OwnershipRecord) -> Option<bool> {
         None
     }
+    /// True when the pane was registered but its workload was never released:
+    /// no STARTED receipt and either no GO marker or an explicit spawn failure.
+    /// Such an agent has no workload to recover as Running.
+    fn never_started(&self, _record: &OwnershipRecord) -> bool {
+        false
+    }
     fn host_psi(&self, resource: PsiResource) -> Result<Metric<Psi>, PlatformError>;
 
     fn create_agent_scope(&self, agent: &AgentId, limits: &Limits) -> Result<(), PlatformError>;

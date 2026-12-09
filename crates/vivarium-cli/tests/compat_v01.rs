@@ -135,6 +135,11 @@ fn run_output(args: &[&str]) -> Output {
     vivarium().args(args).output().expect("run vivarium")
 }
 
+/// Whole-token flag match, so `--prio` does not match `--priority`.
+fn help_has_flag(help: &str, flag: &str) -> bool {
+    help.split_whitespace().any(|token| token == flag)
+}
+
 fn help_for(subcommand: Option<&str>) -> String {
     let mut args: Vec<&str> = Vec::new();
     if let Some(sub) = subcommand {
@@ -294,7 +299,7 @@ fn cli_subcommands_still_exist() {
     assert!(commands.contains("help"), "clap help subcommand gone");
     let shim_help = String::from_utf8(run_output(&["__shim", "--help"]).stdout).unwrap();
     for flag in ["--config", "--agent", "--name"] {
-        assert!(shim_help.contains(flag), "__shim help lacks {flag}");
+        assert!(help_has_flag(&shim_help, flag), "__shim help lacks {flag}");
     }
 }
 
@@ -316,8 +321,8 @@ fn cli_flags_still_exist() {
         };
         for flag in flags {
             assert!(
-                help.contains(flag.as_str()),
-                "{sub} --help lacks {flag}:\n{help}"
+                help_has_flag(&help, flag),
+                "{sub} --help lacks flag token {flag}:\n{help}"
             );
         }
     }
@@ -329,7 +334,7 @@ fn cli_enum_values_still_exist() {
         let (sub, flag_value) = item.split_once(' ').expect("value line");
         let (flag, value) = flag_value.split_once('=').expect("flag=value");
         let help = help_for(Some(sub));
-        assert!(help.contains(flag), "{sub} --help lacks {flag}");
+        assert!(help_has_flag(&help, flag), "{sub} --help lacks {flag}");
         assert!(
             help.contains(value),
             "{sub} --help lacks value {value} for {flag}:\n{help}"

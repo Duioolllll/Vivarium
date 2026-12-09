@@ -875,6 +875,12 @@ fn socket_duplicates(
                 .entry(original.clone())
                 .or_insert_with(|| reservations[original].clone());
             kept.bytes = kept.bytes.max(record.bytes);
+            // A direct socket cannot be repointed like a named context, so
+            // it owns the merged reservation regardless of key order.
+            if kept.endpoint.direct_socket().is_none() && record.endpoint.direct_socket().is_some()
+            {
+                kept.endpoint = record.endpoint.clone();
+            }
             if kept.remaining().is_none() && record.remaining().is_some() {
                 kept.kind = record.kind.clone();
             }
@@ -1214,9 +1220,17 @@ impl Tracker {
                         let bytes =
                             prior.map_or(record.bytes, |prior| prior.bytes.max(record.bytes));
                         // An alias can later point to a different server. Keep probing
-                        // the endpoint that already owns the reservation.
-                        let owner = prior.map_or(&endpoint, |prior| &prior.endpoint);
-                        let kind = self.observed_container(owner, item, prior);
+                        // the endpoint that already owns the reservation, unless
+                        // this scan reaches the same socket directly: a direct
+                        // socket cannot be repointed, so it takes ownership.
+                        let owner = if endpoint.direct_socket().is_some()
+                            && prior.is_some_and(same_endpoint)
+                        {
+                            endpoint.clone()
+                        } else {
+                            prior.map_or_else(|| endpoint.clone(), |prior| prior.endpoint.clone())
+                        };
+                        let kind = self.observed_container(&owner, item, prior);
                         upsert.insert(
                             id,
                             Reservation {
@@ -1923,6 +1937,214 @@ esac
                 expected.map(|_| direct.clone())
             );
         }
+    }
+
+    #[test]
+    fn direct_socket_endpoint_wins_deduplication_in_either_key_order() {
+        for scoped_first in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let original = directory.path().join("original.sock");
+            let replacement = directory.path().join("replacement.sock");
+            let _original_socket = std::os::unix::net::UnixListener::bind(&original).unwrap();
+            let _replacement_socket = std::os::unix::net::UnixListener::bind(&replacement).unwrap();
+            let original = original.canonicalize().unwrap();
+            let replacement = replacement.canonicalize().unwrap();
+            let direct = Endpoint {
+                flags: vec![format!("--host=unix://{}", original.display())],
+                env: BTreeMap::new(),
+            };
+            let container_id = if scoped_first {
+                "a".repeat(64)
+            } else {
+                "0".repeat(64)
+            };
+            let plain = format!("docker:{container_id}");
+            // The scoped key sorts by the endpoint diagnostic ID, so pick a
+            // context name whose ID puts it on the required side of `plain`.
+            let mut attempt = 0;
+            let context = loop {
+                let candidate = Endpoint {
+                    flags: vec![format!("--context=fixture-{attempt}")],
+                    env: BTreeMap::new(),
+                };
+                attempt += 1;
+                let scoped = format!("docker:{}:{container_id}", candidate.diagnostic_id());
+                if (scoped < plain) == scoped_first {
+                    break candidate;
+                }
+                assert!(
+                    attempt < 128,
+                    "no context diagnostic ID with the required order"
+                );
+            };
+            let scoped = format!("docker:{}:{container_id}", context.diagnostic_id());
+            assert_eq!(scoped < plain, scoped_first);
+
+            let mut store = Store::open(&directory.path().join("db")).unwrap();
+            let container = || Kind::Container {
+                running: true,
+                usage: None,
+                cgroup: None,
+                released_at: None,
+            };
+            store
+                .update_docker(
+                    &[],
+                    &BTreeMap::from([
+                        (
+                            plain.clone(),
+                            Reservation {
+                                endpoint: direct.clone(),
+                                bytes: 40,
+                                kind: container(),
+                            },
+                        ),
+                        (
+                            scoped.clone(),
+                            Reservation {
+                                endpoint: context.clone(),
+                                bytes: 60,
+                                kind: container(),
+                            },
+                        ),
+                    ]),
+                )
+                .unwrap();
+            let mut admission = Admission::new(Config::default().admission);
+            let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+            assert_eq!(reservations(&mut admission).len(), 2);
+
+            tracker
+                .reconcile_observation(
+                    &mut store,
+                    &mut admission,
+                    context.clone(),
+                    Some(original.clone()),
+                    Scan {
+                        keys: vec![],
+                        active_at_start: BTreeSet::new(),
+                        result: Ok(vec![]),
+                    },
+                )
+                .unwrap();
+            let rows = store.docker_reservations().unwrap();
+            assert_eq!(rows.len(), 1);
+            let survivor = rows.keys().next().unwrap().clone();
+            assert_eq!(rows[&survivor].bytes, 60);
+            assert_eq!(
+                reservations(&mut admission)
+                    .into_values()
+                    .collect::<Vec<_>>(),
+                [60]
+            );
+
+            // Repointing the context to another server with an empty
+            // inventory must not release the surviving reservation.
+            tracker
+                .reconcile_observation(
+                    &mut store,
+                    &mut admission,
+                    context.clone(),
+                    Some(replacement),
+                    Scan {
+                        keys: vec![survivor.clone()],
+                        active_at_start: BTreeSet::new(),
+                        result: Ok(vec![]),
+                    },
+                )
+                .unwrap();
+            let rows = store.docker_reservations().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[&survivor].endpoint, direct);
+            assert_eq!(
+                reservations(&mut admission)
+                    .into_values()
+                    .collect::<Vec<_>>(),
+                [60]
+            );
+        }
+    }
+
+    #[test]
+    fn direct_socket_scan_takes_ownership_of_context_row_for_the_same_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original.sock");
+        let _original_socket = std::os::unix::net::UnixListener::bind(&original).unwrap();
+        let original = original.canonicalize().unwrap();
+        let direct = Endpoint {
+            flags: vec![format!("--host=unix://{}", original.display())],
+            env: BTreeMap::new(),
+        };
+        let context = Endpoint {
+            flags: vec!["--context=fixture".into()],
+            env: BTreeMap::new(),
+        };
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+        tracker.cgroup_root = directory.path().join("cgroups");
+
+        // A row owned by the named context, which resolves to `original`.
+        let discovery = Discovery {
+            endpoint: context.clone(),
+            selector: Selector::Run,
+        };
+        let context_key = tracker.watch(&mut store, &discovery, 50, None).unwrap();
+        tracker.handoff(&mut admission, &context_key);
+        let item = fake_container('a', &context_key, "");
+        tracker
+            .reconcile_observation(
+                &mut store,
+                &mut admission,
+                context.clone(),
+                Some(original.clone()),
+                Scan {
+                    keys: vec![context_key],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(vec![item]),
+                },
+            )
+            .unwrap();
+        let id = format!("docker:{}", "a".repeat(64));
+        assert_eq!(tracker.reservations[&id].endpoint, context);
+
+        let group = tracker
+            .cgroup_root
+            .join("system.slice")
+            .join(format!("docker-{}.scope", "a".repeat(64)));
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.events"), "populated 1\n").unwrap();
+
+        // The same container observed by a direct-socket scan of that socket.
+        let discovery = Discovery {
+            endpoint: direct.clone(),
+            selector: Selector::Run,
+        };
+        let direct_key = tracker.watch(&mut store, &discovery, 40, None).unwrap();
+        tracker.handoff(&mut admission, &direct_key);
+        let mut item = fake_container('a', &direct_key, "");
+        item.usage = Some(10);
+        tracker
+            .reconcile_observation(
+                &mut store,
+                &mut admission,
+                direct.clone(),
+                None,
+                Scan {
+                    keys: vec![direct_key],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(vec![item]),
+                },
+            )
+            .unwrap();
+
+        let row = &tracker.reservations[&id];
+        assert_eq!(row.endpoint, direct);
+        assert!(
+            matches!(&row.kind, Kind::Container { cgroup: Some(evidence), .. } if evidence.path == group)
+        );
+        assert_eq!(store.docker_reservations().unwrap()[&id].endpoint, direct);
+        assert_eq!(reservations(&mut admission), BTreeMap::from([(id, 40)]));
     }
 
     #[test]

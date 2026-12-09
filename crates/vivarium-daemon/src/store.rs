@@ -1220,7 +1220,7 @@ mod tests {
                     .0
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap();
-                assert_eq!(version_after, 3);
+                assert_eq!(version_after, 5);
                 let has_unique_partial_index: bool = store
                     .0
                     .query_row(
@@ -1269,8 +1269,9 @@ mod tests {
                 assert_eq!(
                     store
                         .restore_result(&AgentId("agent".into()), "restore-1")
-                        .unwrap(),
-                    (version == 3).then_some((1, 2))
+                        .unwrap()
+                        .map(|(target, outcome)| (target, outcome.saved, outcome.preserved)),
+                    (version == 3).then_some((1, 2, Vec::new()))
                 );
 
                 let sample_id = existing.4.unwrap_or("new-session");

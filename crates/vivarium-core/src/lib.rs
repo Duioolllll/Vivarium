@@ -14,7 +14,9 @@ pub mod gate;
 pub mod history;
 pub mod pressure;
 pub mod queue;
+pub mod runtime_model;
 pub mod state;
+pub mod telemetry;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

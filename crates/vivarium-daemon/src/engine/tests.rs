@@ -5,6 +5,7 @@ use std::thread;
 
 use tempfile::TempDir;
 use vivarium_core::admission::{CgroupMemoryLimit, MemoryBound, MemoryControl};
+use vivarium_core::gate::{BuildCgroup, GateKey};
 use vivarium_core::{PlatformError, PressureControls, Psi, PsiResource};
 
 use super::*;
@@ -351,6 +352,61 @@ pub(super) fn row(dir: &Path) -> Agent {
     }
 }
 
+fn tracked_build(dir: &Path, agent: &Agent) -> crate::store::Build {
+    let argv = vec!["cargo".to_owned(), "test".to_owned()];
+    let signature = CommandSignature::new(dir, &argv);
+    crate::store::Build {
+        cgroup: BuildCgroup {
+            path: dir.join("builds/build"),
+            inode: 12,
+            parent_inode: 11,
+        },
+        agent: agent.id.clone(),
+        key: GateKey::new(&argv, dir),
+        signature: signature_string(&signature).unwrap(),
+        estimate: 500 * MB,
+        command: None,
+        lingering: false,
+        fallback_sample: None,
+        peak: None,
+        cpu: None,
+        current: None,
+    }
+}
+
+fn reserve_build(
+    engine: &mut Engine<FakePlatform>,
+    dir: &Path,
+    agent: &Agent,
+) -> crate::store::Build {
+    engine.put(agent.clone(), None).unwrap();
+    let build = tracked_build(dir, agent);
+    engine.store.save_build(&build, None).unwrap();
+    engine
+        .gate
+        .recover(&mut engine.admission, build.key.clone(), build.estimate);
+    engine
+        .builds
+        .insert(build.cgroup.path.clone(), build.clone());
+    build
+}
+
+fn fail_build_deletes(database: &Path, fail: bool) {
+    let connection = rusqlite::Connection::open(database).unwrap();
+    if fail {
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_build_delete BEFORE DELETE ON builds
+                 BEGIN SELECT RAISE(FAIL, 'injected database failure'); END;",
+            )
+            .unwrap();
+    } else {
+        connection
+            .execute_batch("DROP TRIGGER fail_build_delete")
+            .unwrap();
+    }
+}
+
 #[test]
 fn sqlite_persists_ownership_events_samples_and_snapshots() {
     let dir = TempDir::new().unwrap();
@@ -454,6 +510,127 @@ fn restart_finishes_a_verified_interrupted_eviction() {
         engine.store.events(0).unwrap()[0].1.snapshot.as_deref(),
         Some("cp-1")
     );
+}
+
+#[test]
+fn build_cleanup_retains_reservation_after_database_failure_and_recovers() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let agent = row(dir.path());
+    let platform = FakePlatform::default();
+    {
+        let mut state = platform.0.lock().unwrap();
+        state.owned = true;
+        state.build_populated = Some(false);
+    }
+    let mut engine = Engine::new(platform, paths.clone()).unwrap();
+    let build = reserve_build(&mut engine, dir.path(), &agent);
+    let database = paths.state.join("vivarium.sqlite3");
+    fail_build_deletes(&database, true);
+
+    engine.update_gate_tracking();
+    engine.await_work();
+
+    let retry = &engine.build_cleanup_retries[&build.cgroup.path];
+    assert_eq!(retry.attempts, 1);
+    assert!(!retry.failed);
+    assert!(engine.builds.contains_key(&build.cgroup.path));
+    assert_eq!(engine.store.builds().unwrap().len(), 1);
+
+    for _ in 0..3 {
+        engine.update_gate_tracking();
+    }
+    assert_eq!(
+        engine.build_cleanup_retries[&build.cgroup.path].attempts, 1,
+        "cleanup must not retry before its backoff expires"
+    );
+
+    fail_build_deletes(&database, false);
+    let retry_at = engine.build_cleanup_retries[&build.cgroup.path].retry_at;
+    engine.start = Instant::now() - retry_at - Duration::from_secs(1);
+    engine.update_gate_tracking();
+    engine.await_work();
+
+    assert!(!engine.builds.contains_key(&build.cgroup.path));
+    assert!(engine.store.builds().unwrap().is_empty());
+}
+
+#[test]
+fn persistent_build_cleanup_failure_is_reported_retained_and_eventually_recovered() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let agent = row(dir.path());
+    let platform = FakePlatform::default();
+    {
+        let mut state = platform.0.lock().unwrap();
+        state.owned = true;
+        state.build_populated = Some(false);
+    }
+    let mut engine = Engine::new(platform, paths.clone()).unwrap();
+    let build = reserve_build(&mut engine, dir.path(), &agent);
+    let database = paths.state.join("vivarium.sqlite3");
+    fail_build_deletes(&database, true);
+
+    for _ in 0..super::work::BUILD_CLEANUP_RETRY_LIMIT {
+        engine.update_gate_tracking();
+        engine.await_work();
+        if engine.build_cleanup_retries[&build.cgroup.path].attempts
+            < super::work::BUILD_CLEANUP_RETRY_LIMIT
+        {
+            let retry_at = engine.build_cleanup_retries[&build.cgroup.path].retry_at;
+            engine.start = Instant::now() - retry_at - Duration::from_secs(1);
+        }
+    }
+
+    let retry = &engine.build_cleanup_retries[&build.cgroup.path];
+    assert_eq!(retry.attempts, super::work::BUILD_CLEANUP_RETRY_LIMIT);
+    assert!(retry.failed);
+    assert!(engine.builds.contains_key(&build.cgroup.path));
+    assert_eq!(engine.store.builds().unwrap().len(), 1);
+
+    fail_build_deletes(&database, false);
+    let retry_at = engine.build_cleanup_retries[&build.cgroup.path].retry_at;
+    engine.start = Instant::now() - retry_at - Duration::from_secs(1);
+    engine.update_gate_tracking();
+    engine.await_work();
+
+    assert!(!engine.builds.contains_key(&build.cgroup.path));
+    assert!(engine.store.builds().unwrap().is_empty());
+}
+
+#[test]
+fn daemon_restart_recovers_a_build_with_incomplete_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let agent = row(dir.path());
+    let platform = FakePlatform::default();
+    {
+        let mut state = platform.0.lock().unwrap();
+        state.owned = true;
+        state.build_populated = Some(false);
+    }
+    let build = {
+        let mut engine = Engine::new(platform.clone(), paths.clone()).unwrap();
+        reserve_build(&mut engine, dir.path(), &agent)
+    };
+
+    let database = paths.state.join("vivarium.sqlite3");
+    fail_build_deletes(&database, true);
+    let mut engine = Engine::new(platform.clone(), paths.clone()).unwrap();
+    engine.await_work();
+    assert!(engine.builds.contains_key(&build.cgroup.path));
+    assert_eq!(engine.store.builds().unwrap().len(), 1);
+    drop(engine);
+
+    fail_build_deletes(&database, false);
+    let mut engine = Engine::new(platform, paths).unwrap();
+    engine.await_work();
+
+    assert!(!engine.builds.contains_key(&build.cgroup.path));
+    assert!(engine.store.builds().unwrap().is_empty());
 }
 
 #[test]
@@ -805,6 +982,25 @@ fn stop_preempts_a_blocked_eviction_and_ignores_its_late_checkpoint() {
     engine.await_work();
     assert_eq!(engine.get(&id).unwrap().state, AgentState::Done);
     assert!(!engine.store.has_snapshot(&id, 1).unwrap());
+    assert!(!engine.detached_evictions.contains_key(&id));
+}
+
+#[test]
+fn stop_accepts_eviction_completion_before_its_preemption_deadline() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, backend, id) = eviction_fixture(&dir, false);
+    let (entered, release) = block_snapshot(&backend);
+    engine.start_eviction(&id).unwrap();
+    entered.recv_timeout(Duration::from_secs(1)).unwrap();
+    let (reply, stopped) = mpsc::channel();
+    engine.dispatch(1, "stop", json!({"id": id}), reply);
+
+    release.send(()).unwrap();
+    engine.await_work();
+
+    assert!(matches!(stopped.try_recv(), Ok(Ok(Reply::Value(value))) if value["state"] == "Done"));
+    assert_eq!(backend.0.lock().unwrap().terminated, 1);
+    assert!(!engine.flights.contains_key(&id));
     assert!(!engine.detached_evictions.contains_key(&id));
 }
 

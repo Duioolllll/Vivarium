@@ -16,6 +16,13 @@ const CONTROL_WORKERS: usize = 2;
 const CONTROL_CAPACITY: usize = 128;
 const STOP_WORKERS: usize = 2;
 const STOP_CAPACITY: usize = 8;
+const HISTORY_PENDING_CAPACITY: usize = 256;
+const HISTORY_RETRY_LIMIT: u8 = 8;
+const HISTORY_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
+const HISTORY_FAILED_RETRY_DELAY: Duration = Duration::from_secs(300);
+pub(super) const BUILD_CLEANUP_RETRY_LIMIT: u8 = 8;
+pub(super) const BUILD_CLEANUP_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
+pub(super) const BUILD_CLEANUP_FAILED_RETRY_DELAY: Duration = Duration::from_secs(300);
 const COMPLETION_INTERVAL: Duration = Duration::from_millis(20);
 const SLOW_STEP: Duration = Duration::from_millis(250);
 const SLOW_STEP_LOG_INTERVAL: Duration = Duration::from_secs(60);
@@ -72,8 +79,27 @@ pub(super) enum Completion {
     Agent(AgentId, u64, Box<Outcome>),
     Request(u64, Responder, Result<PreparedRequest>),
     BuildCleanup(BuildCgroup, bool, Result<bool>),
+    #[cfg(test)]
     History,
+    HistorySaved(HistoryRecord, Result<()>),
     ShimCleanup,
+}
+
+#[derive(Clone)]
+pub(super) struct HistoryRecord {
+    sample_id: String,
+    repo: PathBuf,
+    provider: String,
+    sample: crate::store::Sample,
+    attempts: u8,
+    retry_at: Duration,
+    failed: bool,
+}
+
+pub(super) struct RetryState {
+    pub(super) attempts: u8,
+    pub(super) retry_at: Duration,
+    pub(super) failed: bool,
 }
 
 pub(super) enum PreparedRequest {
@@ -244,8 +270,16 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn queue_build_cleanup(&mut self, cgroup: BuildCgroup, tracked: bool) -> Result<()> {
-        if tracked && self.build_cleanups.contains(&cgroup.path) {
-            return Ok(());
+        if tracked {
+            let now = self.start.elapsed();
+            if self.build_cleanups.contains(&cgroup.path)
+                || self
+                    .build_cleanup_retries
+                    .get(&cgroup.path)
+                    .is_some_and(|retry| now < retry.retry_at)
+            {
+                return Ok(());
+            }
         }
         let path = cgroup.path.clone();
         // Discarded preparations reuse the control slot freed by their just
@@ -255,13 +289,24 @@ impl<B: Backend> Engine<B> {
         } else {
             Lane::Control
         };
-        self.workers.submit(
+        let result = self.workers.submit(
             Box::new(move |backend| {
                 let removed = backend.remove_build(&cgroup);
                 Completion::BuildCleanup(cgroup, tracked, removed)
             }),
             lane,
-        )?;
+        );
+        if let Err(err) = result {
+            if tracked && err.is::<Busy>() {
+                self.defer_build_cleanup(
+                    path,
+                    self.start.elapsed(),
+                    "monitor worker queue is full",
+                );
+                return Ok(());
+            }
+            return Err(err);
+        }
         if tracked {
             self.build_cleanups.insert(path);
         }
@@ -477,28 +522,101 @@ impl<B: Backend> Engine<B> {
         agent: &Agent,
         sample: crate::store::Sample,
     ) -> Result<()> {
-        let paths = self.paths.clone();
-        let repo = agent.repo.clone();
-        let provider = agent.provider.clone();
-        self.workers.submit(
-            Box::new(move |_| {
-                let save = || -> Result<()> {
-                    let config = load_config(&paths.config, Some(&repo))?;
-                    if let Some(provider) = config.agents.get(&provider) {
-                        let signature =
-                            CommandSignature::new(repo, std::slice::from_ref(&provider.cmd));
-                        Store::connect(&paths.state.join("vivarium.sqlite3"))?
-                            .sample(&signature_string(&signature)?, &sample)?;
+        let Some(ownership) = agent.ownership.as_ref() else {
+            return Ok(());
+        };
+        let sample_id = format!(
+            "{}:{}:{}",
+            agent.id.0, ownership.root_pid, ownership.root_start_ticks
+        );
+        if self.pending_history_ids.contains(&sample_id) {
+            return Ok(());
+        }
+        if self.pending_history.len() >= HISTORY_PENDING_CAPACITY {
+            self.history_failures = self.history_failures.saturating_add(1);
+            return Err(anyhow!(
+                "history queue full; failed to retain sample for {}",
+                agent.id
+            ));
+        }
+        self.pending_history_ids.insert(sample_id.clone());
+        self.pending_history.push_back(HistoryRecord {
+            sample_id,
+            repo: agent.repo.clone(),
+            provider: agent.provider.clone(),
+            sample,
+            attempts: 0,
+            retry_at: Duration::ZERO,
+            failed: false,
+        });
+        self.submit_pending_history(self.start.elapsed());
+        Ok(())
+    }
+
+    pub(super) fn submit_pending_history(&mut self, now: Duration) {
+        let queued = self.pending_history.len();
+        for _ in 0..queued {
+            let Some(record) = self.pending_history.pop_front() else {
+                break;
+            };
+            if now < record.retry_at {
+                self.pending_history.push_back(record);
+                continue;
+            }
+            let paths = self.paths.clone();
+            let task_record = record.clone();
+            let task = Box::new(move |_: &B| {
+                let result = (|| -> Result<()> {
+                    let config = load_config(&paths.config, Some(&task_record.repo))?;
+                    if let Some(provider) = config.agents.get(&task_record.provider) {
+                        let signature = CommandSignature::new(
+                            task_record.repo.clone(),
+                            std::slice::from_ref(&provider.cmd),
+                        );
+                        Store::connect(&paths.state.join("vivarium.sqlite3"))?.sample_once(
+                            &signature_string(&signature)?,
+                            &task_record.sample,
+                            &task_record.sample_id,
+                        )?;
                     }
                     Ok(())
-                };
-                if save().is_err() {
-                    eprintln!("vivarium: cannot record agent history");
-                }
-                Completion::History
-            }),
-            Lane::Monitor,
-        )
+                })();
+                Completion::HistorySaved(task_record, result)
+            });
+            if let Err(err) = self.workers.submit(task, Lane::Monitor) {
+                self.defer_history(record, now, &err.to_string());
+                break;
+            }
+        }
+    }
+
+    fn defer_history(&mut self, mut record: HistoryRecord, now: Duration, error: &str) {
+        let was_failed = record.failed;
+        record.attempts = record.attempts.saturating_add(1).min(HISTORY_RETRY_LIMIT);
+        record.failed = record.attempts == HISTORY_RETRY_LIMIT;
+        if record.failed && !was_failed {
+            self.history_failures = self.history_failures.saturating_add(1);
+        }
+        let delay = if record.failed {
+            HISTORY_FAILED_RETRY_DELAY
+        } else {
+            Duration::from_secs(1_u64 << (record.attempts - 1)).min(HISTORY_RETRY_MAX_DELAY)
+        };
+        record.retry_at = now.saturating_add(delay);
+        if record.failed {
+            eprintln!(
+                "vivarium: agent history for {} exhausted {} retries; retaining it and retrying in {}s: {error}",
+                record.sample_id,
+                HISTORY_RETRY_LIMIT,
+                delay.as_secs()
+            );
+        } else {
+            eprintln!(
+                "vivarium: cannot save agent history for {} (attempt {}): {error}",
+                record.sample_id, record.attempts
+            );
+        }
+        self.pending_history.push_back(record);
     }
 
     pub(super) fn retire_agent_shims(&mut self, id: &AgentId) -> Result<()> {
@@ -577,6 +695,7 @@ impl<B: Backend> Engine<B> {
 
     fn receive_work(&mut self, lane: Lane, completion: Completion) {
         self.workers.pool_mut(lane).pending -= 1;
+        let retry_history = !matches!(&completion, Completion::HistorySaved(_, Err(_)));
         match completion {
             Completion::Request(client, reply, result) => {
                 let acquire = matches!(result.as_ref(), Ok(PreparedRequest::Acquire(_)));
@@ -592,19 +711,40 @@ impl<B: Backend> Engine<B> {
                 if tracked {
                     self.build_cleanups.remove(&cgroup.path);
                 }
-                if removed
-                    .and_then(|removed| {
-                        if tracked && removed {
-                            self.finish_build_cleanup(&cgroup)?;
+                match removed {
+                    Ok(true) if tracked => {
+                        if let Err(err) = self.finish_build_cleanup(&cgroup) {
+                            self.defer_build_cleanup(
+                                cgroup.path,
+                                self.start.elapsed(),
+                                &err.to_string(),
+                            );
                         }
-                        Ok(())
-                    })
-                    .is_err()
-                {
-                    eprintln!("vivarium: cannot clean up a build cgroup");
+                    }
+                    Ok(false) if tracked => self.defer_build_cleanup(
+                        cgroup.path,
+                        self.start.elapsed(),
+                        "build cgroup is still populated",
+                    ),
+                    Err(err) if tracked => self.defer_build_cleanup(
+                        cgroup.path,
+                        self.start.elapsed(),
+                        &err.to_string(),
+                    ),
+                    Err(err) => eprintln!("vivarium: cannot clean up a build cgroup: {err}"),
+                    Ok(_) => {}
                 }
             }
+            #[cfg(test)]
             Completion::History => {}
+            Completion::HistorySaved(record, result) => match result {
+                Ok(()) => {
+                    self.pending_history_ids.remove(&record.sample_id);
+                }
+                Err(err) => {
+                    self.defer_history(record, self.start.elapsed(), &err.to_string());
+                }
+            },
             Completion::ShimCleanup => self.shims_cleanup_active = false,
             Completion::Run(run, reply, result) => {
                 match result.and_then(|(repo, config)| self.run(run, repo, *config)) {
@@ -638,6 +778,9 @@ impl<B: Backend> Engine<B> {
                     eprintln!("vivarium: {err}");
                 }
             }
+        }
+        if matches!(lane, Lane::Monitor) && retry_history {
+            self.submit_pending_history(self.start.elapsed());
         }
     }
 
@@ -1354,6 +1497,173 @@ fn launch<B: Backend>(
 mod tests {
     use super::super::tests::{blocked_launch, paths, row, FakePlatform};
     use super::*;
+    use crate::store::UsageSource;
+
+    fn sample() -> crate::store::Sample {
+        crate::store::Sample {
+            peak_bytes: 128 * MB,
+            cpu_usec: 42,
+            memory_source: UsageSource::Cgroup,
+            cpu_source: UsageSource::Cgroup,
+        }
+    }
+
+    fn allow_history_retry(engine: &mut Engine<FakePlatform>) {
+        let retry_at = engine.pending_history.front().unwrap().retry_at;
+        engine.start = Instant::now() - retry_at - Duration::from_secs(1);
+        engine.submit_pending_history(engine.start.elapsed());
+        engine.await_work();
+    }
+
+    #[test]
+    fn history_queue_survives_monitor_saturation_and_deduplicates_sessions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        let mut engine = Engine::new(FakePlatform::default(), paths).unwrap();
+        let agent = row(dir.path());
+
+        for _ in 0..MONITOR_CAPACITY {
+            engine
+                .workers
+                .submit(Box::new(|_| Completion::History), Lane::Monitor)
+                .unwrap();
+        }
+        engine.save_history(&agent, sample()).unwrap();
+        engine.save_history(&agent, sample()).unwrap();
+        assert_eq!(engine.pending_history.len(), 1);
+        engine.await_work();
+        allow_history_retry(&mut engine);
+
+        let signature = CommandSignature::new(&agent.repo, &["codex".into()]);
+        let key = signature_string(&signature).unwrap();
+        assert_eq!(engine.store.samples(&key).unwrap().len(), 1);
+        engine.save_history(&agent, sample()).unwrap();
+        engine.await_work();
+        assert_eq!(engine.store.samples(&key).unwrap().len(), 1);
+        assert_eq!(engine.pending_history_ids.len(), 0);
+    }
+
+    #[test]
+    fn history_retries_after_a_transient_database_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        let mut engine = Engine::new(FakePlatform::default(), paths.clone()).unwrap();
+        let agent = row(dir.path());
+        let database = rusqlite::Connection::open(paths.state.join("vivarium.sqlite3")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_history BEFORE INSERT ON history
+                 BEGIN SELECT RAISE(ABORT, 'temporary database failure'); END;",
+            )
+            .unwrap();
+
+        engine.save_history(&agent, sample()).unwrap();
+        engine.await_work();
+        assert_eq!(engine.pending_history.front().unwrap().attempts, 1);
+        database
+            .execute_batch("DROP TRIGGER reject_history;")
+            .unwrap();
+
+        allow_history_retry(&mut engine);
+
+        let signature = CommandSignature::new(&agent.repo, &["codex".into()]);
+        assert_eq!(
+            engine
+                .store
+                .samples(&signature_string(&signature).unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(engine.pending_history.is_empty());
+    }
+
+    #[test]
+    fn persistent_history_failure_is_bounded_reported_and_retained_until_recovery() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        let mut engine = Engine::new(FakePlatform::default(), paths.clone()).unwrap();
+        let agent = row(dir.path());
+        let database = rusqlite::Connection::open(paths.state.join("vivarium.sqlite3")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_history BEFORE INSERT ON history
+                 BEGIN SELECT RAISE(ABORT, 'persistent database failure'); END;",
+            )
+            .unwrap();
+
+        engine.save_history(&agent, sample()).unwrap();
+        engine.await_work();
+        for _ in 1..HISTORY_RETRY_LIMIT {
+            allow_history_retry(&mut engine);
+        }
+        let retained = engine.pending_history.front().unwrap();
+        assert!(retained.failed);
+        assert_eq!(retained.attempts, HISTORY_RETRY_LIMIT);
+        assert_eq!(engine.history_failures, 1);
+        assert_eq!(engine.pending_history.len(), 1);
+
+        database
+            .execute_batch("DROP TRIGGER reject_history;")
+            .unwrap();
+        allow_history_retry(&mut engine);
+
+        let signature = CommandSignature::new(&agent.repo, &["codex".into()]);
+        assert_eq!(
+            engine
+                .store
+                .samples(&signature_string(&signature).unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(engine.pending_history.is_empty());
+    }
+
+    #[test]
+    fn history_backlog_has_a_fixed_memory_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        let mut engine = Engine::new(FakePlatform::default(), paths).unwrap();
+        let (release, blocked) = mpsc::channel::<()>();
+        let blocked = Arc::new(Mutex::new(blocked));
+        for _ in 0..MONITOR_CAPACITY {
+            let blocked = blocked.clone();
+            engine
+                .workers
+                .submit(
+                    Box::new(move |_| {
+                        let _ = blocked.lock().unwrap().recv();
+                        Completion::History
+                    }),
+                    Lane::Monitor,
+                )
+                .unwrap();
+        }
+        for index in 0..=HISTORY_PENDING_CAPACITY {
+            let mut agent = row(dir.path());
+            agent.id = AgentId(format!("agent-{index}"));
+            if let Some(record) = &mut agent.ownership {
+                record.agent = agent.id.clone();
+            }
+            let result = engine.save_history(&agent, sample());
+            if index == HISTORY_PENDING_CAPACITY {
+                assert!(result.is_err());
+                assert!(!engine.pending_history_ids.contains("agent-256:90123:10"));
+            } else {
+                result.unwrap();
+            }
+        }
+        assert_eq!(engine.pending_history.len(), HISTORY_PENDING_CAPACITY);
+        assert_eq!(engine.pending_history_ids.len(), HISTORY_PENDING_CAPACITY);
+        assert_eq!(engine.history_failures, 1);
+        drop(release);
+        engine.await_work();
+    }
 
     #[test]
     fn failed_launch_completion_reconciles_an_unowned_start_and_answers_callers() {

@@ -63,6 +63,10 @@ enum Lane {
 #[error("vivarium daemon is busy, retry")]
 pub(super) struct Busy;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Trusted command or hooks for agent '{0}' changed or were removed. Restore the previous trusted config or start a new agent.")]
+struct ProviderChanged(String);
+
 pub(super) fn skip_busy(err: anyhow::Error) -> Result<()> {
     if err.is::<Busy>() {
         Ok(())
@@ -1603,7 +1607,9 @@ impl<B: Backend> Engine<B> {
                     self.start_monitor(agent).or_else(skip_busy)?;
                 } else {
                     let no_workload = agent.ownership.is_none();
-                    let reason = if result.is_err() || no_workload {
+                    let reason = if matches!(&result, Err(err) if err.is::<ProviderChanged>()) {
+                        "provider_changed"
+                    } else if result.is_err() || no_workload {
                         "launch_failed"
                     } else {
                         "ownership_unverified"
@@ -1838,11 +1844,18 @@ fn launch<B: Backend>(
     check_cancelled(token)?;
     let config = load_config(&paths.config, Some(&agent.repo))?;
     check_cancelled(token)?;
-    let provider = agent
+    // The validated repo overlay cannot add agents or change cmd or hooks.
+    let provider = config
+        .agents
+        .get(&agent.provider)
+        .ok_or_else(|| ProviderChanged(agent.provider.clone()))?;
+    if agent
         .command
         .as_ref()
-        .or_else(|| config.agents.get(&agent.provider))
-        .context("no config for this agent")?;
+        .is_some_and(|stored| stored.cmd != provider.cmd || stored.hooks != provider.hooks)
+    {
+        return Err(ProviderChanged(agent.provider.clone()).into());
+    }
     let mut store = Store::connect(&paths.state.join("vivarium.sqlite3"))?;
     check_cancelled(token)?;
     let worktree = match &agent.worktree {

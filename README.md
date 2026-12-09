@@ -219,6 +219,8 @@ A build that has exited but left processes running is shown next to its agent as
 
 Global settings live in `~/.config/vivarium/vivarium.toml`. A repo can override them in `.vivarium/vivarium.toml`.
 
+At launch, including after queueing or `vivarium resume`, Vivarium checks the saved agent command and hooks against the current global configuration and built-in defaults. If either differs or the agent definition was removed, the launch fails with `provider_changed`. Restore the previous trusted definition or start a new agent to use the updated command or hooks. Resuming continues to use the agent's saved resource settings.
+
 ```toml
 [admission]
 headroom = 0.15              # share of RAM always kept free for you

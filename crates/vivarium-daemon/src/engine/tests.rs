@@ -2410,6 +2410,113 @@ fn pressure_applies_stricter_cpu_limits_and_restores_the_manual_values() {
 }
 
 #[test]
+fn resume_checks_stored_provider_against_trusted_config() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n").unwrap();
+    let trusted = &Config::default().agents["codex"];
+    let backend = FakePlatform::default();
+    for (id, provider, cmd, hooks, allowed) in [
+        (
+            "a000",
+            "codex",
+            "./repo-era-command",
+            trusted.hooks.as_deref(),
+            false,
+        ),
+        ("a001", "codex", trusted.cmd.as_str(), None, false),
+        (
+            "a002",
+            "removed",
+            trusted.cmd.as_str(),
+            trusted.hooks.as_deref(),
+            false,
+        ),
+        (
+            "a003",
+            "codex",
+            trusted.cmd.as_str(),
+            trusted.hooks.as_deref(),
+            true,
+        ),
+    ] {
+        let mut agent = row(dir.path());
+        agent.id = AgentId(id.into());
+        agent.provider = provider.into();
+        agent.command = Some(AgentConfig {
+            cmd: cmd.into(),
+            hooks: hooks.map(str::to_owned),
+            ..trusted.clone()
+        });
+        agent.state = AgentState::Done;
+        agent.ownership = None;
+        agent.worktree = None;
+        Store::open(&paths.state.join("vivarium.sqlite3"))
+            .unwrap()
+            .save(&agent, None)
+            .unwrap();
+        let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+        let result = request(&mut engine, "resume", json!({"id": agent.id}));
+        let stored = engine.store.agent(&agent.id).unwrap();
+        let backend = backend.0.lock().unwrap();
+        if allowed {
+            assert!(result.is_ok());
+            assert_eq!(stored.state, AgentState::Running);
+            assert_eq!(backend.started, 1);
+            assert_eq!(backend.worktrees_created, 1);
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.message.contains(&format!(
+                "Trusted command or hooks for agent '{provider}' changed or were removed"
+            )));
+            assert_eq!(stored.state, AgentState::Error);
+            assert_eq!(stored.reason.as_deref(), Some("provider_changed"));
+            assert_eq!(backend.started, 0);
+            assert_eq!(backend.worktrees_created, 0);
+        }
+    }
+}
+
+#[test]
+fn queue_retry_refuses_a_provider_changed_after_submission() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(0);
+    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
+    let view = engine
+        .run(
+            Run {
+                agent: "codex".into(),
+                ..Run::default()
+            },
+            dir.path().to_owned(),
+            Config::default(),
+        )
+        .unwrap();
+    assert_eq!(view.state, AgentState::Queued);
+    std::fs::write(&paths.config, "[agents.codex]\ncmd=\"new-command\"\n").unwrap();
+    backend.0.lock().unwrap().available = None;
+    engine.tick().unwrap();
+    engine.await_work();
+
+    let agent = engine.store.agent(&view.id).unwrap();
+    assert_eq!(agent.state, AgentState::Error);
+    assert_eq!(agent.reason.as_deref(), Some("provider_changed"));
+    assert!(!engine.admission.has_queued());
+    let error = request(&mut engine, "resume", json!({"id": view.id})).unwrap_err();
+    assert_eq!(
+        error.message,
+        "Trusted command or hooks for agent 'codex' changed or were removed. Restore the previous trusted config or start a new agent."
+    );
+    let backend = backend.0.lock().unwrap();
+    assert_eq!(backend.started, 0);
+    assert_eq!(backend.worktrees_created, 0);
+}
+
+#[test]
 fn resume_keeps_the_stored_resources_and_readmits_after_config_edits() {
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);

@@ -363,7 +363,7 @@ impl Backend for FakePlatform {
         &self,
         _: &Path,
         _: &AgentId,
-        _: impl FnOnce(&BTreeMap<u64, String>) -> Result<Vec<u64>>,
+        _: impl FnOnce(&BTreeMap<u64, String>) -> Result<()>,
     ) -> Result<()> {
         Ok(())
     }

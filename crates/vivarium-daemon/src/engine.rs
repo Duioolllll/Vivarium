@@ -103,7 +103,7 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         worktree: &Path,
         id: &AgentId,
-        reconcile: impl FnOnce(&BTreeMap<u64, String>) -> Result<Vec<u64>>,
+        reconcile: impl FnOnce(&BTreeMap<u64, String>) -> Result<()>,
     ) -> Result<()> {
         worktree::reconcile_checkpoints(worktree, id, |refs| {
             reconcile(refs).map_err(|err| vivarium_core::PlatformError::Other(err.to_string()))

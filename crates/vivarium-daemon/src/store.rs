@@ -846,7 +846,7 @@ impl Store {
         &self,
         agent: &AgentId,
         refs: &BTreeMap<u64, String>,
-    ) -> Result<Vec<u64>> {
+    ) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
         let mut orphans: BTreeSet<_> = refs.keys().copied().collect();
         let rows = {
@@ -880,7 +880,12 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(orphans.into_iter().collect())
+        for number in orphans {
+            eprintln!(
+                "vivarium: leaving unregistered checkpoint ref refs/vivarium/{agent}/cp-{number}"
+            );
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1226,6 +1231,13 @@ mod tests {
         ])
         .status
         .success());
+        assert!(git(&[
+            "update-ref",
+            "refs/vivarium/checkpoint/cp-99",
+            "refs/vivarium/checkpoint/cp-1"
+        ])
+        .status
+        .success());
         for before_publish in [true, false] {
             let registration = Interrupted {
                 row: store.checkpoint_registration(&id),
@@ -1233,7 +1245,7 @@ mod tests {
             };
             assert!(worktree::snapshot_registered(&path, &id, &[], &registration).is_err());
         }
-        for cp in [4, 5] {
+        for cp in [100, 101] {
             assert!(!store.has_snapshot(&id, cp).unwrap());
         }
         // An existing complete row may have lost its ref.
@@ -1247,13 +1259,24 @@ mod tests {
                 .map_err(|err| PlatformError::Other(err.to_string()))
         })
         .unwrap();
-        for (cp, complete) in [(1, true), (2, false), (4, false), (5, true), (6, false)] {
+        for (cp, complete) in [
+            (1, true),
+            (2, false),
+            (6, false),
+            (99, false),
+            (100, false),
+            (101, true),
+        ] {
             assert_eq!(store.has_snapshot(&id, cp).unwrap(), complete, "cp-{cp}");
         }
         assert!(
-            !git(&["show-ref", "--verify", "refs/vivarium/checkpoint/cp-2"])
+            git(&["show-ref", "--verify", "refs/vivarium/checkpoint/cp-2"])
                 .status
                 .success()
+        );
+        assert_eq!(
+            git(&["rev-parse", "refs/vivarium/checkpoint/cp-99"]).stdout,
+            git(&["rev-parse", "refs/vivarium/checkpoint/cp-1"]).stdout,
         );
         assert!(
             git(&["show-ref", "--verify", "refs/vivarium/checkpoint/cp-3"])
@@ -1266,7 +1289,7 @@ mod tests {
         assert_eq!(
             worktree::snapshot_registered(&path, &id, &[], &store.checkpoint_registration(&id),)
                 .unwrap(),
-            7
+            102
         );
     }
 

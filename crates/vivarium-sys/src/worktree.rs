@@ -309,21 +309,12 @@ impl CheckpointRegistration for Unregistered {
 pub fn reconcile_checkpoints(
     worktree: &Path,
     agent: &AgentId,
-    reconcile: impl FnOnce(&BTreeMap<u64, String>) -> Result<Vec<u64>, PlatformError>,
+    reconcile: impl FnOnce(&BTreeMap<u64, String>) -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
     let worktree = Managed::open(worktree, agent)?;
-    let lock = worktree.lock_checkpoints()?;
+    let _lock = worktree.lock_checkpoints()?;
     let refs = checkpoint_refs(&worktree.path, agent)?;
-    let prefix = ref_prefix(agent);
-    for number in reconcile(&refs)? {
-        if let Some(commit) = refs.get(&number) {
-            let reference = format!("{prefix}{number}");
-            let mut cmd = git(&worktree.path);
-            hold_checkpoint_lock(&mut cmd, &lock);
-            checked_worktree(cmd.args(["update-ref", "--no-deref", "-d", &reference, commit]))?;
-        }
-    }
-    Ok(())
+    reconcile(&refs)
 }
 
 fn checkpoint_refs(path: &Path, agent: &AgentId) -> Result<BTreeMap<u64, String>, PlatformError> {

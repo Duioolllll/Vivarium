@@ -3,7 +3,10 @@
 //!
 //! Phase 1 ships the [`ProviderAdapter`] contract plus the `generic`,
 //! `codex` and `opencode` adapters reproducing v0.1 launch behaviour
-//! exactly (later adapters such as claude follow the same pattern). Core,
+//! exactly; Phase 2 adds `claude`, `gemini`, `copilot`, `qwen`,
+//! `cursor` and `aider` in the same plain-launch pattern (no injected
+//! headless shape; every L2 claim stays `unverified` or, where upstream
+//! lacks the feature, `unsupported`). Core,
 //! daemon and sys never learn provider names — they call this trait. The
 //! module [`behavior_inventory`] lists every provider-specific behaviour
 //! in v0.1 with file:line citations, for the daemon rewiring that follows.
@@ -18,14 +21,26 @@ use std::path::{Path, PathBuf};
 
 use vivarium_core::runtime_model::IoMode;
 
+pub mod aider;
 pub mod behavior_inventory;
+pub mod claude;
 pub mod codex;
+pub mod copilot;
+pub mod cursor;
+pub mod gemini;
 pub mod opencode;
 pub(crate) mod probe;
+pub mod qwen;
 pub mod registry;
 
+pub use aider::AiderAdapter;
+pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
+pub use copilot::CopilotAdapter;
+pub use cursor::CursorAdapter;
+pub use gemini::GeminiAdapter;
 pub use opencode::OpencodeAdapter;
+pub use qwen::QwenAdapter;
 
 /// Support level of one capability on this host/provider version (§5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

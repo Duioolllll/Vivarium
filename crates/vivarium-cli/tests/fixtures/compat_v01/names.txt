@@ -1,0 +1,17 @@
+agent_scope=agent-{agent}.scope	# v0.1 crates/vivarium-sys/src/tmux.rs:59
+agent_state_file=vivarium.sqlite3	# v0.1 crates/vivarium-daemon/src/engine.rs:464
+codex_notify_file=codex-notify-{agent}.toml	# v0.1 crates/vivarium-daemon/src/integration.rs:280
+config_relpath=vivarium/vivarium.toml	# v0.1 crates/vivarium-daemon/src/integration.rs:40
+daemon_socket_name=vivarium.sock	# v0.1 crates/vivarium-daemon/src/integration.rs:37
+global_config_relpath=.config/vivarium/vivarium.toml	# v0.1 crates/vivarium-core/src/config.rs:11
+pane_entrypoint=--vivarium-pane	# v0.1 crates/vivarium-sys/src/tmux.rs:27
+repo_config_relpath=.vivarium/vivarium.toml	# v0.1 crates/vivarium-core/src/config.rs:12
+runtime_dir_name=vivarium	# v0.1 crates/vivarium-daemon/src/integration.rs:38
+shim_dir_name=shims	# v0.1 crates/vivarium-daemon/src/integration.rs:236
+slice=vivarium.slice	# v0.1 crates/vivarium-sys/src/cgroup.rs:20
+state_dir_name=vivarium	# v0.1 crates/vivarium-daemon/src/integration.rs:39
+systemd_exec=vivarium daemon	# v0.1 crates/vivarium-cli/systemd/vivarium.service:8
+systemd_unit=vivarium.service	# v0.1 crates/vivarium-cli/src/init/service.rs:12
+tmux_session=agent-{agent}	# v0.1 crates/vivarium-sys/src/tmux.rs:63
+tmux_socket_dir=tmux-{uid}	# v0.1 crates/vivarium-sys/src/tmux.rs:37
+tmux_socket_name=runtime	# v0.1 crates/vivarium-sys/src/tmux.rs:25

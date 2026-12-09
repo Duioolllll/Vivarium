@@ -455,7 +455,7 @@ impl ResourceDomainBackend for FakeBackend {
         let mut state = self.lock();
         match state.domains.get(domain) {
             Some(fake) if fake.populated => {
-                return Err(PlatformError::Other("domain is populated".to_owned()))
+                Err(PlatformError::Other("domain is populated".to_owned()))
             }
             Some(_) => {
                 state.domains.remove(domain);

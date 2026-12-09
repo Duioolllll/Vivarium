@@ -633,7 +633,7 @@ impl ProcessCatalog for LinuxBackend {
             Some(current) => {
                 current.start_token == id.start_token
                     && current.boot_id == id.boot_id
-                    && id.uid.is_none_or(|uid| current.uid == Some(uid))
+                    && id.uid.map_or(true, |uid| current.uid == Some(uid))
             }
             None => false,
         })
@@ -893,8 +893,9 @@ impl LaunchBackend for LinuxBackend {
         if let Ok((_, slot)) = self.find_slot_by_root_pid(workload.identity.pid) {
             return self.agent_exited(&slot.record);
         }
-        Ok(identity_of(workload.identity.pid)?
-            .is_none_or(|current| current.start_token != workload.identity.start_token))
+        Ok(identity_of(workload.identity.pid)?.map_or(true, |current| {
+            current.start_token != workload.identity.start_token
+        }))
     }
 
     fn exit_code(&self, workload: &LaunchedWorkload) -> Metric<i32> {

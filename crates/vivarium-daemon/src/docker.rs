@@ -193,7 +193,13 @@ fn canonical_direct_endpoint(endpoint: &Endpoint) -> Endpoint {
     {
         return endpoint.clone();
     }
-    let host = format!("unix://{}", socket.display());
+    // A canonical path that is not valid UTF-8 cannot be recorded in the
+    // string endpoint; keep the recorded form rather than persisting a
+    // lossy display path that names no socket.
+    let Some(socket) = socket.to_str() else {
+        return endpoint.clone();
+    };
+    let host = format!("unix://{socket}");
     let mut canonical = endpoint.clone();
     if canonical
         .flags
@@ -813,6 +819,12 @@ impl ContainerCgroup {
             .then_some((metadata.dev(), metadata.ino()))
     }
 
+    fn still_present(&self) -> bool {
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").is_ok_and(|id| id == self.boot_id)
+            && Self::parent_identity(&self.path) == Some(self.parent_identity)
+            && fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.is_dir())
+    }
+
     fn verified_absent(&self) -> bool {
         // Losing or replacing the observed root does not prove its container exited.
         fs::read_to_string("/proc/sys/kernel/random/boot_id").is_ok_and(|id| id == self.boot_id)
@@ -1339,7 +1351,14 @@ impl Tracker {
                 }
                 // A detached launcher can finish before the first successful inventory.
                 (Kind::Pending { .. }, None) => {}
-                (Kind::Container { released_at, .. }, Some(listed)) => {
+                (
+                    Kind::Container {
+                        cgroup,
+                        released_at,
+                        ..
+                    },
+                    Some(listed),
+                ) => {
                     if upsert.contains_key(&key) {
                         continue;
                     }
@@ -1356,6 +1375,48 @@ impl Tracker {
                                         ..record.clone()
                                     },
                                 );
+                            }
+                        }
+                        // A successful inventory that does not list the
+                        // container may come from a different daemon than
+                        // the one the row was recorded against (a retargeted
+                        // socket symlink or repointed alias). A live local
+                        // cgroup is host evidence the container still runs
+                        // here, so keep reserving and refresh usage from it
+                        // as in the unavailable-inventory arm. With no such
+                        // evidence (remote daemon, or the cgroup is gone)
+                        // fall through to removal, as before.
+                        None => {
+                            let live = match self.cgroup(&endpoint, container_id(&key)) {
+                                CgroupProbe::Present(path) => Some(path),
+                                _ => cgroup.as_ref().and_then(|evidence| {
+                                    evidence.still_present().then(|| evidence.path.clone())
+                                }),
+                            };
+                            if let Some(path) = live {
+                                let usage: Option<u64> =
+                                    fs::read_to_string(path.join("memory.current"))
+                                        .ok()
+                                        .and_then(|value| value.trim().parse().ok());
+                                let kind = Kind::Container {
+                                    running: true,
+                                    usage,
+                                    cgroup: ContainerCgroup::observe(path.clone()).or_else(|| {
+                                        (*cgroup).clone().filter(|evidence| evidence.path == path)
+                                    }),
+                                    released_at: None,
+                                };
+                                if kind != record.kind {
+                                    upsert.insert(
+                                        key,
+                                        Reservation {
+                                            kind,
+                                            ..record.clone()
+                                        },
+                                    );
+                                }
+                            } else {
+                                remove.push(key);
                             }
                         }
                         _ => remove.push(key),
@@ -2960,5 +3021,200 @@ esac
             )
             .unwrap();
         assert_eq!(reservations(&mut admission), expected);
+    }
+
+    #[test]
+    fn missing_from_successful_inventory_keeps_row_while_local_cgroup_live() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket_a = directory.path().join("a.sock");
+        let _listener_a = std::os::unix::net::UnixListener::bind(&socket_a).unwrap();
+        let socket_b = directory.path().join("b.sock");
+        let _listener_b = std::os::unix::net::UnixListener::bind(&socket_b).unwrap();
+        let alias = directory.path().join("alias.sock");
+        std::os::unix::fs::symlink(&socket_a, &alias).unwrap();
+        let via_alias = Endpoint {
+            flags: vec![format!("--host=unix://{}", alias.display())],
+            env: BTreeMap::new(),
+        };
+        let cid = "a".repeat(64);
+        let id = format!("docker:{cid}");
+        let cgroup_root = directory.path().join("cgroups");
+        let group = cgroup_root
+            .join("system.slice")
+            .join(format!("docker-{cid}.scope"));
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(group.join("memory.current"), "17\n").unwrap();
+        let recorded = ContainerCgroup::observe(group.clone()).unwrap();
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        store
+            .update_docker(
+                &[],
+                &BTreeMap::from([(
+                    id.clone(),
+                    Reservation {
+                        bytes: 50,
+                        endpoint: via_alias.clone(),
+                        kind: Kind::Container {
+                            running: true,
+                            usage: Some(10),
+                            cgroup: Some(recorded),
+                            released_at: None,
+                        },
+                    },
+                )]),
+            )
+            .unwrap();
+        // While Vivarium was stopped the alias was retargeted at a second
+        // daemon, so recovery pins the row to that second daemon's socket.
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&socket_b, &alias).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+        tracker.cgroup_root = cgroup_root;
+        let pinned = tracker.reservations[&id].endpoint.clone();
+        assert_ne!(pinned, via_alias);
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(id.clone(), 50)])
+        );
+
+        // The second daemon's successful inventory is empty, but the
+        // container's local cgroup is still live: keep reserving, with
+        // usage refreshed from the cgroup like the outage arm does.
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                pinned.clone(),
+                Scan {
+                    keys: vec![id.clone()],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(Vec::new()),
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            reservations(&mut admission),
+            BTreeMap::from([(id.clone(), 33)])
+        );
+        assert!(matches!(
+            store.docker_reservations().unwrap()[&id].kind,
+            Kind::Container {
+                running: true,
+                usage: Some(17),
+                cgroup: Some(_),
+                released_at: None,
+            }
+        ));
+
+        // Once the cgroup disappears the row must not be kept forever.
+        fs::remove_dir_all(&group).unwrap();
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                pinned,
+                Scan {
+                    keys: vec![id.clone()],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(Vec::new()),
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        assert!(reservations(&mut admission).is_empty());
+        assert!(store.docker_reservations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_from_successful_inventory_removes_row_when_cgroup_absent() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket_a = directory.path().join("a.sock");
+        let _listener_a = std::os::unix::net::UnixListener::bind(&socket_a).unwrap();
+        let socket_b = directory.path().join("b.sock");
+        let _listener_b = std::os::unix::net::UnixListener::bind(&socket_b).unwrap();
+        let alias = directory.path().join("alias.sock");
+        std::os::unix::fs::symlink(&socket_a, &alias).unwrap();
+        let via_alias = Endpoint {
+            flags: vec![format!("--host=unix://{}", alias.display())],
+            env: BTreeMap::new(),
+        };
+        let cid = "a".repeat(64);
+        let id = format!("docker:{cid}");
+        let cgroup_root = directory.path().join("cgroups");
+        let group = cgroup_root
+            .join("system.slice")
+            .join(format!("docker-{cid}.scope"));
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.events"), "populated 1\n").unwrap();
+        let recorded = ContainerCgroup::observe(group.clone()).unwrap();
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        store
+            .update_docker(
+                &[],
+                &BTreeMap::from([(
+                    id.clone(),
+                    Reservation {
+                        bytes: 50,
+                        endpoint: via_alias.clone(),
+                        kind: Kind::Container {
+                            running: true,
+                            usage: Some(10),
+                            cgroup: Some(recorded),
+                            released_at: None,
+                        },
+                    },
+                )]),
+            )
+            .unwrap();
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&socket_b, &alias).unwrap();
+        let mut admission = Admission::new(Config::default().admission);
+        let mut tracker = Tracker::recover(&mut store, &mut admission).unwrap();
+        tracker.cgroup_root = cgroup_root;
+        let pinned = tracker.reservations[&id].endpoint.clone();
+        assert_ne!(pinned, via_alias);
+        // The container really exited: its cgroup is gone.
+        fs::remove_dir_all(&group).unwrap();
+
+        tracker
+            .reconcile(
+                &mut store,
+                &mut admission,
+                pinned,
+                Scan {
+                    keys: vec![id.clone()],
+                    active_at_start: BTreeSet::new(),
+                    result: Ok(Vec::new()),
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        assert!(reservations(&mut admission).is_empty());
+        assert!(store.docker_reservations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn canonical_direct_endpoint_keeps_non_utf8_canonical_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = tempfile::tempdir().unwrap();
+        let bad_dir = directory
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+        fs::create_dir(&bad_dir).unwrap();
+        let real = bad_dir.join("docker.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&real).unwrap();
+        assert!(real.canonicalize().unwrap().to_str().is_none());
+        let alias = directory.path().join("alias.sock");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let endpoint = Endpoint {
+            flags: vec![format!("--host=unix://{}", alias.display())],
+            env: BTreeMap::new(),
+        };
+        // The canonical target is not valid UTF-8: persisting its lossy
+        // display would record a socket path that does not exist.
+        assert_eq!(canonical_direct_endpoint(&endpoint), endpoint);
     }
 }

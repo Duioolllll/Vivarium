@@ -470,10 +470,175 @@ impl<B: Backend> Engine<B> {
         for path in self.builds.keys().cloned().collect::<Vec<_>>() {
             self.advance_build(&path, false, None)?;
         }
+        self.recover_reservations();
         Ok(())
     }
 
+    /// Rebuild the in-memory admission holds for persisted reservations:
+    /// expire leases past their TTL, then register Reserved holds as
+    /// `R_i` with `U_i = 0` and Starting holds as claimed (same bytes,
+    /// counted once). Active reservations are already covered by the
+    /// ordinary agent recovery in `recover`, so they are not re-held here.
+    pub(super) fn recover_reservations(&mut self) {
+        let now = chrono::Utc::now().timestamp();
+        self.expire_reservations(now);
+        let states = [
+            vivarium_core::runtime_model::ReservationState::Reserved,
+            vivarium_core::runtime_model::ReservationState::Starting,
+        ];
+        match self.store.reservations_in_states(&states) {
+            Ok(records) => {
+                for record in records {
+                    let starting =
+                        record.state == vivarium_core::runtime_model::ReservationState::Starting;
+                    self.admission
+                        .reserve_explicit(record.id.clone(), record.reserved_bytes);
+                    if starting {
+                        self.admission.claim_explicit(&record.id);
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("vivarium: cannot recover reservations: {error}");
+            }
+        }
+    }
+
+    fn expire_reservations(&mut self, now: i64) {
+        match self.store.expire_reservations(now) {
+            Ok(expired) => {
+                for record in &expired {
+                    self.admission.release_explicit(&record.id);
+                    self.reservation_event("reservation_expired", record, "ttl_expired");
+                }
+            }
+            Err(error) => {
+                eprintln!("vivarium: cannot expire reservations: {error}");
+            }
+        }
+    }
+
+    fn reservation_event(
+        &self,
+        kind: &str,
+        record: &crate::store::ReservationRecord,
+        reason: &str,
+    ) {
+        let event = Event {
+            ts: timestamp(),
+            agent: None,
+            kind: kind.into(),
+            from: None,
+            to: None,
+            reason: Some(reason.into()),
+            mem_mb: None,
+            snapshot: None,
+            errno: None,
+            count: None,
+            admission_memory: None,
+            admission_total: None,
+            admission_fallback_reason: None,
+            diagnostic: record.diagnostic.clone(),
+        };
+        if self.store.event(&event).is_err() {
+            eprintln!("vivarium: cannot record reservation event");
+        }
+    }
+
+    /// Per-tick reservation reconciliation (called from
+    /// `update_gate_tracking`): advance the admission aging clock,
+    /// expire due leases, apply the A-10 capacity policy to waiting
+    /// reservations, and end v0.1 queued agents the reject policy has
+    /// dropped. Transitions are persisted in the store first; events
+    /// follow the existing admission event path.
+    pub(super) fn reconcile_reservations(&mut self) {
+        self.admission.touch(self.start.elapsed());
+        let now = chrono::Utc::now().timestamp();
+        self.expire_reservations(now);
+
+        use vivarium_core::runtime_model::ReservationState;
+        let waiting = match self
+            .store
+            .reservations_in_states(&[ReservationState::Queued, ReservationState::CapacityLost])
+        {
+            Ok(records) => records,
+            Err(error) => {
+                eprintln!("vivarium: cannot list waiting reservations: {error}");
+                Vec::new()
+            }
+        };
+        if !waiting.is_empty() {
+            let sample = self.admission_memory();
+            let memory = self.admission.check_memory(&sample, None);
+            let policy = self.admission.on_capacity_lost();
+            for record in &waiting {
+                let diagnostic = format!(
+                    "capacity_lost: reservation of {:.2} MiB exceeds admission capacity of {:.2} MiB",
+                    record.reserved_bytes as f64 / MIB as f64,
+                    memory.max_admittable_bytes as f64 / MIB as f64,
+                );
+                match self.store.apply_capacity_policy(
+                    record,
+                    memory.max_admittable_bytes,
+                    policy,
+                    now,
+                    diagnostic.clone(),
+                ) {
+                    Ok(Some(result)) => {
+                        let kind = match result.state {
+                            ReservationState::Rejected => "reservation_rejected",
+                            ReservationState::CapacityLost => "reservation_capacity_lost",
+                            _ => "reservation_queued",
+                        };
+                        self.reservation_event(kind, &result, &diagnostic);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("vivarium: cannot apply capacity policy: {error}");
+                    }
+                }
+            }
+        }
+
+        if self.admission.on_capacity_lost() == vivarium_core::config::CapacityLostPolicy::Reject {
+            let candidates: Vec<AgentId> = self
+                .agents
+                .values()
+                .filter(|agent| {
+                    agent.state == AgentState::Queued
+                        && (self.admission.is_capacity_lost(&agent.id)
+                            || has_capacity_reason(agent))
+                })
+                .map(|agent| agent.id.clone())
+                .collect();
+            if !candidates.is_empty() {
+                let sample = self.admission_memory();
+                let memory = self.admission.check_memory(&sample, None);
+                for id in candidates {
+                    let Ok(agent) = self.get(&id) else {
+                        continue;
+                    };
+                    if agent.state != AgentState::Queued {
+                        continue;
+                    }
+                    let estimate = job(&agent, self.caps.delegated_memory)
+                        .expected_peak_bytes
+                        .unwrap_or(agent.estimate);
+                    if memory.exceeds_capacity(estimate) {
+                        self.admission.cancel(&id);
+                        if let Err(error) =
+                            self.change(agent, AgentState::Error, "capacity_lost_rejected", None)
+                        {
+                            eprintln!("vivarium: cannot reject capacity-lost agent: {error}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn update_gate_tracking(&mut self) {
+        self.reconcile_reservations();
         let connected: std::collections::BTreeSet<_> = self
             .tickets
             .values()

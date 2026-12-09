@@ -791,7 +791,8 @@ mod tests {
             cores: 4,
             doctor: DoctorReport {
                 caps: Default::default(),
-                admission_memory: Err(PlatformError::Unavailable("test".into())),
+                admission_memory: Err(PlatformError::Unavailable("test".into()).into()),
+                min_available_bytes: None,
                 git: false,
                 tmux: false,
                 repo: false,

@@ -177,12 +177,7 @@ impl Draft {
         let config = Config::from_toml(original.as_deref(), None)?;
         let machine = Machine::new(
             system.memory,
-            system
-                .doctor
-                .admission_memory
-                .as_ref()
-                .ok()
-                .map(|m| m.available.bytes),
+            system.doctor.min_available_bytes,
             system.cores,
         );
         let recommendation = machine.recommend(config.admission);

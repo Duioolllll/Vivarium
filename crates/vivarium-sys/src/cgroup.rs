@@ -560,7 +560,7 @@ pub(crate) fn procfs_page_size() -> Result<u64, PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vivarium_core::admission::{AdmissionSample, MemoryBound};
+    use vivarium_core::admission::{Admission, AdmissionSample, MemoryBound};
     use vivarium_core::HostMemory;
 
     fn host() -> HostMemory {
@@ -605,7 +605,11 @@ mod tests {
             fs::write(path.join("memory.high"), high).unwrap();
             fs::write(path.join("memory.current"), current).unwrap();
         }
-        let report = || AdmissionSample::from_cgroup(host(), memory_limits(&slice, &root));
+        let admission = Admission::new(Default::default());
+        let report = || {
+            let sample = AdmissionSample::from_cgroup(host(), memory_limits(&slice, &root));
+            admission.check_memory(&sample, None).into_bounds()
+        };
         let sample = report();
         let MemoryBound::Cgroup(limit) = sample.available.bound else {
             panic!("expected cgroup bound for available memory");
@@ -616,9 +620,9 @@ mod tests {
         let MemoryBound::Cgroup(limit) = sample.total.bound else {
             panic!("expected cgroup bound for total memory");
         };
-        assert_eq!(limit.path, slice);
-        assert_eq!(limit.control, MemoryControl::Max);
-        assert_eq!(sample.total.bytes, 4000);
+        assert_eq!(limit.path, user);
+        assert_eq!(limit.control, MemoryControl::High);
+        assert_eq!(sample.total.bytes, 10000);
 
         fs::write(user.join("memory.high"), "max").unwrap();
         let sample = report();
@@ -666,8 +670,8 @@ mod tests {
         let slice = manager.join(VIVARIUM_SLICE);
         assert!(memory_limits(&slice, root).unwrap().is_empty());
         let sample = AdmissionSample::from_cgroup(host(), memory_limits(&slice, root));
-        assert_eq!(sample.total.bound, MemoryBound::MemTotal);
-        assert_eq!(sample.available.bound, MemoryBound::MemAvailable);
+        assert_eq!(sample.total_limit_bytes(), 16000);
+        assert_eq!(sample.min_available_bytes(), 7000);
         assert!(sample.cgroup_fallback_reason.is_none());
         fs::write(manager.join("memory.high"), "1000").unwrap();
         fs::write(manager.join("memory.current"), "250").unwrap();

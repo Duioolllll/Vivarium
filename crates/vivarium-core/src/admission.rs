@@ -96,24 +96,25 @@ pub struct TotalMemory {
     pub bound: MemoryBound,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionBounds {
+    pub available: AvailableMemory,
+    pub total: TotalMemory,
+    pub cgroup_fallback_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdmissionSample {
-    pub total: TotalMemory,
-    pub available: AvailableMemory,
+    host: Option<HostMemory>,
+    cgroup_limits: Vec<CgroupMemoryLimit>,
     pub cgroup_fallback_reason: Option<String>,
     pub memory_psi: Metric<Psi>,
 }
 
 impl AdmissionSample {
     pub const UNAVAILABLE: Self = Self {
-        total: TotalMemory {
-            bytes: 0,
-            bound: MemoryBound::Unavailable,
-        },
-        available: AvailableMemory {
-            bytes: 0,
-            bound: MemoryBound::Unavailable,
-        },
+        host: None,
+        cgroup_limits: Vec::new(),
         cgroup_fallback_reason: None,
         memory_psi: Metric::Unavailable,
     };
@@ -124,41 +125,36 @@ impl AdmissionSample {
     ) -> Self {
         let mut sample = Self::from(host);
         match limits {
-            Ok(limits) => {
-                for limit in limits {
-                    if limit.remaining_bytes() < sample.available.bytes {
-                        sample.available = AvailableMemory {
-                            bytes: limit.remaining_bytes(),
-                            bound: MemoryBound::Cgroup(limit.clone()),
-                        };
-                    }
-                    if limit.limit_bytes < sample.total.bytes {
-                        sample.total = TotalMemory {
-                            bytes: limit.limit_bytes,
-                            bound: MemoryBound::Cgroup(limit),
-                        };
-                    }
-                }
-            }
+            Ok(limits) => sample.cgroup_limits = limits,
             Err(error) => sample.cgroup_fallback_reason = Some(error.to_string()),
         }
         sample
+    }
+
+    /// Smallest total memory limit before headroom, for sizing history estimates.
+    pub fn total_limit_bytes(&self) -> u64 {
+        let host = self.host.map_or(0, |host| host.total);
+        self.cgroup_limits
+            .iter()
+            .map(|limit| limit.limit_bytes)
+            .fold(host, u64::min)
+    }
+
+    /// Smallest available memory measurement before headroom, for setup recommendations.
+    pub fn min_available_bytes(&self) -> i128 {
+        let host = self.host.map_or(0, |host| i128::from(host.available));
+        self.cgroup_limits
+            .iter()
+            .map(CgroupMemoryLimit::remaining_bytes)
+            .fold(host, i128::min)
     }
 }
 
 impl From<HostMemory> for AdmissionSample {
     fn from(host: HostMemory) -> Self {
         Self {
-            total: TotalMemory {
-                bytes: host.total,
-                bound: MemoryBound::MemTotal,
-            },
-            available: AvailableMemory {
-                bytes: i128::from(host.available),
-                bound: MemoryBound::MemAvailable,
-            },
-            cgroup_fallback_reason: None,
-            memory_psi: Metric::Unavailable,
+            host: Some(host),
+            ..Self::UNAVAILABLE
         }
     }
 }
@@ -227,11 +223,22 @@ pub struct MemoryDecision {
     pub r_new_bytes: u64,
     /// Whole-byte floor of the signed admission budget, including external reservations.
     pub available_for_new_bytes: i128,
-    /// Whole-byte floor of T_eff - H with no workloads or external usage.
+    /// Smallest whole-byte floor of T - H across domains with no workloads or external usage.
     pub max_admittable_bytes: i128,
 }
 
 impl MemoryDecision {
+    pub fn into_bounds(self) -> AdmissionBounds {
+        AdmissionBounds {
+            available: AvailableMemory {
+                bytes: self.a_bytes,
+                bound: self.a_bound,
+            },
+            total: self.total,
+            cgroup_fallback_reason: self.cgroup_fallback_reason,
+        }
+    }
+
     pub fn fits(&self) -> bool {
         self.fits_bytes(self.r_new_bytes)
     }
@@ -525,18 +532,48 @@ impl Admission {
             .copied()
             .map(u128::from)
             .sum::<u128>();
-        let (h_bytes, headroom_ceiling) = self.headroom(sample);
+        let (mut a_bytes, mut total_bytes) = sample
+            .host
+            .map_or((0, 0), |host| (i128::from(host.available), host.total));
+        let (mut h_bytes, headroom_ceiling) = self.headroom(total_bytes, &sample.memory_psi);
+        let mut budget = a_bytes - headroom_ceiling;
+        let mut max_admittable_bytes = i128::from(total_bytes) - headroom_ceiling;
+        let mut binding_limit = None;
+        for limit in &sample.cgroup_limits {
+            let (headroom, ceiling) = self.headroom(limit.limit_bytes, &sample.memory_psi);
+            let available = limit.remaining_bytes();
+            let domain_budget = available - ceiling;
+            if domain_budget < budget {
+                budget = domain_budget;
+                a_bytes = available;
+                total_bytes = limit.limit_bytes;
+                h_bytes = headroom;
+                binding_limit = Some(limit);
+            }
+            max_admittable_bytes =
+                max_admittable_bytes.min(i128::from(limit.limit_bytes) - ceiling);
+        }
+        let (a_bound, total_bound) = match binding_limit {
+            Some(limit) => (
+                MemoryBound::Cgroup(limit.clone()),
+                MemoryBound::Cgroup(limit.clone()),
+            ),
+            None if sample.host.is_some() => (MemoryBound::MemAvailable, MemoryBound::MemTotal),
+            None => (MemoryBound::Unavailable, MemoryBound::Unavailable),
+        };
 
         // A - H - sum(max(0, R_i - U_i)), with the external reservations
-        // subtracted separately. The fractional part of H rounds the resulting
-        // budget down, preserving the exact comparison to integer R_new.
-        let available_for_new_bytes =
-            sample.available.bytes - headroom_ceiling - sum_bytes as i128 - external_bytes as i128;
+        // subtracted separately. A and H come from the domain with the smallest
+        // A - H. Rounding up H preserves the exact comparison to integer R_new.
+        let available_for_new_bytes = budget - sum_bytes as i128 - external_bytes as i128;
 
         MemoryDecision {
-            total: sample.total.clone(),
-            a_bytes: sample.available.bytes,
-            a_bound: sample.available.bound.clone(),
+            total: TotalMemory {
+                bytes: total_bytes,
+                bound: total_bound,
+            },
+            a_bytes,
+            a_bound,
             cgroup_fallback_reason: sample.cgroup_fallback_reason.clone(),
             headroom: self.config.headroom,
             h_bytes,
@@ -546,7 +583,7 @@ impl Admission {
             external_bytes,
             r_new_bytes: self.estimate(expected_peak),
             available_for_new_bytes,
-            max_admittable_bytes: i128::from(sample.total.bytes) - headroom_ceiling,
+            max_admittable_bytes,
         }
     }
 
@@ -656,8 +693,7 @@ impl Admission {
         expected_peak.unwrap_or_else(|| self.config.estimate_bytes(None))
     }
 
-    fn headroom(&self, sample: &AdmissionSample) -> (f64, i128) {
-        let total = sample.total.bytes;
+    fn headroom(&self, total: u64, memory_psi: &Metric<Psi>) -> (f64, i128) {
         let base = self.config.headroom * total as f64;
         let (whole, fractional) = scale_bytes(total, self.config.headroom);
         let ceiling = i128::from(whole) + i128::from(fractional);
@@ -666,8 +702,8 @@ impl Admission {
         }
 
         let min = self.config.headroom_min_mb.saturating_mul(MB);
-        let pressure = match sample.memory_psi {
-            Metric::Value(ref psi) => (psi.some.avg10 / 100.0).clamp(0.0, 1.0),
+        let pressure = match memory_psi {
+            Metric::Value(psi) => (psi.some.avg10 / 100.0).clamp(0.0, 1.0),
             Metric::Unavailable => 0.0,
         };
         let pressure_headroom = total as f64 * (self.config.pressure_beta * pressure);
@@ -808,12 +844,71 @@ mod tests {
             limit_bytes: 15_000 * MB,
             ..limit
         };
-        let sample = AdmissionSample::from_cgroup(host, Ok(vec![looser.clone()]));
+        let sample = AdmissionSample::from_cgroup(host, Ok(vec![looser]));
         let decision = admission.retry_next(sample).unwrap();
         assert_eq!(decision.memory.a_bytes, i128::from(12_000 * MB));
         assert_eq!(decision.memory.a_bound, MemoryBound::MemAvailable);
-        assert_eq!(decision.memory.total.bound, MemoryBound::Cgroup(looser));
+        assert_eq!(decision.memory.total.bound, MemoryBound::MemTotal);
+        assert_eq!(decision.memory.h_bytes, (2400 * MB) as f64);
         assert!(decision.admitted());
+    }
+
+    #[test]
+    fn host_headroom_cannot_be_replaced_by_a_smaller_cgroup_headroom() {
+        let admission = Admission::new(AdmissionConfig {
+            headroom: 0.25,
+            ..AdmissionConfig::default()
+        });
+        let sample = AdmissionSample::from_cgroup(
+            host(16 * 1024 * MIB, 4 * 1024 * MIB),
+            Ok(vec![CgroupMemoryLimit {
+                path: "/sys/fs/cgroup/user.slice".into(),
+                control: MemoryControl::Max,
+                limit_bytes: 8 * 1024 * MIB,
+                current_bytes: 0,
+            }]),
+        );
+        let memory = admission.check_memory(&sample, Some(1536 * MIB));
+        assert!(!memory.fits());
+        assert_eq!(memory.a_bound, MemoryBound::MemAvailable);
+        assert_eq!(memory.total.bound, MemoryBound::MemTotal);
+        assert_eq!(memory.h_bytes, (4 * 1024 * MIB) as f64);
+        assert_eq!(memory.available_for_new_bytes, 0);
+        assert_eq!(memory.max_admittable_bytes, i128::from(6 * 1024 * MIB));
+        assert!(!memory.exceeds_capacity(6 * 1024 * MIB));
+        assert!(memory.exceeds_capacity(6 * 1024 * MIB + 1));
+    }
+
+    #[test]
+    fn nested_cgroups_can_bind_available_budget_and_capacity_separately() {
+        let admission = Admission::new(AdmissionConfig {
+            headroom: 0.25,
+            ..AdmissionConfig::default()
+        });
+        let parent = CgroupMemoryLimit {
+            path: "/sys/fs/cgroup/user.slice".into(),
+            control: MemoryControl::High,
+            limit_bytes: 12 * 1024 * MIB,
+            current_bytes: 7680 * MIB,
+        };
+        let child = CgroupMemoryLimit {
+            path: parent.path.join("vivarium.slice"),
+            control: MemoryControl::Max,
+            limit_bytes: 4 * 1024 * MIB,
+            current_bytes: 0,
+        };
+        let sample = AdmissionSample::from_cgroup(
+            host(16 * 1024 * MIB, 12 * 1024 * MIB),
+            Ok(vec![child, parent.clone()]),
+        );
+        let memory = admission.check_memory(&sample, Some(1536 * MIB));
+        assert!(memory.fits());
+        assert_eq!(memory.a_bytes, i128::from(4608 * MIB));
+        assert_eq!(memory.h_bytes, (3 * 1024 * MIB) as f64);
+        assert_eq!(memory.a_bound, MemoryBound::Cgroup(parent.clone()));
+        assert_eq!(memory.total.bound, MemoryBound::Cgroup(parent));
+        assert_eq!(memory.available_for_new_bytes, i128::from(1536 * MIB));
+        assert_eq!(memory.max_admittable_bytes, i128::from(3 * 1024 * MIB));
     }
 
     #[test]
@@ -826,13 +921,14 @@ mod tests {
             current_bytes: 0,
         };
         let sample =
-            AdmissionSample::from_cgroup(host(7700 * MB, 6000 * MB), Ok(vec![slice.clone()]));
+            AdmissionSample::from_cgroup(host(8 * 1024 * MIB, 6000 * MB), Ok(vec![slice.clone()]));
         let first = admission
             .submit(job("first", Interactive, None), sample.clone())
             .unwrap();
         assert_eq!(first.memory.r_new_bytes, 1500 * MB);
         assert_eq!(first.memory.total.bound, MemoryBound::Cgroup(slice));
         assert_eq!(first.memory.h_bytes, (384 * crate::MIB) as f64);
+        assert_eq!(first.memory.max_admittable_bytes, i128::from(2176 * MIB));
         assert!(first.admitted());
         let second = admission
             .submit(job("second", Interactive, None), sample)
@@ -849,7 +945,7 @@ mod tests {
             pressure_beta: 0.5,
             ..AdmissionConfig::default()
         };
-        let host = host(20_000 * MB, 14_000 * MB);
+        let host = host(20_000 * MB, 14_100 * MB);
         let slice = CgroupMemoryLimit {
             path: "/sys/fs/cgroup/vivarium.slice".into(),
             control: MemoryControl::High,
@@ -881,6 +977,38 @@ mod tests {
             let memory = static_admission.check_memory(&sample, Some(2_500 * MB));
             assert_eq!(memory.h_bytes, (2400 * MB) as f64);
         }
+    }
+
+    #[test]
+    fn dynamic_headroom_can_make_the_larger_domain_bind_capacity() {
+        let admission = Admission::new(AdmissionConfig {
+            headroom: 0.25,
+            dynamic_headroom: true,
+            pressure_beta: 1.0,
+            ..AdmissionConfig::default()
+        });
+        let sample = AdmissionSample {
+            memory_psi: Metric::Value(Psi {
+                some: crate::PsiLine {
+                    avg10: 100.0,
+                    ..Default::default()
+                },
+                ..Psi::default()
+            }),
+            ..AdmissionSample::from_cgroup(
+                host(16 * 1024 * MIB, 16 * 1024 * MIB),
+                Ok(vec![CgroupMemoryLimit {
+                    path: "/sys/fs/cgroup/user.slice".into(),
+                    control: MemoryControl::Max,
+                    limit_bytes: 8 * 1024 * MIB,
+                    current_bytes: 0,
+                }]),
+            )
+        };
+        let memory = admission.check_memory(&sample, None);
+        assert_eq!(memory.h_bytes, (20 * 1024 * MIB) as f64);
+        assert_eq!(memory.a_bound, MemoryBound::MemAvailable);
+        assert_eq!(memory.max_admittable_bytes, -i128::from(4 * 1024 * MIB));
     }
 
     #[test]

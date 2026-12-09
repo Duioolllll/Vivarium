@@ -658,16 +658,21 @@ impl<B: Backend> Engine<B> {
                     .map_err(public_error)?;
                 json!({"ok":true})
             }
-            "doctor" => json!({
-                "platform": self.caps,
-                "docker_unreachable": self.docker.unreachable_endpoints(),
-                "degraded_agents": self.control_status.iter()
-                    .filter(|(_, status)| **status == enforce::ControlStatus::Degraded)
-                    .map(|(id, _)| id).collect::<Vec<_>>(),
-                "tmux": self.tools_available[0],
-                "git": self.tools_available[1],
-                "control": if self.caps.delegated_memory { "cgroup-v2" } else { "process-group" },
-            }),
+            "doctor" => {
+                let sample = self.sample_admission_memory();
+                let admission = self.admission.check_memory(&sample, None).into_bounds();
+                json!({
+                    "platform": self.caps,
+                    "docker_unreachable": self.docker.unreachable_endpoints(),
+                    "degraded_agents": self.control_status.iter()
+                        .filter(|(_, status)| **status == enforce::ControlStatus::Degraded)
+                        .map(|(id, _)| id).collect::<Vec<_>>(),
+                    "tmux": self.tools_available[0],
+                    "git": self.tools_available[1],
+                    "control": if self.caps.delegated_memory { "cgroup-v2" } else { "process-group" },
+                    "admission": admission,
+                })
+            }
             _ => return Err(RpcError::new(-32601, "Method not found")),
         };
         Ok(Reply::Value(value))
@@ -921,7 +926,7 @@ impl<B: Backend> Engine<B> {
                     &repo,
                     &config,
                     provider,
-                    sample.total.bytes,
+                    sample.total_limit_bytes(),
                     binary,
                 )?;
                 if let Some(floor) = repo_floor.filter(|&floor| floor > bytes) {

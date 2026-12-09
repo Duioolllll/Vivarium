@@ -1752,6 +1752,7 @@ fn unreadable_cgroup_uses_host_bounds_for_headroom_and_admission() {
     assert_eq!(decision.total.bound, MemoryBound::MemTotal);
     assert_eq!(decision.total.bytes, 8000 * MB);
     assert_eq!(decision.h_bytes, (1200 * MB) as f64);
+    assert_eq!(decision.max_admittable_bytes, i128::from(6800 * MB));
     assert!(decision.fits());
     assert!(engine.logged_cgroup_fallback);
     engine.record_admission("admission", None, "admitted", &decision);
@@ -1762,6 +1763,32 @@ fn unreadable_cgroup_uses_host_bounds_for_headroom_and_admission() {
         .as_ref()
         .unwrap()
         .contains("memory.current"));
+}
+
+#[test]
+fn doctor_reports_the_domain_that_binds_after_headroom() {
+    use vivarium_core::admission::AdmissionBounds;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[admission]\nheadroom=0.25\n").unwrap();
+    let backend = FakePlatform::default();
+    let limit = empty_cgroup(4_000 * MB);
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.available = Some(4_500 * MB);
+        state.cgroup_limit = Some(limit);
+    }
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let Reply::Value(status) = engine.handle(0, "doctor", json!({})).unwrap() else {
+        panic!("expected doctor response");
+    };
+    let bounds: AdmissionBounds = serde_json::from_value(status["admission"].clone()).unwrap();
+    assert_eq!(bounds.available.bound, MemoryBound::MemAvailable);
+    assert_eq!(bounds.available.bytes, i128::from(4_500 * MB));
+    assert_eq!(bounds.total.bound, MemoryBound::MemTotal);
+    assert_eq!(bounds.total.bytes, 8_000 * MB);
 }
 
 const OVERSIZED_RESERVATION: &str = "Reservation of 3000.00 MiB exceeds admission capacity of 2176.00 MiB. Lower memory_reserve_mb, raise the cgroup memory limit, or reduce headroom.";

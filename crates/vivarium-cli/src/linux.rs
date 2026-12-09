@@ -2,6 +2,8 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result};
+use vivarium_core::admission::{Admission, AdmissionBounds};
+use vivarium_core::config::{AdmissionConfig, Config};
 use vivarium_core::gate::{BuildCgroup, BuildUsage};
 use vivarium_core::{AgentId, Metric, OwnershipRecord, Platform, PlatformError};
 use vivarium_daemon::{Backend, Client, Launch, Paths};
@@ -132,7 +134,8 @@ pub(crate) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 
 pub(crate) struct DoctorReport {
     pub caps: vivarium_core::Capabilities,
-    pub admission_memory: Result<vivarium_core::admission::AdmissionSample, PlatformError>,
+    pub admission_memory: Result<AdmissionBounds>,
+    pub min_available_bytes: Option<i128>,
     pub git: bool,
     pub tmux: bool,
     pub repo: bool,
@@ -145,6 +148,17 @@ pub(crate) struct DoctorReport {
 struct DaemonDoctor {
     #[serde(default)]
     pub(crate) degraded_agents: Vec<AgentId>,
+    admission: Option<AdmissionBounds>,
+}
+
+fn local_admission_config() -> Result<AdmissionConfig> {
+    let path = crate::init::save::config_path()?;
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => Some(contents),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    Ok(Config::from_toml(contents.as_deref(), None)?.admission)
 }
 
 pub(crate) fn doctor_report(probe: DoctorProbe) -> DoctorReport {
@@ -177,9 +191,27 @@ pub(crate) fn doctor_report(probe: DoctorProbe) -> DoctorReport {
             git_timeout,
         )
         .is_ok_and(|output| output.status.success() && output.stdout == b"true\n");
+    let min_available_bytes = admission_memory
+        .as_ref()
+        .ok()
+        .map(|m| m.min_available_bytes());
+    let admission_memory = (|| {
+        let mut sample = admission_memory?;
+        let config = if standard {
+            local_admission_config()?
+        } else {
+            AdmissionConfig::default()
+        };
+        let admission = Admission::new(config);
+        if admission.uses_memory_psi() {
+            sample.memory_psi = vivarium_sys::procfs::host_psi(vivarium_core::PsiResource::Memory);
+        }
+        Ok(admission.check_memory(&sample, None).into_bounds())
+    })();
     let mut report = DoctorReport {
         caps,
         admission_memory,
+        min_available_bytes,
         git,
         tmux,
         repo,
@@ -201,6 +233,9 @@ pub(crate) fn doctor_report(probe: DoctorProbe) -> DoctorReport {
             if let Ok(status) = client.call::<DaemonDoctor>("doctor", serde_json::json!({})) {
                 report.daemon_verified = true;
                 report.degraded_agents = status.degraded_agents;
+                if let Some(admission) = status.admission {
+                    report.admission_memory = Ok(admission);
+                }
             }
         }
     }
@@ -245,6 +280,11 @@ impl std::fmt::Display for DoctorReport {
         writeln!(f, "memory.reclaim          {}", tool(caps.memory_reclaim))?;
         writeln!(f, "PSI                     {}", tool(caps.psi))?;
         match &self.admission_memory {
+            Ok(memory)
+                if memory.available.bound == vivarium_core::admission::MemoryBound::Unavailable =>
+            {
+                writeln!(f, "admission memory        unavailable")?;
+            }
             Ok(memory) => {
                 writeln!(
                     f,
@@ -297,13 +337,19 @@ mod tests {
                 psi: true,
                 ..Default::default()
             },
-            admission_memory: Ok(HostMemory {
-                total: 16_384,
-                available: 8192,
-                swap_total: 0,
-                swap_free: 0,
-            }
-            .into()),
+            admission_memory: Ok(Admission::new(AdmissionConfig::default())
+                .check_memory(
+                    &HostMemory {
+                        total: 16_384,
+                        available: 8192,
+                        swap_total: 0,
+                        swap_free: 0,
+                    }
+                    .into(),
+                    None,
+                )
+                .into_bounds()),
+            min_available_bytes: Some(8192),
             git: true,
             tmux: false,
             repo: true,

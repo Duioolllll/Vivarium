@@ -29,7 +29,7 @@ use super::{
     TerminalSessionId, LaunchedWorkload,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PressureField {
     Usage,
     Limit,
@@ -147,8 +147,8 @@ impl FakeBackend {
     }
 
     pub fn add_domain(&self, domain: DomainId, limits: DomainLimits, current: u64) -> DomainId {
-        let mut domains = self.state.lock().unwrap().domains;
-        domains.insert(
+        let mut state = self.state.lock().unwrap();
+        state.domains.insert(
             domain.clone(),
             FakeDomain {
                 limits,

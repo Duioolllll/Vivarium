@@ -88,7 +88,7 @@ pub struct DomainUsage {
 
 /// Platform-neutral admission snapshot of one domain (§3).
 /// `limit_bytes: None` = unbounded (host domain).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AdmissionDomainSnapshot {
     pub domain: DomainId,
     pub control: MemoryControl,
@@ -269,7 +269,7 @@ pub trait PlacementProber: Send + Sync + 'static {
     ) -> Result<PreparedPlacement, Vec<Diagnostic>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TerminalSessionId(pub String);
 
 #[derive(Debug, Clone, PartialEq)]

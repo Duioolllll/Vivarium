@@ -391,6 +391,122 @@ fn domain_abs(domain: &DomainId) -> Result<PathBuf, PlatformError> {
         .ok_or_else(|| other(format!("invalid domain id {}", domain.as_str())))
 }
 
+// ---------------------------------------------------------------------------
+// Dirfd-pinned domain operations (TOCTOU, D80; PM review deviation 9).
+//
+// Every trait-level Linux operation that writes or kills opens the domain
+// with `cgroup::Dir::open_pinned` (stat + fd open + inode re-check, the
+// same pinning the v0.1 record paths use) and performs the write through
+// the pinned `/proc/self/fd/<dirfd>` path, after `verify_unchanged`
+// refuses with `placement_changed:inode` when the directory at the domain
+// path was replaced after the open. A replacement therefore can never
+// redirect a write/kill to the new directory. Pure reads (usage,
+// pressure_sample, is_populated, domain_pids) stay path-based: a stale
+// read there cannot lead to a write or kill within the same operation.
+
+fn pinned_domain(abs: &Path) -> Result<cgroup::Dir, PlatformError> {
+    cgroup::Dir::open_pinned(abs)
+}
+
+fn is_placement_changed(err: &PlatformError) -> bool {
+    err.to_string().contains("placement_changed:inode")
+}
+
+fn apply_limits_pinned(
+    dir: &cgroup::Dir,
+    abs: &Path,
+    limits: &DomainLimits,
+) -> Result<EffectiveLimits, PlatformError> {
+    dir.verify_unchanged(abs)?;
+    cgroup::apply_limits(&dir.path(), &limits_to_core(limits))?;
+    Ok(EffectiveLimits {
+        requested: limits.clone(),
+        effective: read_core_limits(&dir.path()),
+        bound_by: None,
+    })
+}
+
+fn reclaim_pinned(dir: &cgroup::Dir, abs: &Path, bytes: u64) -> Result<Metric<u64>, PlatformError> {
+    dir.verify_unchanged(abs)?;
+    // §2.11: unsupported/unpermitted reclaim is an explicit Unavailable
+    // metric, distinct from a successful Value(0). An inode change above
+    // is an Err instead: refusing to act on a replaced domain is not the
+    // same signal as a kernel without reclaim support.
+    Ok(match cgroup::reclaim(&dir.path(), bytes) {
+        Ok(freed) => Metric::Value(freed),
+        Err(_) => Metric::Unavailable,
+    })
+}
+
+fn freeze_pinned(dir: &cgroup::Dir, abs: &Path, frozen: bool) -> Result<(), PlatformError> {
+    dir.verify_unchanged(abs)?;
+    cgroup::freeze(&dir.path(), frozen)
+}
+
+fn kill_tree_pinned(dir: &cgroup::Dir, abs: &Path) -> Result<KillOutcome, PlatformError> {
+    dir.verify_unchanged(abs)?;
+    cgroup::write(&dir.path().join("cgroup.kill"), "1", false)?;
+    let descendants_left = cgroup::members(&dir.path()).map_or(0, |members| members.len());
+    Ok(KillOutcome { descendants_left })
+}
+
+fn remove_domain_pinned(dir: &cgroup::Dir, abs: &Path) -> Result<(), PlatformError> {
+    dir.verify_unchanged(abs)?;
+    if !abs
+        .components()
+        .any(|c| c.as_os_str() == cgroup::VIVARIUM_SLICE)
+    {
+        return Err(unavailable("remove_domain refused for unmanaged domain"));
+    }
+    if cgroup::populated(&dir.path()).unwrap_or(false) {
+        return Err(other("domain is populated"));
+    }
+    // Remove through the pinned parent so a parent replacement cannot
+    // redirect the rmdir either; re-check the child inode through the
+    // pinned parent immediately before removing.
+    let (parent, name) = (
+        abs.parent().ok_or_else(|| other("invalid domain id"))?,
+        abs.file_name().ok_or_else(|| other("invalid domain id"))?,
+    );
+    let parent = cgroup::Dir::open_pinned(parent)?;
+    let child = parent.path().join(name);
+    if cgroup::inode(&child)? != dir.inode() {
+        return Err(other(format!(
+            "placement_changed:inode: cgroup at {} was replaced",
+            abs.display()
+        )));
+    }
+    fs::remove_dir(&child).map_err(|e| io_error(&child, e))
+}
+
+fn create_domain_at(
+    parent_abs: &Path,
+    name: &str,
+    limits: &DomainLimits,
+) -> Result<PathBuf, PlatformError> {
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(other("invalid domain name"));
+    }
+    let parent = pinned_domain(parent_abs)?;
+    let pinned_child = parent.path().join(name);
+    fs::create_dir(&pinned_child).map_err(|e| io_error(&pinned_child, e))?;
+    let child = match pinned_domain(&pinned_child) {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = fs::remove_dir(&pinned_child);
+            return Err(err);
+        }
+    };
+    if let Err(err) = cgroup::apply_limits(&child.path(), &limits_to_core(limits)) {
+        let _ = fs::remove_dir(&pinned_child);
+        return Err(err);
+    }
+    Ok(parent_abs.join(name))
+}
+
 fn metric_read<T>(value: Option<T>) -> Metric<T> {
     procfs::metric(value)
 }
@@ -481,15 +597,7 @@ impl ResourceDomainBackend for LinuxBackend {
             Some(parent) => domain_abs(parent)?,
             None => PathBuf::from(cgroup::MOUNT),
         };
-        if req.name.is_empty() || req.name.contains('/') {
-            return Err(other("invalid domain name"));
-        }
-        let path = parent.join(&req.name);
-        fs::create_dir(&path).map_err(|e| io_error(&path, e))?;
-        if let Err(err) = cgroup::apply_limits(&path, &limits_to_core(&req.limits)) {
-            let _ = fs::remove_dir(&path);
-            return Err(err);
-        }
+        let path = create_domain_at(&parent, &req.name, &req.limits)?;
         Ok(DomainId(cgroup::relative(&path)?))
     }
 
@@ -499,12 +607,8 @@ impl ResourceDomainBackend for LinuxBackend {
         limits: &DomainLimits,
     ) -> Result<EffectiveLimits, PlatformError> {
         let abs = domain_abs(domain)?;
-        cgroup::apply_limits(&abs, &limits_to_core(limits))?;
-        Ok(EffectiveLimits {
-            requested: limits.clone(),
-            effective: read_core_limits(&abs),
-            bound_by: None,
-        })
+        let dir = pinned_domain(&abs)?;
+        apply_limits_pinned(&dir, &abs, limits)
     }
 
     fn usage(&self, domain: &DomainId) -> Result<DomainUsage, PlatformError> {
@@ -574,23 +678,25 @@ impl ResourceDomainBackend for LinuxBackend {
     }
 
     fn reclaim(&self, domain: &DomainId, bytes: u64) -> Result<Metric<u64>, PlatformError> {
-        // §2.11: unsupported/unpermitted reclaim is an explicit
-        // Unavailable metric, distinct from a successful Value(0).
-        Ok(match cgroup::reclaim(&domain_abs(domain)?, bytes) {
-            Ok(freed) => Metric::Value(freed),
-            Err(_) => Metric::Unavailable,
-        })
+        let abs = domain_abs(domain)?;
+        let dir = match pinned_domain(&abs) {
+            Ok(dir) => dir,
+            Err(err) if is_placement_changed(&err) => return Err(err),
+            Err(_) => return Ok(Metric::Unavailable),
+        };
+        reclaim_pinned(&dir, &abs, bytes)
     }
 
     fn freeze(&self, domain: &DomainId, frozen: bool) -> Result<(), PlatformError> {
-        cgroup::freeze(&domain_abs(domain)?, frozen)
+        let abs = domain_abs(domain)?;
+        let dir = pinned_domain(&abs)?;
+        freeze_pinned(&dir, &abs, frozen)
     }
 
     fn kill_tree(&self, domain: &DomainId) -> Result<KillOutcome, PlatformError> {
         let abs = domain_abs(domain)?;
-        cgroup::write(&abs.join("cgroup.kill"), "1", false)?;
-        let descendants_left = cgroup::members(&abs).map_or(0, |members| members.len());
-        Ok(KillOutcome { descendants_left })
+        let dir = pinned_domain(&abs)?;
+        kill_tree_pinned(&dir, &abs)
     }
 
     fn is_populated(&self, domain: &DomainId) -> Result<Metric<bool>, PlatformError> {
@@ -599,16 +705,8 @@ impl ResourceDomainBackend for LinuxBackend {
 
     fn remove_domain(&self, domain: &DomainId) -> Result<(), PlatformError> {
         let abs = domain_abs(domain)?;
-        if !abs
-            .components()
-            .any(|c| c.as_os_str() == cgroup::VIVARIUM_SLICE)
-        {
-            return Err(unavailable("remove_domain refused for unmanaged domain"));
-        }
-        if cgroup::populated(&abs).unwrap_or(false) {
-            return Err(other("domain is populated"));
-        }
-        fs::remove_dir(&abs).map_err(|e| io_error(&abs, e))
+        let dir = pinned_domain(&abs)?;
+        remove_domain_pinned(&dir, &abs)
     }
 
     fn manager_domain(&self) -> Result<Option<DomainId>, PlatformError> {
@@ -740,12 +838,26 @@ impl PlacementProber for LinuxBackend {
             .or_else(|| plan.control_boundary.clone())
             .ok_or_else(|| diag("no_domain"))?;
         if *limits != DomainLimits::default() {
-            // Write + read-back, same order as SP-5's prepare.
+            // Write + read-back on the dirfd-pinned domain (D80): a
+            // directory replaced after the open refuses with
+            // `placement_changed:inode` instead of writing limits into
+            // the replacement.
             let abs = domain_abs(&domain).map_err(|_| diag("invalid_domain"))?;
-            cgroup::apply_limits(&abs, &limits_to_core(limits)).map_err(|err| {
-                vec![Diagnostic {
-                    code: format!("apply_limits_failed:{err}"),
-                }]
+            let dir = pinned_domain(&abs).map_err(|err| {
+                if is_placement_changed(&err) {
+                    diag("placement_changed:inode")
+                } else {
+                    diag("invalid_domain")
+                }
+            })?;
+            apply_limits_pinned(&dir, &abs, limits).map_err(|err| {
+                if is_placement_changed(&err) {
+                    diag("placement_changed:inode")
+                } else {
+                    vec![Diagnostic {
+                        code: format!("apply_limits_failed:{err}"),
+                    }]
+                }
             })?;
         }
         Ok(PreparedPlacement {
@@ -832,7 +944,9 @@ impl LaunchBackend for LinuxBackend {
                     return Err(other("empty workload command"));
                 }
                 let abs = domain_abs(&req.domain)?;
-                let procs = abs.join("cgroup.procs");
+                let dir = pinned_domain(&abs)?;
+                dir.verify_unchanged(&abs)?;
+                let procs = dir.path().join("cgroup.procs");
                 let mut command = Command::new(&req.command[0]);
                 command
                     .args(&req.command[1..])
@@ -878,7 +992,9 @@ impl LaunchBackend for LinuxBackend {
             return Err(other("empty workload command"));
         }
         let abs = domain_abs(&req.domain)?;
-        let procs = abs.join("cgroup.procs");
+        let dir = pinned_domain(&abs)?;
+        dir.verify_unchanged(&abs)?;
+        let procs = dir.path().join("cgroup.procs");
         fs::write(&procs, format!("{}", std::process::id())).map_err(|e| io_error(&procs, e))?;
         let mut command = Command::new(&req.command[0]);
         command
@@ -1044,6 +1160,192 @@ mod contract_tests {
             })
             .unwrap();
         backend.resources().remove_domain(&id).unwrap();
+    }
+
+    /// Dirfd-pinned write/kill refusal on a temp-dir fake cgroup tree:
+    /// the domain directory is replaced between the pinned open and the
+    /// write, and every writing operation must refuse with
+    /// `placement_changed:inode` without touching the replacement.
+    mod pinned_tests {
+        use super::*;
+
+        const MIB: u64 = 1024 * 1024;
+
+        fn fake_domain(root: &Path) -> PathBuf {
+            let dom = root.join(cgroup::VIVARIUM_SLICE).join("agent-a.scope");
+            fs::create_dir_all(dom.join("sub")).unwrap();
+            for (name, text) in [
+                ("memory.max", "max"),
+                ("memory.high", "max"),
+                ("memory.current", "1000"),
+                ("memory.reclaim", ""),
+                ("cgroup.kill", ""),
+                ("cgroup.freeze", "0"),
+                ("cgroup.events", "populated 0\nfrozen 0\n"),
+                ("cgroup.procs", "4242\n"),
+                ("cgroup.subtree_control", ""),
+            ] {
+                fs::write(dom.join(name), text).unwrap();
+            }
+            fs::write(dom.join("sub/cgroup.procs"), "777\n").unwrap();
+            dom
+        }
+
+        fn replace_domain(abs: &Path) -> PathBuf {
+            let old = abs.with_extension("old");
+            fs::rename(abs, &old).unwrap();
+            fs::create_dir(abs).unwrap();
+            for (name, text) in [
+                ("memory.max", "max"),
+                ("memory.high", "max"),
+                ("memory.current", "1000"),
+                ("memory.reclaim", ""),
+                ("cgroup.kill", ""),
+                ("cgroup.freeze", "0"),
+                ("cgroup.events", "populated 0\nfrozen 0\n"),
+                ("cgroup.procs", "4242\n"),
+                ("cgroup.subtree_control", ""),
+            ] {
+                fs::write(abs.join(name), text).unwrap();
+            }
+            old
+        }
+
+        fn assert_placement_changed<T: std::fmt::Debug>(result: &Result<T, PlatformError>) {
+            let err = result.as_ref().unwrap_err();
+            assert!(
+                err.to_string().contains("placement_changed:inode"),
+                "expected placement_changed:inode refusal, got {err}"
+            );
+        }
+
+        #[test]
+        fn apply_limits_refuses_replaced_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let abs = fake_domain(dir.path());
+            let pinned = pinned_domain(&abs).unwrap();
+            let old = replace_domain(&abs);
+            let limits = DomainLimits {
+                memory_max_bytes: Some(MIB),
+                ..DomainLimits::default()
+            };
+            assert_placement_changed(&apply_limits_pinned(&pinned, &abs, &limits));
+            // Neither the replacement nor the replaced directory was written.
+            assert_eq!(fs::read_to_string(abs.join("memory.max")).unwrap(), "max");
+            assert_eq!(fs::read_to_string(old.join("memory.max")).unwrap(), "max");
+        }
+
+        #[test]
+        fn apply_limits_succeeds_when_unchanged() {
+            let dir = tempfile::tempdir().unwrap();
+            let abs = fake_domain(dir.path());
+            let pinned = pinned_domain(&abs).unwrap();
+            let limits = DomainLimits {
+                memory_max_bytes: Some(MIB),
+                ..DomainLimits::default()
+            };
+            let effective = apply_limits_pinned(&pinned, &abs, &limits).unwrap();
+            assert_eq!(effective.effective.memory_max_bytes, Some(MIB));
+            assert_eq!(
+                fs::read_to_string(abs.join("memory.max")).unwrap(),
+                MIB.to_string()
+            );
+        }
+
+        #[test]
+        fn kill_tree_refuses_replaced_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let abs = fake_domain(dir.path());
+            let pinned = pinned_domain(&abs).unwrap();
+            replace_domain(&abs);
+            assert_placement_changed(&kill_tree_pinned(&pinned, &abs));
+            assert_eq!(fs::read_to_string(abs.join("cgroup.kill")).unwrap(), "");
+        }
+
+        #[test]
+        fn kill_tree_succeeds_when_unchanged() {
+            let dir = tempfile::tempdir().unwrap();
+            let abs = fake_domain(dir.path());
+            let pinned = pinned_domain(&abs).unwrap();
+            let outcome = kill_tree_pinned(&pinned, &abs).unwrap();
+            assert_eq!(fs::read_to_string(abs.join("cgroup.kill")).unwrap(), "1");
+            assert_eq!(outcome.descendants_left, 2);
+        }
+
+        #[test]
+        fn reclaim_refuses_replaced_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let abs = fake_domain(dir.path());
+            let pinned = pinned_domain(&abs).unwrap();
+            replace_domain(&abs);
+            assert_placement_changed(&reclaim_pinned(&pinned, &abs, 512));
+            assert_eq!(fs::read_to_string(abs.join("memory.reclaim")).unwrap(), "");
+        }
+
+        #[test]
+        fn reclaim_succeeds_when_unchanged() {
+            let dir = tempfile::tempdir().unwrap();
+            let abs = fake_domain(dir.path());
+            let pinned = pinned_domain(&abs).unwrap();
+            // The fake memory.current never changes, so freed reads back 0.
+            assert_eq!(
+                reclaim_pinned(&pinned, &abs, 512).unwrap(),
+                Metric::Value(0)
+            );
+        }
+
+        #[test]
+        fn freeze_refuses_replaced_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let abs = fake_domain(dir.path());
+            let pinned = pinned_domain(&abs).unwrap();
+            replace_domain(&abs);
+            assert_placement_changed(&freeze_pinned(&pinned, &abs, true));
+            assert_eq!(fs::read_to_string(abs.join("cgroup.freeze")).unwrap(), "0");
+        }
+
+        #[test]
+        fn remove_refuses_replaced_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let abs = fake_domain(dir.path());
+            let pinned = pinned_domain(&abs).unwrap();
+            replace_domain(&abs);
+            assert_placement_changed(&remove_domain_pinned(&pinned, &abs));
+            assert!(abs.is_dir(), "replacement directory must survive");
+        }
+
+        #[test]
+        fn remove_succeeds_when_unchanged_and_empty() {
+            // A real cgroup dir holds only kernfs files (which do not block
+            // rmdir); a fake tree must therefore be literally empty for the
+            // success path, and `populated` then reads as unavailable->false.
+            let dir = tempfile::tempdir().unwrap();
+            let abs = dir
+                .path()
+                .join(cgroup::VIVARIUM_SLICE)
+                .join("agent-a.scope");
+            fs::create_dir_all(&abs).unwrap();
+            let pinned = pinned_domain(&abs).unwrap();
+            remove_domain_pinned(&pinned, &abs).unwrap();
+            assert!(!abs.exists());
+        }
+
+        #[test]
+        fn create_domain_at_uses_pinned_parent() {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path().join(cgroup::VIVARIUM_SLICE);
+            fs::create_dir(&parent).unwrap();
+            let created =
+                create_domain_at(&parent, "agent-b.scope", &DomainLimits::default()).unwrap();
+            assert!(created.is_dir());
+            for name in ["../escape", "..", "", "a/b"] {
+                let err = create_domain_at(&parent, name, &DomainLimits::default()).unwrap_err();
+                assert!(
+                    err.to_string().contains("invalid domain name"),
+                    "{name}: {err}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "fake-backend")]

@@ -151,6 +151,7 @@ fn finite_limit(path: &Path, value: &str) -> Result<Option<u64>, PlatformError> 
 /// Keep an open directory descriptor so changes to the namespace cannot redirect a write.
 pub(crate) struct Dir {
     file: File,
+    inode: u64,
 }
 
 impl Dir {
@@ -160,10 +161,50 @@ impl Dir {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)
             .map_err(|e| io_error(path, e))?;
-        if file.metadata().map_err(|e| io_error(path, e))?.ino() != inode {
-            return Err(other(format!("cgroup was replaced at {}", path.display())));
+        let opened = file.metadata().map_err(|e| io_error(path, e))?.ino();
+        if opened != inode {
+            return Err(other(format!(
+                "placement_changed:inode: cgroup was replaced at {}",
+                path.display()
+            )));
         }
-        Ok(Self { file })
+        Ok(Self { file, inode })
+    }
+
+    /// Open `path`, pin its directory by fd, and refuse when the inode at
+    /// `path` changed between the initial stat, the open, or the re-stat
+    /// (TOCTOU, D80). Writes through [`Dir::path`] afterwards cannot be
+    /// redirected to a replacement directory; callers that need an explicit
+    /// refusal when a replacement happened after this open re-check with
+    /// [`Dir::verify_unchanged`] before writing.
+    pub(crate) fn open_pinned(path: &Path) -> Result<Self, PlatformError> {
+        let expected = inode(path)?;
+        let dir = Self::open(path, expected)?;
+        if inode(path)? != dir.inode {
+            return Err(other(format!(
+                "placement_changed:inode: cgroup was replaced at {}",
+                path.display()
+            )));
+        }
+        Ok(dir)
+    }
+
+    /// Refuse with `placement_changed:inode` when `path` no longer names
+    /// the directory this handle pinned (it was replaced after the open).
+    pub(crate) fn verify_unchanged(&self, path: &Path) -> Result<(), PlatformError> {
+        let current = inode(path)?;
+        if current != self.inode {
+            return Err(other(format!(
+                "placement_changed:inode: cgroup at {} was replaced (inode {current} != {})",
+                path.display(),
+                self.inode
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inode(&self) -> u64 {
+        self.inode
     }
 
     pub(crate) fn path(&self) -> PathBuf {

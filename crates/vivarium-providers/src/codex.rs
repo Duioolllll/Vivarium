@@ -20,7 +20,6 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::probe::{self, DEFAULT_VERSION_TIMEOUT};
-use crate::shell_words::split_shell_words;
 use crate::{
     CapabilitySet, DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter,
     ProviderError, ProviderEvent, SessionIdSource, SessionSupport, StopPlan, StopStep,
@@ -206,10 +205,10 @@ impl ProviderAdapter for CodexAdapter {
         if request.program.trim().is_empty() {
             return Err(ProviderError::InvalidRequest("empty program".to_string()));
         }
-        let mut argv = split_shell_words(&request.program)?;
-        if argv.is_empty() {
-            return Err(ProviderError::InvalidRequest("empty program".to_string()));
-        }
+        // v0.1 equivalence: the whole `cmd` string is argv[0], never split
+        // (integration.rs `prepare_command`, tmux.rs `Command::new`), so an
+        // executable path containing spaces keeps working.
+        let mut argv = vec![request.program.clone()];
         // v0.1 position: the `-c` pair immediately follows argv[0]
         // (integration.rs:153-158). Caller-supplied args (a v0.2 addition;
         // v0.1 has none) follow it, so the v0.1 prefix is preserved.

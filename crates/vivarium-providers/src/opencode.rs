@@ -15,7 +15,6 @@
 use std::time::Duration;
 
 use crate::probe::{self, DEFAULT_VERSION_TIMEOUT};
-use crate::shell_words::split_shell_words;
 use crate::{
     CapabilitySet, DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter,
     ProviderError, ProviderEvent, SessionIdSource, SessionSupport, StopPlan, StopStep,
@@ -90,10 +89,10 @@ impl ProviderAdapter for OpencodeAdapter {
         if request.program.trim().is_empty() {
             return Err(ProviderError::InvalidRequest("empty program".to_string()));
         }
-        let mut argv = split_shell_words(&request.program)?;
-        if argv.is_empty() {
-            return Err(ProviderError::InvalidRequest("empty program".to_string()));
-        }
+        // v0.1 equivalence: the whole `cmd` string is argv[0], never split
+        // (integration.rs `prepare_command`, tmux.rs `Command::new`), so an
+        // executable path containing spaces keeps working.
+        let mut argv = vec![request.program.clone()];
         // Identity with v0.1: no injected flags, no hook pair.
         argv.extend(request.args.iter().cloned());
         Ok(LaunchPlan {

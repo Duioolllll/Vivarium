@@ -23,7 +23,6 @@ pub mod codex;
 pub mod opencode;
 pub(crate) mod probe;
 pub mod registry;
-pub mod shell_words;
 
 pub use codex::CodexAdapter;
 pub use opencode::OpencodeAdapter;
@@ -418,8 +417,8 @@ pub trait ProviderAdapter: Send + Sync {
 /// The `generic` adapter for user-defined CLIs (P-5, D50): L1 works
 /// (launch any executable), every L2 capability is
 /// [`Capability::Unsupported`], no events, no sessions, signal stop plan.
-/// The program comes from the v0.1 `cmd` string, split with shell-words
-/// (ARCHITECTURE §5; no shell is ever involved). Registration remains a
+/// The program is the v0.1 `cmd` string used verbatim as argv[0] (v0.1
+/// never splits it; no shell is ever involved). Registration remains a
 /// trusted-global-config act (D30) — this adapter adds no registration
 /// path of its own.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -507,13 +506,10 @@ impl ProviderAdapter for GenericAdapter {
         if request.program.trim().is_empty() {
             return Err(ProviderError::InvalidRequest("empty program".to_string()));
         }
-        // The v0.1 `cmd` string is split with shell-words (ARCH §5/§6):
-        // a single-token cmd — everything v0.1 can launch — splits to
-        // itself, preserving v0.1 argv exactly.
-        let mut argv = shell_words::split_shell_words(&request.program)?;
-        if argv.is_empty() {
-            return Err(ProviderError::InvalidRequest("empty program".to_string()));
-        }
+        // v0.1 equivalence: the whole `cmd` string is argv[0], never split
+        // (integration.rs `prepare_command`, tmux.rs `Command::new`), so an
+        // executable path containing spaces keeps working.
+        let mut argv = vec![request.program.clone()];
         argv.extend(request.args.iter().cloned());
         Ok(LaunchPlan {
             argv,
@@ -615,26 +611,20 @@ mod tests {
     }
 
     #[test]
-    fn generic_build_splits_cmd_string_with_shell_words() {
-        // The v0.1 `cmd` string is split (ARCH §5), never passed to a shell:
-        // a single token stays one argv[0] (v0.1 equivalence), a multi-word
-        // cmd becomes separate argv entries, quotes group.
+    fn generic_build_keeps_cmd_string_verbatim_as_argv0() {
+        // v0.1 execs the whole `cmd` string as the program path and never
+        // splits it: a path with spaces must stay one argv entry.
         let adapter = GenericAdapter::new();
-        let multi = LaunchRequest {
-            program: "mycli --flag 'a b'".into(),
+        let spaced = LaunchRequest {
+            program: "/mnt/c/Program Files/My CLI/cli.exe".into(),
             args: vec!["tail".into()],
             ..request()
         };
-        let plan = adapter.build(&multi).unwrap();
-        assert_eq!(plan.argv, vec!["mycli", "--flag", "a b", "tail"]);
-        let bad = LaunchRequest {
-            program: "mycli 'unterminated".into(),
-            ..request()
-        };
-        assert!(matches!(
-            adapter.build(&bad),
-            Err(ProviderError::InvalidRequest(_))
-        ));
+        let plan = adapter.build(&spaced).unwrap();
+        assert_eq!(
+            plan.argv,
+            vec!["/mnt/c/Program Files/My CLI/cli.exe", "tail"]
+        );
     }
 
     #[test]

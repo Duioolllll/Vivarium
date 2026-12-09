@@ -29,6 +29,9 @@ const MAX_REQUIRED_CLIENTS: usize = 8;
 const MAX_STOP_CLIENTS: usize = 8;
 const REQUIRED_QUEUE_CAPACITY: usize = 16;
 const CAPACITY_RETRY: Duration = Duration::from_millis(5);
+const ACCEPT_INITIAL_BACKOFF: Duration = Duration::from_millis(10);
+const ACCEPT_MAX_BACKOFF: Duration = Duration::from_secs(1);
+const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const PRIORITY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CLASSIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
@@ -753,12 +756,61 @@ impl Socket {
     }
 
     pub fn serve(self, scheduler: Scheduler) -> Result<()> {
-        let limits = Arc::new(ConnectionLimits::default());
-        for (index, connection) in self.listener.incoming().enumerate() {
-            start_client(connection?, index as u64, &scheduler, &limits);
-        }
-        Ok(())
+        serve_clients(self.listener.incoming(), scheduler, thread::sleep)
+            .context("failed to accept a connection on the Vivarium daemon socket")
     }
+}
+
+fn transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::ECONNABORTED
+                | libc::EPROTO
+                | libc::EINTR
+                | libc::EAGAIN
+        )
+    )
+}
+
+fn serve_clients(
+    connections: impl Iterator<Item = io::Result<UnixStream>>,
+    scheduler: Scheduler,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<()> {
+    let limits = Arc::new(ConnectionLimits::default());
+    let mut backoff = ACCEPT_INITIAL_BACKOFF;
+    let mut next_log = Instant::now();
+    let mut suppressed = 0u64;
+    for (index, connection) in connections.enumerate() {
+        match connection {
+            Ok(stream) => {
+                backoff = ACCEPT_INITIAL_BACKOFF;
+                start_client(stream, index as u64, &scheduler, &limits);
+            }
+            Err(error) if transient_accept_error(&error) => {
+                let now = Instant::now();
+                if now >= next_log {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "vivarium: socket accept failed: {error}; retrying in {backoff:?} ({suppressed} errors suppressed)"
+                    );
+                    next_log = now + ACCEPT_LOG_INTERVAL;
+                    suppressed = 0;
+                } else {
+                    suppressed = suppressed.saturating_add(1);
+                }
+                sleep(backoff);
+                backoff = (backoff * 2).min(ACCEPT_MAX_BACKOFF);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn start_client(
@@ -972,6 +1024,75 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_accept_errors_by_errno() {
+        for errno in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::ECONNABORTED,
+            libc::EPROTO,
+            libc::EINTR,
+            libc::EAGAIN,
+            libc::EWOULDBLOCK,
+        ] {
+            assert!(transient_accept_error(&io::Error::from_raw_os_error(errno)));
+        }
+        for errno in [
+            libc::EBADF,
+            libc::EINVAL,
+            libc::ENOTSOCK,
+            libc::EOPNOTSUPP,
+            libc::EFAULT,
+            libc::EIO,
+        ] {
+            assert!(!transient_accept_error(&io::Error::from_raw_os_error(
+                errno
+            )));
+        }
+        assert!(!transient_accept_error(&io::Error::other("unknown")));
+    }
+
+    #[test]
+    fn accept_retries_with_capped_backoff_and_resets_after_serving() {
+        let (scheduler, worker) = scheduler();
+        let (client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut client = Client::from_stream(client).unwrap();
+        client.response_timeout = Some(Duration::from_secs(3));
+        let fd_limit = || Err(io::Error::from_raw_os_error(libc::EMFILE));
+        let connections = (0..9).map(|_| fd_limit()).chain([Ok(server), fd_limit()]);
+        let mut delays = Vec::new();
+
+        serve_clients(connections, scheduler, |delay| delays.push(delay)).unwrap();
+
+        assert_eq!(
+            delays,
+            [10, 20, 40, 80, 160, 320, 640, 1000, 1000, 10].map(Duration::from_millis)
+        );
+        assert_eq!(client.call::<Value>("ls", json!({})).unwrap(), json!([]));
+        drop(client);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn accept_returns_fatal_errors_immediately() {
+        let (scheduler, worker) = scheduler();
+        let fatal = Err(io::Error::from_raw_os_error(libc::EBADF));
+        let connections =
+            std::iter::once(fatal).chain(std::iter::from_fn(|| panic!("retried a fatal error")));
+        let error = serve_clients(connections, scheduler, |_| {
+            panic!("backed off a fatal error")
+        })
+        .unwrap_err();
+
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        worker.join().unwrap();
+    }
 
     fn limits() -> ConnectionLimits {
         ConnectionLimits {

@@ -134,7 +134,7 @@ trait PlacementStrategy {
 | 전략 | 프로세스 소유 | cgroup 소유 | 종료 책임 | Vivarium이 할 수 있는 것 |
 |---|---|---|---|---|
 | Standalone | Vivarium | Vivarium scope | Vivarium (stop, evict) | 전부 (v0.1과 같음) |
-| Nested | 하네스 (부모 = 하네스) | 호스트 cgroup = 하네스, `<host>/vivarium` 이하 = Vivarium | **하네스**. Vivarium은 한도·스로틀만. kill은 하네스 capability `accepts_vivarium_kill` 또는 Tier B의 `evict_requested` 처리 등록이 있을 때만, 그리고 `<host>/vivarium/workload`까지만 | `memory.max`, `memory.high`, `cpu.max`, `cpu.weight`, freeze(빌드 자식만, v0.1 규칙) |
+| Nested | 하네스 (부모 = 하네스) | 호스트 cgroup = 하네스, `<host>/vivarium` 이하 = Vivarium | **하네스**. Vivarium은 한도·스로틀만. kill은 하네스 capability `accepts_vivarium_kill` 또는 Tier B의 `evict_requested` 처리 등록이 있을 때만, 그리고 `<host>/vivarium/workload`까지만 | `memory.high`(기본), `memory.max`(옵트인, §2.11), `memory.reclaim`, `cpu.max`, `cpu.weight`, freeze(빌드 자식만, v0.1 규칙). 하네스 unit 속성은 바꾸지 않음 |
 | Adopt | 원래 주인 | 원래 주인 | 원래 주인 | 측정·표시. 제어 승격 조건 충족 시에만 Standalone 수준 |
 
 종료가 겹칠 때: 하네스가 자기 scope를 `cgroup.kill`하면 Vivarium의 하위 트리도 같이 사라진다. Vivarium은 이것을 정상 종료(`ended_by = harness`)로 기록하고 예약을 해제한다. Vivarium이 축출로 `workload`를 죽인 경우는 `ended_by = vivarium_evict`로 기록하고, Tier B 하네스에는 사전에 `evict_requested`를, Tier A에서는 사후 이벤트를 보낸다.
@@ -161,6 +161,7 @@ trait PlacementStrategy {
 | `owns_termination` | 하네스가 provider를 직접 정리 | 기본 true. Nested 종료 책임 |
 | `accepts_vivarium_kill` | Vivarium이 축출로 죽여도 됨 | Nested 축출 허용 |
 | `evict_callback` | `evict_requested`를 받아 스스로 정리 | Nested 축출을 하네스 경로로 |
+| `accepts_scope_termination` | Vivarium이 건 `memory.max`의 OOM이 하네스 scope 전체 종료로 이어질 수 있음을 수용 | `accepts_vivarium_kill`과 함께 있을 때만 Nested `memory.max` 허용 (§2.11) |
 | `shared_process_workers` | 한 프로세스가 여러 thread/서브에이전트를 섬김 | 측정 단위 = 프로세스, 하위 단위 `unavailable` |
 | `restart_policy` | `kills_leftovers` / `keeps_running` | 재시작 정리 방식 문서화 |
 | `session_id_env` | 세션 ID를 담은 환경 변수 이름 | 텔레메트리 계층 매핑 |
@@ -177,6 +178,39 @@ T3 Code와 Orca의 값은 조사 결과로 [INTEGRATION.md](INTEGRATION.md)에 �
 4. 중복 집계 검사 (§2.3 규칙 2).
 5. 기록: 관찰 전용 + 예약 0 (사용자가 `--reserve`를 주면 그 값, U 규칙은 위와 같음).
 6. 매 tick 재검증: 1번 식별자 중 하나라도 바뀌면(PID 재사용, cgroup 이동) 즉시 등록 해제하고 이벤트. 제어 승격은 2.1 표의 조건일 때만.
+
+### 2.11 Nested 메모리 정책 (D77, 2026-12-10 승인)
+
+**전제.** Nested에서 호스트 cgroup의 생명주기 정책은 하네스 것이다. Vivarium은 하네스 unit의 `OOMPolicy`, `MemoryMax`, `MemoryHigh` 등 어떤 속성도 바꾸지 않는다 (`set-property`, drop-in, D-Bus 호출 모두 금지). SP-3 실측(DECISIONS L3): 호스트 scope가 `OOMPolicy=stop`이면 `vivarium/workload` 안의 커널 OOM kill 하나로 systemd가 **하네스 scope 전체**를 멈춘다. systemd는 unit cgroup의 계층 `memory.events`를 보므로 하위 cgroup으로 숨길 수 없다.
+
+**기본 정책 = admission + `memory.high` + 선제적 압박 대응.** Nested 워커의 예약은 admission 도메인 트리(§2.3)로 막고, 워크로드 leaf에는 `memory.high`만 건다. `memory.max`는 기본 비활성이다.
+
+**`memory.high`는 절대 상한이 아니다.** `memory.high`를 넘으면 커널이 그 cgroup의 할당을 회수·지연시킬 뿐, 할당 자체를 거부하지는 않는다. 회수할 수 없는 메모리(익명 메모리 + swap 0)가 계속 늘면 사용량은 `memory.high`를 넘어 계속 오르고, **조상 cgroup의 `memory.max`(예: T3 agents slice)에 닿으면 그 조상에서 커널 OOM이 난다.** 그 결과는 하네스의 `OOMPolicy`대로(예: `stop`이면 scope 전체 종료)이며 Vivarium은 이를 막을 수단이 없다. 따라서 Vivarium은 Nested에서 **OOM 방지를 보장하지 않는다.** 확률을 낮출 뿐이며, 문서·CLI·API 어디에서도 보장으로 표현하지 않는다.
+
+**`memory.max` 옵트인.** 워크로드 leaf의 `memory.max`는 하네스가 다음 두 capability를 **모두** 선언했을 때만 쓴다: `accepts_vivarium_kill`(워커 강제 종료 수용)과 `accepts_scope_termination`(그 OOM이 하네스 scope 전체 종료로 이어질 수 있음을 수용). 하나라도 없으면 설정 `placement.nested.memory_max`가 켜져 있어도 거절하고 진단 `hard_limit_not_accepted`를 낸다. probe는 호스트 unit의 `OOMPolicy`를 읽어 `placement.probe` 결과(`host_oom_policy`)와 텔레메트리에 싣는다.
+
+**압박 감지 (도메인마다, 1 s tick).** 대상 = 호스트 cgroup과 그 위의 유한 한도 조상 전부(§2.3 도메인).
+
+| 지표 | 원천 | 쓰임 |
+|---|---|---|
+| 사용량 | `memory.current` | 여유 = 한도 − 사용량 |
+| 한도 | `memory.max`, `memory.high` (`max`는 무한) | 유한한 것 중 가장 낮은 값이 유효 한도 |
+| 이벤트 | `memory.events`의 `high`, `max`, `oom`, `oom_kill` 증가분 | `high` 증가 = 스로틀 중, `max` 증가 = 상한 회수 실패 직전, `oom_kill` = 이미 OOM |
+| PSI | 그 cgroup의 `memory.pressure` (`some`/`full` avg10) | 회수 지연 정도 |
+
+읽을 수 없는 지표(권한, 파일 없음, PSI 비활성)는 0이 아니라 `{"unavailable": "<reason>"}`으로 기록한다 (T-2). **사용량이나 한도를 읽을 수 없는 도메인은 `unknown` 상태**로 두고, 그 도메인으로 새 워커를 admission하지 않는다 (fail-closed, 진단 `domain_metrics_unavailable`). PSI만 없으면 나머지 지표로 판정하고 판정 근거에 PSI `unavailable`을 남긴다.
+
+**압박 단계와 대응 순서.** 기준값은 설정 키이며 기본값은 측정 전 제안값이다 (D57: 벤치마크 전에는 기본값 확정 안 함).
+
+| 단계 | 진입 조건 (하나라도) | 대응 (앞 단계 대응 유지) |
+|---|---|---|
+| Elevated | 여유 < 유효 한도의 20 %, PSI some avg10 ≥ 10 | 1. 신규 워커 실행 제한 (그 도메인 admission 대기) · 2. Build gate 동시성 축소 |
+| High | 여유 < 10 %, `memory.events.high` 증가, PSI full avg10 ≥ 5 | 3. 메모리 회수 (워크로드 leaf `memory.reclaim`, 커널 미지원이면 `unavailable`) · 4. `memory.high` 하향으로 큰 워커부터 스로틀 |
+| Critical | 여유 < 5 %, `memory.events.max` 증가, High 상태에서 회수 실패(3·4 뒤에도 여유 미회복) | 5. 체크포인트 저장 (W-1·W-2 규칙, 커밋 객체만) · 6. 하네스에 종료 또는 재개 요청 (`evict_requested`/`pause_requested` 이벤트, `evict_callback` 하네스) · 7. **명시적으로 허용된 경우에만** 워커 종료 (`accepts_vivarium_kill`, `<host>/vivarium/workload`까지만, `ended_by = vivarium_evict`) |
+
+7을 할 수 없으면 Vivarium은 6에서 멈추고 상태를 `critical_unresolved`로 보고한다. 이후 조상 한도 OOM이 나면 그건 하네스 정책의 결과다.
+
+**OOM 뒤 정리.** 도메인의 `oom_kill` 증가를 보면: (a) 호스트 cgroup이 사라졌거나 `populated=0`이면 그 안 예약을 모두 해제하고 워커를 `ended_by = harness_oom_policy`로 닫는다; (b) 호스트가 살아 있고 workload leaf만 비었으면 그 워커만 `ended_by = oom`으로 닫는다; (c) 둘 다 아니면 예약 유지 + 이벤트. 해제는 v0.1 D7처럼 긍정 증거로만 한다.
 
 ## 3. 소유권 (INV-6 개정, S-1·S-2)
 

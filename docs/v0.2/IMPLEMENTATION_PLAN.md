@@ -7,7 +7,7 @@
 - 단일 릴리스 범위, 단계별 구현. 각 Phase는 **종료 조건**을 통과해야 다음으로 넘어간다.
 - 작업 브랜치: `feat/v0.2` (통합 브랜치, `origin/main` `e363c1b`에서 시작). 워커는 각자 독립 worktree·브랜치에서 일하고 PM이 `feat/v0.2`로 합친다. main 병합, upstream PR, 릴리스는 사용자 승인 뒤 (V-10).
 - 하네스 통합 코드(T3 Code, Orca 쪽)는 Vivarium 저장소가 아니라 각 하네스의 **별도 통합 브랜치**(로컬 clone)에서 한다 (I-4).
-- 워커 동시 실행 수: 실행 시점 `MemAvailable`로 정한다 (D60). 현재 호스트 7.6 GiB 중 가용 약 5.7 GiB → 구현 워커 최대 3, 조사·리뷰 워커는 빌드하지 않으므로 추가 가능. Rust 빌드는 호스트 전체에서 직렬(`flock /tmp/claude-1000/vivarium-cargo.lock`, `CARGO_BUILD_JOBS=4`).
+- 워커 동시 실행 수: 실행 시점 `MemAvailable`로 정한다 (D60). 무거운 작업은 모두 `memgate`로 예약 (D79) — build lock은 빌드끼리의 직렬화일 뿐 메모리 안전 보장이 아니다. 현재 호스트 7.6 GiB 중 가용 약 5.7 GiB → 구현 워커 최대 3, 조사·리뷰 워커는 빌드하지 않으므로 추가 가능. Rust 빌드는 호스트 전체에서 직렬(`flock /tmp/claude-1000/vivarium-cargo.lock`, `CARGO_BUILD_JOBS=4`).
 - 완료 판정은 테스트·타입체크·lint·재현 가능한 실험으로만 한다. 같은 검증에 2~3회 실패하면 PM이 인수하고 설계를 다시 본다 (V-7).
 - 워커 지시 형식(O-0): `TASK_ID | OBJECTIVE | FILES | SYMBOLS | INVARIANTS | ACCEPTANCE_TESTS | OUTPUT_SCHEMA`, 반환 `STATUS | PATCH_SUMMARY | TESTS | EVIDENCE | RISKS | BLOCKERS`.
 
@@ -69,6 +69,15 @@
   - 위임·컨트롤러(PL-4): 진단 코드마다 재현 환경을 만들어 정확한 코드로 거절 (`not_delegated`, `not_sole_process`, `threaded_cgroup`, `controller_missing`, `foreign_owner`), 런타임 `controller_lost` 감지
   - 책임(PL-5): 하네스 역할 테스트 프로세스가 scope를 `cgroup.kill` → `ended_by=harness`·예약 해제; Vivarium 축출은 `accepts_vivarium_kill` 없으면 하지 않음
   - 하네스 재시작(PL-6): heartbeat 끊김 → 미시작 예약 해제·실행 중 워커 유지 `harness_lost` → 재등록 resync; 남은 cgroup 비워짐 → 해제
+  - **OOMPolicy=stop (PL-10, D77)** — 테스트용 `vvtest-` 위임 scope(`OOMPolicy=stop`, 부모 slice 유한 `MemoryMax`)에서:
+    1. 워커 메모리 급증: leaf `memory.high`만 걸린 워커가 급증 → 스로틀·압박 단계 진입, 신규 admission 대기, 조상 한도 전 대응 순서 기록
+    2. 상위 scope 한도 도달: 조상 `memory.max` 도달 시 결과(scope 종료)와 Vivarium 기록(`ended_by=harness_oom_policy`, 예약 해제)
+    3. 같은 scope의 다른 프로세스 증가: Vivarium 워커가 아닌 형제 프로세스가 커질 때 도메인 여유 감소 감지, Vivarium 워커 쪽 대응만 (형제는 건드리지 않음)
+    4. `memory.high` 뒤에도 회수 실패: 익명 메모리 + swap 0으로 회수 불가 → Critical 진입, 체크포인트·하네스 요청까지 진행, 허용 없으면 kill 안 함 (`critical_unresolved`)
+    5. 하네스 종료 요청과 체크포인트: `evict_requested` 전에 체크포인트 커밋 객체 생성, 하네스 역할 테스트 프로세스가 요청을 받아 종료·재개
+    6. OOM 뒤 예약·상태 정리: scope 종료·leaf만 OOM·불명 세 경우의 예약 해제와 `ended_by`
+    - 커널·systemd 거동(1~4, 6의 cgroup 측면)은 Phase 0 스파이크 SP-3b로 먼저 실측, 대응 로직(1~6 전체)은 Phase 2 구현 뒤 같은 시나리오로 다시 검증
+    - 격리(D78): `vvtest-` unit, 전용 XDG 디렉터리·소켓, 실행 중 T3·사용자 데몬 무관
   - 거절 진단(PL-7): 모든 코드가 CLI 78 + stderr 한 줄, RPC -32015 data, doctor에서 같은 값
   - Adopt(PL-8): PID 재사용·cgroup 이동 시 즉시 해제, 근사 사용량은 U에 안 들어감
 - K-4 취소 가능한 shim 스캔, K-3 캐시 (D59, 전후 측정 필수)

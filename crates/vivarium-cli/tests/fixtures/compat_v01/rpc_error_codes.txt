@@ -1,0 +1,8 @@
+-32000 domain	# v0.1 crates/vivarium-daemon/src/rpc.rs:94
+-32001 busy	# v0.1 crates/vivarium-daemon/src/rpc.rs:67
+-32002 timeout	# v0.1 crates/vivarium-daemon/src/rpc.rs:68
+-32600 invalid_request	# v0.1 crates/vivarium-daemon/src/rpc.rs:308
+-32601 method_not_found	# v0.1 crates/vivarium-daemon/src/engine.rs:697
+-32602 invalid_params	# v0.1 crates/vivarium-daemon/src/rpc.rs:98
+-32603 scheduler_unavailable	# v0.1 crates/vivarium-daemon/src/rpc.rs:263
+-32700 parse_error	# v0.1 crates/vivarium-daemon/src/rpc.rs:599

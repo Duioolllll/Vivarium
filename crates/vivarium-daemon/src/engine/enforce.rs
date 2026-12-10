@@ -407,10 +407,13 @@ impl<B: Backend> Engine<B> {
             self.refresh_agent_admission_usage();
             let sample = self.admission_sample(host, memory_psi);
             while self.workers.lifecycle_available() {
-                let Some(decision) = self
-                    .admission
-                    .retry_next_eligible(sample.clone(), |id| !self.flights.contains_key(id))
-                else {
+                let Some(decision) = self.admission.retry_next_eligible(sample.clone(), |id| {
+                    !self.flights.contains_key(id)
+                        && !self
+                            .spawns
+                            .values()
+                            .any(|w| w.pending.is_some() && &w.agent == id)
+                }) else {
                     break;
                 };
                 if !decision.admitted() {

@@ -21,21 +21,36 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use vivarium_core::admission::Job;
 use vivarium_core::runtime_model::{
     ExecutionMode, IoMode, Launch as LaunchKindModel, Placement, RpcErrorCode,
 };
-use vivarium_core::AgentId;
+use vivarium_core::MIB;
+use vivarium_core::{AgentId, Metric, Priority};
 use vivarium_sys::spawn::{Go, Ready, SpawnSpec};
 
-use super::{exec_refusal_detail, public_error, random_hex, Engine, TERM_GRACE};
+use super::{exec_params_hash, exec_refusal_detail, public_error, random_hex, Engine, TERM_GRACE};
 use crate::integration::{load_config, Paths};
 use crate::rpc::{Reply, RpcError};
-use crate::store::{OwnershipFields, ReservationRecord};
+use crate::store::{NewReservation, OwnershipFields, ReservationRecord, RESERVATION_TTL_DEFAULT_S};
+use vivarium_core::runtime_model::ReservationState;
 
 pub(super) const PTY_HOLD_DEFAULT_S: u64 = 30;
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTED_TIMEOUT: Duration = Duration::from_secs(5);
 const REACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Launch waiting for admission capacity: the persisted
+/// reservation exists (Queued) but no supervisor runs until the
+/// shared Admission queue admits the job (same path as `run`).
+pub(super) struct PendingSpawn {
+    pub request: WorkerStart,
+    pub argv_hex: Vec<String>,
+    pub slice_name: String,
+    pub stdin_fd: Option<OwnedFd>,
+    pub stdout_fd: Option<OwnedFd>,
+    pub stderr_fd: Option<OwnedFd>,
+}
 
 pub(super) struct SpawnWorker {
     pub worker_id: String,
@@ -59,6 +74,7 @@ pub(super) struct SpawnWorker {
     pub stop_phase: u8,
     pub term_at: Option<Instant>,
     pub finished: bool,
+    pub pending: Option<PendingSpawn>,
 }
 
 #[derive(Deserialize)]
@@ -251,24 +267,65 @@ impl<B: super::Backend> Engine<B> {
             ));
         }
         let now = chrono::Utc::now().timestamp();
+        // Admission (PM F8): the SAME path `run` uses —
+        // submit_admission -> Admission::submit/decide (formula, H,
+        // pressure-blocked, fail-closed). Spawn only after Admitted,
+        // with the reservation counted in the ledger (decide inserts
+        // it) before any process starts; otherwise the request
+        // queues like `run` (tick recheck promotes it).
+        let reserve = early_config
+            .agents
+            .get(&request.agent)
+            .and_then(|provider| provider.memory_reserve_mb)
+            .map(|mb| mb * vivarium_core::MIB)
+            .unwrap_or_else(|| early_config.admission.estimate_bytes(None));
+        let reserve = early_config
+            .admission
+            .floor_bytes(reserve)
+            .max(vivarium_core::MIB);
+        let sample = self.sample_admission_memory();
+        let memory = self.admission.check_memory(&sample, Some(reserve));
+        if memory.exceeds_capacity(reserve) {
+            return Err(RpcError::new(
+                RpcErrorCode::Capacity.code(),
+                format!("capacity: {}", memory.capacity_diagnostic()),
+            ));
+        }
+        let candidate = random_hex(6).map_err(public_error)?;
+        let mut agent_id = candidate.clone();
+        let lease_token = random_hex(16).map_err(public_error)?;
         let hash_extra = format!("daemon_spawn:{}:{}", request.io_mode, program);
-        let (claimed, lease_token, agent_id, _reserve, config, replay) = self
-            .admit_exec_reservation(
-                &request.agent,
-                &request.worktree,
-                request.pid,
-                &request.idempotency_key,
-                &hash_extra,
-                "spawn",
+        let mut params_hash =
+            super::exec_params_hash(&request.agent, &request.worktree, request.pid, reserve);
+        params_hash = format!("{params_hash}:{hash_extra}");
+        let created = self
+            .store
+            .create_reservation(
+                crate::store::NewReservation {
+                    id: Some(format!("spawn-{candidate}")),
+                    reserved_bytes: reserve,
+                    ttl_s: Some(crate::store::RESERVATION_TTL_DEFAULT_S),
+                    lease_token_hash: Some(lease_token.clone()),
+                    idempotency_key: Some(request.idempotency_key.clone()),
+                    params_hash: Some(params_hash),
+                },
                 now,
-            )?;
+            )
+            .map_err(super::reservation_rpc)?;
+        let current = self
+            .store
+            .reservation(&created.id)
+            .map_err(super::reservation_rpc)?
+            .ok_or_else(|| RpcError::domain("spawn reservation vanished"))?;
+        if let Some(original) = current.id.strip_prefix("spawn-") {
+            agent_id = original.to_owned();
+        }
         let agent = AgentId(agent_id.clone());
-        let worker_id = claimed.id.clone();
-        if replay {
-            // Idempotent retry: no second launch; report the worker
-            // (recovered into the live map if this daemon restarted).
-            // Retried stdio fds are dropped: the originals already
-            // belong to the running supervisor.
+        let worker_id = current.id.clone();
+        if current.state != vivarium_core::runtime_model::ReservationState::Queued {
+            // Idempotent retry: report the existing worker; the
+            // retried stdio fds are dropped (originals already
+            // belong to the running supervisor / pending launch).
             drop((stdin_fd, stdout_fd, stderr_fd));
             let worker = self.spawn_worker_or_recover(&worker_id, &agent)?;
             let (value, reply_fds) = self.spawn_reply(&worker);
@@ -278,6 +335,72 @@ impl<B: super::Backend> Engine<B> {
                 Reply::ValueWithFds(value, reply_fds)
             });
         }
+        let job_id = agent.clone();
+        let decision = self
+            .admission
+            .submit(
+                Job {
+                    id: job_id.clone(),
+                    priority: Priority::Interactive,
+                    expected_peak_bytes: Some(reserve),
+                },
+                sample,
+            )
+            .map_err(|err| RpcError::domain(err.to_string()))?;
+        if !decision.admitted() {
+            // Queued like `run`: no process starts; tick promotion
+            // (reconcile_spawns -> recheck) launches exactly once.
+            let pending = PendingSpawn {
+                request,
+                argv_hex,
+                slice_name: early_config.slice.clone(),
+                stdin_fd,
+                stdout_fd,
+                stderr_fd,
+            };
+            let hold_s = pending
+                .request
+                .pty_hold_s
+                .unwrap_or(PTY_HOLD_DEFAULT_S)
+                .min(3600);
+            let worker = SpawnWorker {
+                worker_id: worker_id.clone(),
+                agent: agent.clone(),
+                generation: current.generation,
+                lease_token: lease_token.clone(),
+                slot_dir: slot_dir_for(&self.paths.runtime, &agent_id),
+                boot_id: String::new(),
+                supervisor_pid: 0,
+                supervisor_ticks: 0,
+                cgroup_rel: String::new(),
+                io_mode: pending.request.io_mode.clone(),
+                child: None,
+                workload_pid: None,
+                workload_ticks: None,
+                master: None,
+                attached: Some(client),
+                detached_at: None,
+                hold_s,
+                hangup_done: false,
+                stop_phase: 0,
+                term_at: None,
+                finished: false,
+                pending: Some(pending),
+            };
+            let value = spawn_value(&worker);
+            self.spawns.insert(worker_id.clone(), worker);
+            self.spawn_attachments.insert(client, worker_id);
+            return Ok(Reply::Value(value));
+        }
+        // Admitted: ledger entry inserted by decide(); claim the
+        // persisted reservation, then launch exactly once.
+        let claimed = match self.claim_spawn_reservation(&current.id, &lease_token, now) {
+            Ok(claimed) => claimed,
+            Err(err) => {
+                self.admission.finish(&job_id);
+                return Err(err);
+            }
+        };
         let result = self.launch_spawn(
             &agent,
             &worker_id,
@@ -285,7 +408,7 @@ impl<B: super::Backend> Engine<B> {
             lease_token.clone(),
             &request,
             &argv_hex,
-            &config.slice,
+            &early_config.slice,
             stdin_fd,
             stdout_fd,
             stderr_fd,
@@ -293,8 +416,6 @@ impl<B: super::Backend> Engine<B> {
         match result {
             Ok((mut worker, reply_fds)) => {
                 worker.attached = Some(client);
-                self.admission
-                    .set_external_reservation(worker_id.clone(), _reserve);
                 let value = spawn_value(&worker);
                 self.spawns.insert(worker_id.clone(), worker);
                 self.spawn_attachments.insert(client, worker_id);
@@ -305,6 +426,7 @@ impl<B: super::Backend> Engine<B> {
                 })
             }
             Err(err) => {
+                self.admission.finish(&job_id);
                 let _ = self.store.fail_reservation(
                     &worker_id,
                     Some(claimed.generation),
@@ -314,6 +436,28 @@ impl<B: super::Backend> Engine<B> {
                 Err(err)
             }
         }
+    }
+
+    /// fit + claim the persisted spawn reservation (Queued ->
+    /// Reserved -> Starting), never adding a second R_i (A-4).
+    fn claim_spawn_reservation(
+        &mut self,
+        worker_id: &str,
+        lease_token: &str,
+        now: i64,
+    ) -> Result<crate::store::ReservationRecord, RpcError> {
+        let current = self
+            .store
+            .reservation(worker_id)
+            .map_err(super::reservation_rpc)?
+            .ok_or_else(|| RpcError::domain("spawn reservation vanished"))?;
+        let fitted = self
+            .store
+            .fit_reservation(worker_id, Some(current.generation), now)
+            .map_err(super::reservation_rpc)?;
+        self.store
+            .claim_reservation(worker_id, Some(lease_token), Some(fitted.generation), now)
+            .map_err(super::reservation_rpc)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -478,6 +622,7 @@ impl<B: super::Backend> Engine<B> {
             stop_phase: 0,
             term_at: None,
             finished: false,
+            pending: None,
         };
         let reply_fds = if pty {
             match worker.master.as_ref() {
@@ -586,14 +731,20 @@ impl<B: super::Backend> Engine<B> {
                 }));
             }
             return Ok(json!({
-                "worker_id": request.worker_id,
-                "agent_id": agent.0,
-                "state": if worker.finished { "exited" } else { "running" },
-                "exit_code": Value::Null,
-                "signal": Value::Null,
-                "supervisor_pid": worker.supervisor_pid,
-                "workload_pid": worker.workload_pid,
-            }));
+                    "worker_id": request.worker_id,
+                    "agent_id": agent.0,
+                    "state": if worker.pending.is_some() {
+                "queued"
+            } else if worker.finished {
+                "exited"
+            } else {
+                "running"
+            },
+                    "exit_code": Value::Null,
+                    "signal": Value::Null,
+                    "supervisor_pid": worker.supervisor_pid,
+                    "workload_pid": worker.workload_pid,
+                }));
         }
         Ok(json!({
             "worker_id": request.worker_id,
@@ -677,8 +828,14 @@ impl<B: super::Backend> Engine<B> {
             if record.state.is_terminal() {
                 continue;
             }
-            self.admission
-                .set_external_reservation(worker_id.clone(), record.reserved_bytes);
+            let _ = self.admission.recover(
+                Job {
+                    id: fields.agent.clone(),
+                    priority: Priority::Interactive,
+                    expected_peak_bytes: Some(record.reserved_bytes),
+                },
+                Metric::Unavailable,
+            );
             let mut worker = worker_from_fields(
                 &worker_id,
                 &fields,
@@ -691,6 +848,25 @@ impl<B: super::Backend> Engine<B> {
             worker.workload_pid = read_started(&worker.slot_dir);
             self.spawns.insert(worker_id, worker);
         }
+        // Queued spawns never launched (no ownership row) and their
+        // fds died with the old daemon: fail them terminally so
+        // status answers instead of hanging forever.
+        let now = chrono::Utc::now().timestamp();
+        if let Ok(rows) = self
+            .store
+            .reservations_in_states(&[vivarium_core::runtime_model::ReservationState::Queued])
+        {
+            for record in rows {
+                if record.id.starts_with("spawn-") {
+                    let _ = self.store.fail_reservation(
+                        &record.id,
+                        Some(record.generation),
+                        now,
+                        Some("daemon restarted before spawn admission".into()),
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -698,6 +874,25 @@ impl<B: super::Backend> Engine<B> {
     /// PTY workers keep their master for the hold window (tick).
     pub(super) fn spawn_detached(&mut self, client: u64) {
         if let Some(worker_id) = self.spawn_attachments.remove(&client) {
+            // Queued (never launched): cancel the admission ticket
+            // and fail the persisted reservation; no process ran.
+            let is_pending = self
+                .spawns
+                .get(&worker_id)
+                .is_some_and(|worker| worker.pending.is_some());
+            if is_pending {
+                if let Some(worker) = self.spawns.remove(&worker_id) {
+                    self.admission.cancel(&worker.agent);
+                    let now = chrono::Utc::now().timestamp();
+                    let _ = self.store.fail_reservation(
+                        &worker_id,
+                        Some(worker.generation),
+                        now,
+                        Some("client disconnected while queued".into()),
+                    );
+                }
+                return;
+            }
             if let Some(worker) = self.spawns.get_mut(&worker_id) {
                 worker.attached = None;
                 if worker.io_mode == "pty" {
@@ -726,11 +921,83 @@ impl<B: super::Backend> Engine<B> {
         }
     }
 
+    /// Promote a queued spawn whose admission job was admitted by
+    /// recheck: claim the persisted reservation and launch exactly
+    /// once (the ledger entry was inserted by decide()).
+    fn promote_pending(&mut self, worker: &mut SpawnWorker, pending: PendingSpawn) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        let claimed = match self.claim_spawn_reservation(
+            &worker.worker_id.clone(),
+            &worker.lease_token.clone(),
+            now,
+        ) {
+            Ok(claimed) => claimed,
+            Err(_) => {
+                self.admission.finish(&worker.agent.clone());
+                let _ = self.store.fail_reservation(
+                    &worker.worker_id.clone(),
+                    Some(worker.generation),
+                    now,
+                    Some("spawn claim failed".into()),
+                );
+                worker.finished = true;
+                return true;
+            }
+        };
+        let agent = worker.agent.clone();
+        let worker_id = worker.worker_id.clone();
+        let lease = worker.lease_token.clone();
+        let attached = worker.attached;
+        let result = self.launch_spawn(
+            &agent,
+            &worker_id,
+            claimed.generation,
+            lease,
+            &pending.request,
+            &pending.argv_hex,
+            &pending.slice_name,
+            pending.stdin_fd,
+            pending.stdout_fd,
+            pending.stderr_fd,
+        );
+        match result {
+            Ok((mut launched, _reply_fds)) => {
+                launched.attached = attached;
+                *worker = launched;
+                false
+            }
+            Err(_) => {
+                self.admission.finish(&agent);
+                let _ = self.store.fail_reservation(
+                    &worker_id,
+                    Some(claimed.generation),
+                    now,
+                    Some("daemon spawn failed".into()),
+                );
+                worker.finished = true;
+                true
+            }
+        }
+    }
+
     /// Returns true when the exit has been delivered (or closing out
     /// is complete because the supervisor is gone).
     fn reconcile_one(&mut self, worker: &mut SpawnWorker) -> bool {
         if worker.finished {
             return supervisor_gone(worker);
+        }
+        if worker.pending.is_some() {
+            let pending = worker.pending.take().expect("pending checked");
+            let sample = self.sample_admission_memory();
+            let admitted = self
+                .admission
+                .recheck(&worker.agent.clone(), sample)
+                .is_some_and(|decision| decision.admitted());
+            if admitted {
+                return self.promote_pending(worker, pending);
+            }
+            worker.pending = Some(pending);
+            return false;
         }
         if let Some(status) = read_worker_status(worker) {
             let _ = self.store.record_spawn_exit(
@@ -740,6 +1007,7 @@ impl<B: super::Backend> Engine<B> {
                 status.raw_status,
             );
             self.release_spawn_reservation(&worker.worker_id);
+            self.admission.finish(&worker.agent.clone());
             worker.finished = true;
             reap_child(worker);
             return true;
@@ -752,6 +1020,7 @@ impl<B: super::Backend> Engine<B> {
             .is_some()
         {
             self.release_spawn_reservation(&worker.worker_id);
+            self.admission.finish(&worker.agent.clone());
             worker.finished = true;
             reap_child(worker);
             return true;
@@ -768,6 +1037,7 @@ impl<B: super::Backend> Engine<B> {
                 .store
                 .record_spawn_exit(&worker.worker_id, None, None, -1);
             self.release_spawn_reservation(&worker.worker_id);
+            self.admission.finish(&worker.agent.clone());
             worker.finished = true;
             reap_child(worker);
             return true;
@@ -972,7 +1242,13 @@ fn spawn_value(worker: &SpawnWorker) -> Value {
         "io_mode": worker.io_mode,
         "placement": "standalone",
         "launch": "daemon_spawn",
-        "state": if worker.finished { "exited" } else { "running" },
+        "state": if worker.pending.is_some() {
+            "queued"
+        } else if worker.finished {
+            "exited"
+        } else {
+            "running"
+        },
     })
 }
 
@@ -999,6 +1275,7 @@ fn clone_worker_head(worker: &SpawnWorker) -> SpawnWorker {
         stop_phase: worker.stop_phase,
         term_at: worker.term_at,
         finished: worker.finished,
+        pending: None,
     }
 }
 
@@ -1034,6 +1311,7 @@ fn worker_from_fields(
         stop_phase: 0,
         term_at: None,
         finished: false,
+        pending: None,
     }
 }
 

@@ -281,11 +281,33 @@ pub fn run(agent: String, mode: &str, command: Vec<OsString>) -> Result<i32> {
         lease,
     };
     if pty {
-        let master = master_fds
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("daemon worker.start reply lacks the PTY master fd"))?;
-        run_pty(session, master)
+        let signals = SignalPipe::install(&[
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+            libc::SIGWINCH,
+        ])?;
+        if let Some(master) = master_fds.into_iter().next() {
+            run_pty(session, master, signals)
+        } else {
+            // Queued for admission: wait until spawned, then attach
+            // to receive the PTY master.
+            loop {
+                let status = session.status_wait(&signals, true);
+                if status["state"].as_str() == Some("exited") {
+                    return Ok(exit_with(&status));
+                }
+                if status["state"].as_str() == Some("running") {
+                    match session.reconnect(true) {
+                        Some(fds) if !fds.is_empty() => {
+                            return run_pty(session, fds.into_iter().next().unwrap(), signals);
+                        }
+                        _ => std::thread::sleep(Duration::from_millis(200)),
+                    }
+                }
+            }
+        }
     } else {
         run_stdio(session)
     }
@@ -335,16 +357,9 @@ impl Drop for RawGuard {
     }
 }
 
-fn run_pty(mut session: Session, master: OwnedFd) -> Result<i32> {
+fn run_pty(mut session: Session, master: OwnedFd, signals: SignalPipe) -> Result<i32> {
     let mut master_fd = master;
     let raw = RawGuard::new(0);
-    let signals = SignalPipe::install(&[
-        libc::SIGINT,
-        libc::SIGTERM,
-        libc::SIGHUP,
-        libc::SIGQUIT,
-        libc::SIGWINCH,
-    ])?;
     let mut stdin_eof = false;
     let mut last_status = Instant::now();
     let mut buffer = [0u8; 8192];

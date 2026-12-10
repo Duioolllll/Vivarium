@@ -5614,3 +5614,96 @@ fn daemon_spawn_slow_consumer_does_not_block_daemon() {
     let status = fx.wait_exited(&worker_id, &lease);
     assert_eq!(status["exit_code"], json!(0));
 }
+
+#[test]
+fn daemon_spawn_queues_until_capacity_frees_then_spawns_once() {
+    // PM F8 regression: with capacity that does not fit, a
+    // DaemonSpawn queues on the shared Admission queue and does
+    // NOT spawn; once capacity frees, it spawns exactly once.
+    // (Fails before the queue wiring: worker.start either refused
+    // outright or spawned unconditionally.)
+    let mut fx = SpawnFixture::new();
+    // Starve admission: host available far below headroom+reserve.
+    fx.backend.0.lock().unwrap().available = Some(300 * MIB);
+    let (in_read, mut in_write) = cloexec_pipe();
+    let (out_read, out_write) = cloexec_pipe();
+    let err_write = out_write.try_clone().unwrap();
+    let fds = vec![
+        OwnedFd::from(in_read),
+        OwnedFd::from(out_write),
+        OwnedFd::from(err_write),
+    ];
+    let params = spawn_params(
+        fx.dir.path(),
+        &[b"/bin/cat".to_vec()],
+        "stdio",
+        "spawn-queue-1",
+    );
+    let Reply::Value(started) = fx
+        .engine
+        .handle_with_fds(7, "worker.start", params, fds)
+        .unwrap()
+    else {
+        panic!("worker.start must return a value");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        started["state"],
+        json!("queued"),
+        "must queue, got {started}"
+    );
+    let worker = fx
+        .engine
+        .spawns
+        .get(&worker_id)
+        .expect("queued worker tracked");
+    assert!(
+        worker.pending.is_some(),
+        "spawn must be pending, not launched"
+    );
+    assert_eq!(
+        worker.supervisor_pid, 0,
+        "no supervisor may exist while queued"
+    );
+    assert!(
+        !worker.slot_dir.join("ready.json").exists(),
+        "no supervisor may start before admission"
+    );
+    let rows = fx.engine.store.reservations().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].state,
+        vivarium_core::runtime_model::ReservationState::Queued,
+        "persisted reservation stays Queued until admission"
+    );
+
+    // Capacity frees up: tick promotion spawns exactly once.
+    fx.backend.0.lock().unwrap().available = Some(7000 * MIB);
+    fx.engine.reconcile_spawns();
+    let worker = fx
+        .engine
+        .spawns
+        .get(&worker_id)
+        .expect("worker still tracked");
+    assert!(
+        worker.pending.is_none(),
+        "admitted spawn must leave the queue"
+    );
+    assert_ne!(
+        worker.supervisor_pid, 0,
+        "supervisor must exist after admission"
+    );
+    assert_eq!(fx.engine.spawns.len(), 1, "exactly one spawn");
+    assert_eq!(fx.engine.store.reservations().unwrap().len(), 1);
+    let status = fx.status(&worker_id, &lease).unwrap();
+    assert_eq!(status["state"], json!("running"), "{status}");
+
+    // The queued launch works end-to-end (fds held across the wait).
+    in_write.write_all(b"after-queue").unwrap();
+    let got = read_exact_deadline(&out_read, b"after-queue".len(), Duration::from_secs(10));
+    assert_eq!(got, b"after-queue");
+    drop(in_write);
+    let status = fx.wait_exited(&worker_id, &lease);
+    assert_eq!(status["exit_code"], json!(0));
+}

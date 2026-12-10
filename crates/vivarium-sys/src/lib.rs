@@ -831,4 +831,37 @@ mod command_tests {
             checked_input(&mut Command::new("cat"), Duration::from_secs(2), &input).unwrap();
         assert_eq!(output.stdout, input);
     }
+
+    #[test]
+    fn systemd_major_version_parsing() {
+        assert_eq!(
+            parse_systemd_major("systemd 259 (259.9-0ubuntu0.1)\n"),
+            Some(259)
+        );
+        assert_eq!(parse_systemd_major("systemd 254 (254.1)"), Some(254));
+        assert_eq!(parse_systemd_major("systemd 253 (253.5)"), Some(253));
+        assert_eq!(parse_systemd_major(""), None);
+        assert_eq!(parse_systemd_major("garbage"), None);
+        assert_eq!(parse_systemd_major("systemd abc"), None);
+    }
+
+    #[test]
+    fn systemd_expand_support_threshold() {
+        assert!(expand_supported(Some(259)));
+        assert!(expand_supported(Some(254)));
+        assert!(!expand_supported(Some(253)));
+        assert!(!expand_supported(None));
+    }
+
+    #[test]
+    fn systemd_run_escape_doubles_dollars_and_keeps_non_utf8_bytes() {
+        let argument = OsString::from_vec(vec![b'a', b'$', 0xff, b'$', b'$', b'b']);
+        let escaped = systemd_run_escape(&argument);
+        assert_eq!(
+            escaped.as_bytes(),
+            &[b'a', b'$', b'$', 0xff, b'$', b'$', b'$', b'$', b'b']
+        );
+        assert_eq!(systemd_run_escape_arg(&argument, true), argument);
+        assert_eq!(systemd_run_escape_arg(&argument, false), escaped);
+    }
 }

@@ -238,11 +238,11 @@ pub(crate) struct ReservationRecord {
 /// `OwnershipLeg::Terminal`'s name. Identity fields (`owner_nonce`,
 /// `boot_id`, `cgroup_inode`, `host_cgroup`) are NULL for rows migrated
 /// from v0.1, which keep using the v0.1 triple-match rule exactly.
-#[allow(dead_code)] // read by recovery/tests; written at register_launch
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// Delivered DaemonSpawn exit: (exit_code, signal, raw_status).
 pub(crate) type SpawnExit = (Option<i32>, Option<i32>, i32);
 
+#[allow(dead_code)] // read by recovery/tests; written at register_launch
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OwnershipFields {
     pub agent: AgentId,
     pub generation: i64,

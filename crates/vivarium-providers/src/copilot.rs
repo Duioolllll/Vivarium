@@ -44,8 +44,7 @@ use std::time::Duration;
 use crate::probe::{self, DEFAULT_VERSION_TIMEOUT};
 use crate::{
     CapabilitySet, DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter,
-    ProviderError, ProviderEvent, RestartKind, ResumePlan, ResumeRequest, ResumeUnsupported,
-    SessionIdSource, SessionSupport, StopPlan, StopStep, validate_session_id,
+    ProviderError, ProviderEvent, SessionIdSource, SessionSupport, StopPlan, StopStep,
 };
 
 /// Grace before escalation, matching the daemon's `TERM_GRACE`
@@ -182,46 +181,19 @@ impl ProviderAdapter for CopilotAdapter {
     }
 
     fn session(&self) -> SessionSupport {
-        // Verified 2026-12-10 (Linux copilot, task V02-P2-CLICOMPAT):
+        // Verified headless shape exists (2026-12-10, Linux copilot):
         // `session.start` carries `data.sessionId` and the terminal
         // `result` carries top-level `sessionId`; `--resume=<id>`
         // continued that same session (result sessionId matched).
         // The `session.resume` event itself carries no session id.
+        // translate() consumes that shape, but session()/resume() stay
+        // disabled: enabling SessionResume is CR7 (daemon headless/W-4
+        // decision) — a v0.1 TERMINAL agent must never be resumed
+        // with a headless argv.
         SessionSupport {
-            source: SessionIdSource::StructuredOutputField("sessionId".to_owned()),
-            can_resume: true,
+            source: SessionIdSource::Unavailable,
+            can_resume: false,
         }
-    }
-
-    fn resume(&self, request: &ResumeRequest) -> Result<ResumePlan, ResumeUnsupported> {
-        validate_session_id(&request.session_id)?;
-        if request.detection.executable.is_none() {
-            return Err(ResumeUnsupported::ExecutableUnavailable(
-                self.id().to_owned(),
-            ));
-        }
-        let mut argv = vec![
-            request.launch.program.clone(),
-            "-p".to_owned(),
-            {
-                let mut flag = "--resume=".to_owned();
-                flag.push_str(&request.session_id);
-                flag
-            },
-            "--output-format".to_owned(),
-            "json".to_owned(),
-            "--no-auto-update".to_owned(),
-        ];
-        argv.extend(request.launch.args.iter().cloned());
-        Ok(ResumePlan {
-            kind: RestartKind::SessionResume,
-            plan: LaunchPlan {
-                argv,
-                cwd: request.launch.cwd.clone(),
-                env_allowlist: Vec::new(),
-                mode: request.launch.mode,
-            },
-        })
     }
 
     fn translate(&self, source: EventSource, line: &[u8]) -> Option<ProviderEvent> {
@@ -435,11 +407,8 @@ mod tests {
     fn session_translate_stop_match_v01_nothing() {
         let adapter = CopilotAdapter::new();
         let session = adapter.session();
-        assert_eq!(
-            session.source,
-            SessionIdSource::StructuredOutputField("sessionId".to_owned())
-        );
-        assert!(session.can_resume);
+        assert_eq!(session.source, SessionIdSource::Unavailable);
+        assert!(!session.can_resume);
         assert_eq!(session.resume_argv("s1"), None);
         for source in [
             EventSource::Stdout,

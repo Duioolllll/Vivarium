@@ -22,8 +22,7 @@ use serde::Serialize;
 use crate::probe::{self, DEFAULT_VERSION_TIMEOUT};
 use crate::{
     CapabilitySet, DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter,
-    ProviderError, ProviderEvent, RestartKind, ResumePlan, ResumeRequest, ResumeUnsupported,
-    SessionIdSource, SessionSupport, StopPlan, StopStep, validate_session_id,
+    ProviderError, ProviderEvent, SessionIdSource, SessionSupport, StopPlan, StopStep,
 };
 
 /// Grace before escalation, matching the daemon's `TERM_GRACE`
@@ -230,41 +229,17 @@ impl ProviderAdapter for CodexAdapter {
     }
 
     fn session(&self) -> SessionSupport {
-        // Verified 2026-12-10 (codex-cli 0.172.0, task V02-P2-CLICOMPAT):
+        // Verified headless shape exists (2026-12-10, codex-cli 0.172.0):
         // `exec --json` emits `thread.started` carrying `thread_id`, and
         // `exec resume <thread_id> --json` continued that same thread.
-        // The v0.1 notify path still captures no id (see translate()).
+        // translate() consumes that shape, but session()/resume() stay
+        // disabled: enabling SessionResume is CR7 (daemon headless/W-4
+        // decision) — a v0.1 TERMINAL agent must never be resumed with
+        // a headless argv. The v0.1 notify path captures no id either.
         SessionSupport {
-            source: SessionIdSource::StructuredOutputField("thread_id".to_owned()),
-            can_resume: true,
+            source: SessionIdSource::Unavailable,
+            can_resume: false,
         }
-    }
-
-    fn resume(&self, request: &ResumeRequest) -> Result<ResumePlan, ResumeUnsupported> {
-        validate_session_id(&request.session_id)?;
-        if request.detection.executable.is_none() {
-            return Err(ResumeUnsupported::ExecutableUnavailable(
-                self.id().to_owned(),
-            ));
-        }
-        let mut argv = vec![
-            request.launch.program.clone(),
-            "exec".to_owned(),
-            "resume".to_owned(),
-            "--json".to_owned(),
-            "--skip-git-repo-check".to_owned(),
-            request.session_id.clone(),
-        ];
-        argv.extend(request.launch.args.iter().cloned());
-        Ok(ResumePlan {
-            kind: RestartKind::SessionResume,
-            plan: LaunchPlan {
-                argv,
-                cwd: request.launch.cwd.clone(),
-                env_allowlist: Vec::new(),
-                mode: request.launch.mode,
-            },
-        })
     }
 
     fn translate(&self, source: EventSource, line: &[u8]) -> Option<ProviderEvent> {
@@ -556,11 +531,8 @@ mod tests {
         // TERM_GRACE=2s (engine.rs:45) and no protocol cancel.
         let adapter = CodexAdapter::new();
         let session = adapter.session();
-        assert_eq!(
-            session.source,
-            SessionIdSource::StructuredOutputField("thread_id".to_owned())
-        );
-        assert!(session.can_resume);
+        assert_eq!(session.source, SessionIdSource::Unavailable);
+        assert!(!session.can_resume);
         assert_eq!(session.resume_argv("abc"), None);
         let stop = adapter.stop_plan();
         assert_eq!(

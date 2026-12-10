@@ -575,6 +575,13 @@ impl PlacementProber for FakeBackend {
             host_oom_policy: None,
             fingerprint: None,
             forced_in_place_exec: ctx.tracks_pid,
+            accepts_vivarium_kill: ctx.accepts_vivarium_kill,
+            accepts_scope_termination: ctx.accepts_scope_termination,
+            probe_pid: ctx.pid,
+            probe_requested: ctx.requested,
+            probe_tracks_pid: ctx.tracks_pid,
+            probe_allow_parent_limit_escape: ctx.allow_parent_limit_escape,
+            probe_delegated_roots: ctx.delegated_roots.clone(),
         })
     }
 
@@ -584,8 +591,8 @@ impl PlacementProber for FakeBackend {
         limits: &DomainLimits,
     ) -> Result<PreparedPlacement, Vec<Diagnostic>> {
         if plan.kind == PlacementKind::Nested
-            && plan.oom_policy_stop_risk()
             && limits.memory_max_bytes.is_some()
+            && !(plan.accepts_vivarium_kill && plan.accepts_scope_termination)
         {
             return Err(vec![Diagnostic {
                 code: "hard_limit_not_accepted".to_owned(),

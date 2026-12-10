@@ -234,6 +234,11 @@ pub struct PlacementContext {
     /// `placement.delegated_roots` (D63, default empty): absolute
     /// cgroup paths recognized as delegated outside systemd.
     pub delegated_roots: Vec<PathBuf>,
+    /// D77 termination consent carried from the harness capabilities:
+    /// the harness accepts Vivarium killing a Nested workload.
+    pub accepts_vivarium_kill: bool,
+    /// D77: the harness accepts scope termination of a Nested workload.
+    pub accepts_scope_termination: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -250,6 +255,18 @@ pub struct PlacementPlan {
     pub fingerprint: Option<vivarium_core::runtime_model::PlacementFingerprint>,
     /// §2.1 step 2: the harness tracks PIDs, so launch is InPlaceExec.
     pub forced_in_place_exec: bool,
+    /// D77 consent stamped from the probe context (never trusted from
+    /// a caller-supplied plan alone: `prepare` re-checks it, and the
+    /// fingerprint re-verification re-probes with these inputs).
+    pub accepts_vivarium_kill: bool,
+    pub accepts_scope_termination: bool,
+    /// Probe inputs stamped by the prober so `prepare` can re-probe
+    /// and diff the §2.12 fingerprint instead of trusting this plan.
+    pub probe_pid: u32,
+    pub probe_requested: Option<PlacementKind>,
+    pub probe_tracks_pid: bool,
+    pub probe_allow_parent_limit_escape: bool,
+    pub probe_delegated_roots: Vec<PathBuf>,
 }
 
 impl PlacementPlan {
@@ -466,10 +483,18 @@ fn kill_tree_pinned(dir: &cgroup::Dir, abs: &Path) -> Result<KillOutcome, Platfo
     Ok(KillOutcome { descendants_left })
 }
 
-fn remove_domain_pinned(dir: &cgroup::Dir, abs: &Path, slice: &str) -> Result<(), PlatformError> {
+fn remove_domain_pinned(
+    dir: &cgroup::Dir,
+    abs: &Path,
+    boundary: &Path,
+) -> Result<(), PlatformError> {
     dir.verify_unchanged(abs)?;
-    if !abs.components().any(|c| c.as_os_str() == slice) {
-        return Err(unavailable("remove_domain refused for unmanaged domain"));
+    if !abs.starts_with(boundary) {
+        return Err(unavailable(format!(
+            "remove_domain refused: {} is outside control boundary {}",
+            abs.display(),
+            boundary.display()
+        )));
     }
     if cgroup::populated(&dir.path()).unwrap_or(false) {
         return Err(other("domain is populated"));
@@ -490,6 +515,30 @@ fn remove_domain_pinned(dir: &cgroup::Dir, abs: &Path, slice: &str) -> Result<()
         )));
     }
     fs::remove_dir(&child).map_err(|e| io_error(&child, e))
+}
+
+/// The Linux backend's control boundary: the configured slice cgroup
+/// under the user manager group (D93 slice + manager group). Trait
+/// write/kill ops may only act at or below this path.
+fn control_boundary_abs(backend: &LinuxBackend) -> Option<PathBuf> {
+    backend
+        .manager_group_path()
+        .map(|group| group.join(backend.slice_name()))
+}
+
+fn ensure_within_boundary(backend: &LinuxBackend, abs: &Path) -> Result<(), PlatformError> {
+    let boundary = control_boundary_abs(backend).ok_or_else(|| {
+        unavailable("no control boundary (systemd user manager unavailable)")
+    })?;
+    if abs.starts_with(&boundary) {
+        Ok(())
+    } else {
+        Err(unavailable(format!(
+            "domain {} is outside control boundary {}",
+            abs.display(),
+            boundary.display()
+        )))
+    }
 }
 
 fn create_domain_at(
@@ -610,6 +659,7 @@ impl ResourceDomainBackend for LinuxBackend {
             Some(parent) => domain_abs(parent)?,
             None => PathBuf::from(cgroup::MOUNT),
         };
+        ensure_within_boundary(self, &parent)?;
         let path = create_domain_at(&parent, &req.name, &req.limits)?;
         Ok(DomainId(cgroup::relative(&path)?))
     }
@@ -620,6 +670,7 @@ impl ResourceDomainBackend for LinuxBackend {
         limits: &DomainLimits,
     ) -> Result<EffectiveLimits, PlatformError> {
         let abs = domain_abs(domain)?;
+        ensure_within_boundary(self, &abs)?;
         let dir = pinned_domain(&abs)?;
         apply_limits_pinned(&dir, &abs, limits)
     }
@@ -692,6 +743,7 @@ impl ResourceDomainBackend for LinuxBackend {
 
     fn reclaim(&self, domain: &DomainId, bytes: u64) -> Result<Metric<u64>, PlatformError> {
         let abs = domain_abs(domain)?;
+        ensure_within_boundary(self, &abs)?;
         let dir = match pinned_domain(&abs) {
             Ok(dir) => dir,
             Err(err) if is_placement_changed(&err) => return Err(err),
@@ -702,12 +754,14 @@ impl ResourceDomainBackend for LinuxBackend {
 
     fn freeze(&self, domain: &DomainId, frozen: bool) -> Result<(), PlatformError> {
         let abs = domain_abs(domain)?;
+        ensure_within_boundary(self, &abs)?;
         let dir = pinned_domain(&abs)?;
         freeze_pinned(&dir, &abs, frozen)
     }
 
     fn kill_tree(&self, domain: &DomainId) -> Result<KillOutcome, PlatformError> {
         let abs = domain_abs(domain)?;
+        ensure_within_boundary(self, &abs)?;
         let dir = pinned_domain(&abs)?;
         kill_tree_pinned(&dir, &abs)
     }
@@ -718,8 +772,11 @@ impl ResourceDomainBackend for LinuxBackend {
 
     fn remove_domain(&self, domain: &DomainId) -> Result<(), PlatformError> {
         let abs = domain_abs(domain)?;
+        let boundary = control_boundary_abs(self).ok_or_else(|| {
+            unavailable("no control boundary (systemd user manager unavailable)")
+        })?;
         let dir = pinned_domain(&abs)?;
-        remove_domain_pinned(&dir, &abs, self.slice_name())
+        remove_domain_pinned(&dir, &abs, &boundary)
     }
 
     fn manager_domain(&self) -> Result<Option<DomainId>, PlatformError> {
@@ -797,14 +854,22 @@ impl PlacementProber for LinuxBackend {
         // read-only. Both policy inputs come from the caller-loaded
         // trusted global config (`placement.allow_parent_limit_escape`,
         // `placement.delegated_roots`; D61/D63) via the context.
-        placement::probe_with_source(
+        let mut plan = placement::probe_with_source(
             &placement::ProbeSource::real(),
             ctx.pid,
             ctx.requested,
             ctx.tracks_pid,
             ctx.allow_parent_limit_escape,
             &ctx.delegated_roots,
-        )
+        )?;
+        plan.accepts_vivarium_kill = ctx.accepts_vivarium_kill;
+        plan.accepts_scope_termination = ctx.accepts_scope_termination;
+        plan.probe_pid = ctx.pid;
+        plan.probe_requested = ctx.requested;
+        plan.probe_tracks_pid = ctx.tracks_pid;
+        plan.probe_allow_parent_limit_escape = ctx.allow_parent_limit_escape;
+        plan.probe_delegated_roots = ctx.delegated_roots.clone();
+        Ok(plan)
     }
 
     fn prepare(
@@ -817,13 +882,20 @@ impl PlacementProber for LinuxBackend {
                 code: code.to_owned(),
             }]
         };
-        // §2.11/D77: a Nested leaf may not carry memory.max under an
-        // OOMPolicy=stop harness (the kill would stop the harness).
-        if plan.kind == PlacementKind::Nested
-            && plan.oom_policy_stop_risk()
-            && limits.memory_max_bytes.is_some()
-        {
-            return Err(diag("hard_limit_not_accepted"));
+        // §2.11/D77: a Nested leaf may carry memory.max only with the
+        // harness's full termination consent, whatever its OOMPolicy
+        // (the previous stop-risk-only gate let OOMPolicy=continue or
+        // unset slip through without consent).
+        if plan.kind == PlacementKind::Nested && limits.memory_max_bytes.is_some() {
+            let caps = vivarium_core::runtime_model::HarnessCapabilities {
+                accepts_vivarium_kill: plan.accepts_vivarium_kill,
+                accepts_scope_termination: plan.accepts_scope_termination,
+                ..vivarium_core::runtime_model::HarnessCapabilities::default()
+            };
+            if let Err(diagnostic) = caps.check_nested_memory_max() {
+                let code = diagnostic.code().to_owned();
+                return Err(diag(&code));
+            }
         }
         if plan.kind == PlacementKind::Nested {
             // Nested prepare (creating `<host>/vivarium/workload` inside
@@ -1097,6 +1169,8 @@ mod contract_tests {
             tracks_pid: false,
             allow_parent_limit_escape: false,
             delegated_roots: Vec::new(),
+            accepts_vivarium_kill: false,
+            accepts_scope_termination: false,
         }) {
             Ok(plan) => {
                 assert!(plan.kind != PlacementKind::Nested || plan.fingerprint.is_some());
@@ -1351,6 +1425,112 @@ mod contract_tests {
         backend.resources().remove_domain(&id).unwrap();
     }
 
+    fn nested_plan(kill: bool, scope: bool) -> PlacementPlan {
+        PlacementPlan {
+            kind: PlacementKind::Nested,
+            host_domain: Some(DomainId("/".to_owned())),
+            control_boundary: Some(DomainId("/vivarium".to_owned())),
+            admission_domains: Vec::new(),
+            accounting_domain: Some(DomainId("/vivarium/workload".to_owned())),
+            host_oom_policy: Some("continue".to_owned()),
+            fingerprint: None,
+            forced_in_place_exec: false,
+            accepts_vivarium_kill: kill,
+            accepts_scope_termination: scope,
+            probe_pid: std::process::id(),
+            probe_requested: Some(PlacementKind::Nested),
+            probe_tracks_pid: false,
+            probe_allow_parent_limit_escape: false,
+            probe_delegated_roots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn prepare_refuses_nested_memory_max_without_full_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let limits = DomainLimits {
+            memory_max_bytes: Some(1024 * 1024),
+            ..DomainLimits::default()
+        };
+        for (kill, scope) in [(false, false), (true, false), (false, true)] {
+            let err = backend
+                .placement()
+                .prepare(&nested_plan(kill, scope), &limits)
+                .unwrap_err();
+            assert_eq!(
+                err.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+                vec!["hard_limit_not_accepted"],
+                "consent kill={kill} scope={scope} must refuse a Nested memory.max"
+            );
+            #[cfg(feature = "fake-backend")]
+            {
+                use crate::backend::fake::FakeBackend;
+                let fake = FakeBackend::new();
+                let ferr = fake
+                    .placement()
+                    .prepare(&nested_plan(kill, scope), &limits)
+                    .unwrap_err();
+                assert_eq!(
+                    ferr.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+                    vec!["hard_limit_not_accepted"],
+                    "fake consent kill={kill} scope={scope}"
+                );
+            }
+        }
+        // Full consent passes the D77 gate (then hits the existing
+        // not-implemented refusal, as before).
+        let err = backend
+            .placement()
+            .prepare(&nested_plan(true, true), &limits)
+            .unwrap_err();
+        assert_eq!(
+            err.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+            vec!["nested_prepare_not_implemented"]
+        );
+    }
+
+    #[test]
+    fn trait_ops_refuse_domains_outside_control_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let root = DomainId("/".to_owned());
+        let limits = DomainLimits {
+            memory_max_bytes: Some(1024 * 1024),
+            ..DomainLimits::default()
+        };
+        let err = backend.resources().apply_limits(&root, &limits).unwrap_err();
+        assert!(
+            err.to_string().contains("outside control boundary"),
+            "apply_limits(/) must refuse by boundary, got: {err}"
+        );
+        let err = backend.resources().kill_tree(&root).unwrap_err();
+        assert!(
+            err.to_string().contains("outside control boundary"),
+            "kill_tree(/) must refuse by boundary, got: {err}"
+        );
+        let err = backend
+            .resources()
+            .create_domain(&CreateDomainRequest {
+                parent: None,
+                name: "vvtest-boundary".to_owned(),
+                limits: DomainLimits::default(),
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("outside control boundary"),
+            "create_domain at cgroup root must refuse by boundary, got: {err}"
+        );
+    }
+
     /// Dirfd-pinned write/kill refusal on a temp-dir fake cgroup tree:
     /// the domain directory is replaced between the pinned open and the
     /// write, and every writing operation must refuse with
@@ -1499,8 +1679,26 @@ mod contract_tests {
             let abs = fake_domain(dir.path());
             let pinned = pinned_domain(&abs).unwrap();
             replace_domain(&abs);
-            assert_placement_changed(&remove_domain_pinned(&pinned, &abs, cgroup::VIVARIUM_SLICE));
+            assert_placement_changed(&remove_domain_pinned(&pinned, &abs, &dir.path().join(cgroup::VIVARIUM_SLICE)));
             assert!(abs.is_dir(), "replacement directory must survive");
+        }
+
+        #[test]
+        fn remove_refuses_domain_outside_boundary_even_with_slice_component() {
+            // The old check only asked whether some component equals the
+            // slice name; a lookalike tree elsewhere must now refuse by
+            // real path prefix and survive untouched.
+            let dir = tempfile::tempdir().unwrap();
+            let other_root = dir.path().join("other");
+            let abs = fake_domain(&other_root);
+            let pinned = pinned_domain(&abs).unwrap();
+            let boundary = dir.path().join(cgroup::VIVARIUM_SLICE);
+            let err = remove_domain_pinned(&pinned, &abs, &boundary).unwrap_err();
+            assert!(
+                err.to_string().contains("outside control boundary"),
+                "got: {err}"
+            );
+            assert!(abs.is_dir(), "outside-boundary domain must survive");
         }
 
         #[test]
@@ -1515,7 +1713,7 @@ mod contract_tests {
                 .join("agent-a.scope");
             fs::create_dir_all(&abs).unwrap();
             let pinned = pinned_domain(&abs).unwrap();
-            remove_domain_pinned(&pinned, &abs, cgroup::VIVARIUM_SLICE).unwrap();
+            remove_domain_pinned(&pinned, &abs, &dir.path().join(cgroup::VIVARIUM_SLICE)).unwrap();
             assert!(!abs.exists());
         }
 

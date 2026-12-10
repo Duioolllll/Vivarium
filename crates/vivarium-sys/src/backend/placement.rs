@@ -504,6 +504,13 @@ fn build_plan(
         host_oom_policy: (!facts.host_oom_policy.is_empty()).then(|| facts.host_oom_policy.clone()),
         fingerprint: Some(evaluation.fingerprint.clone()),
         forced_in_place_exec: selection.forced_in_place_exec,
+        accepts_vivarium_kill: false,
+        accepts_scope_termination: false,
+        probe_pid: 0,
+        probe_requested: None,
+        probe_tracks_pid: false,
+        probe_allow_parent_limit_escape: false,
+        probe_delegated_roots: Vec::new(),
     }
 }
 
@@ -1614,6 +1621,8 @@ mod tests {
             tracks_pid: false,
             allow_parent_limit_escape: false,
             delegated_roots: Vec::new(),
+            accepts_vivarium_kill: false,
+            accepts_scope_termination: false,
         });
 
         if let Some(mut child) = sleeper {

@@ -2047,18 +2047,33 @@ fn launch<B: Backend>(
                     if let Some(seq) = current.launch.map(|launch| launch.seq) {
                         // W-4: persist this launch's session id and
                         // restart decision alongside the launch row.
+                        // Best effort, like the ownership evidence above:
+                        // a recording failure must not fail a launch that
+                        // v0.1 would have completed.
                         if let Some(session_id) = &run_session_id {
-                            store.record_session_id(seq, &record.agent, session_id)?;
+                            if let Err(err) =
+                                store.record_session_id(seq, &record.agent, session_id)
+                            {
+                                eprintln!(
+                                    "vivarium: cannot record session id for {}: {err:#}",
+                                    record.agent
+                                );
+                            }
                         }
                         if let Some((kind, diagnostic, work_files, resumed)) = &restart_record {
-                            store.record_restart(
+                            if let Err(err) = store.record_restart(
                                 seq,
                                 &record.agent,
                                 *kind,
                                 diagnostic.as_ref(),
                                 *work_files,
                                 resumed.as_deref(),
-                            )?;
+                            ) {
+                                eprintln!(
+                                    "vivarium: cannot record restart for {}: {err:#}",
+                                    record.agent
+                                );
+                            }
                         }
                         let slot_dir = paths
                             .runtime

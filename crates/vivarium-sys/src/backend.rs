@@ -1135,13 +1135,162 @@ mod contract_tests {
         });
     }
 
+    /// Test slice `MemoryMax` (512 MiB), as in tests/platform.rs.
+    const TEST_SLICE_MAX_BYTES: &str = "536870912";
+
+    fn test_slice_name() -> String {
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        format!("vvtest-p2backend-{}-{salt:x}.slice", std::process::id())
+    }
+
+    fn slice_control_group(name: &str) -> Option<String> {
+        let output = std::process::Command::new("systemctl")
+            .args(["--user", "show", "-p", "ControlGroup", "--value", name])
+            .output()
+            .ok()?;
+        let group = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (!group.is_empty()).then_some(group)
+    }
+
+    /// Create a transient `vvtest-*` slice (D78/D93): no unit file, no
+    /// daemon-reload. Stopped (with its peak printed) by `SliceGuard`.
+    fn start_test_slice(name: &str) {
+        let output = std::process::Command::new("busctl")
+            .args([
+                "--user",
+                "call",
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "StartTransientUnit",
+                "ssa(sv)a(sa(sv))",
+                name,
+                "fail",
+                "2",
+                "MemoryMax",
+                "t",
+                TEST_SLICE_MAX_BYTES,
+                "MemorySwapMax",
+                "t",
+                "0",
+                "0",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "transient slice {name} not started: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // ControlGroup is reported before the cgroup directory exists;
+        // wait until memory.peak (only present in a realized cgroup) reads.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let ready = slice_control_group(name).is_some_and(|group| {
+                std::fs::read_to_string(
+                    std::path::Path::new(cgroup::MOUNT)
+                        .join(group.trim_start_matches('/'))
+                        .join("memory.peak"),
+                )
+                .is_ok()
+            });
+            if ready {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "slice {name} cgroup not observed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    struct SliceGuard(String);
+
+    impl SliceGuard {
+        fn new(name: String) -> Self {
+            start_test_slice(&name);
+            Self(name)
+        }
+    }
+
+    impl Drop for SliceGuard {
+        fn drop(&mut self) {
+            if let Some(group) = slice_control_group(&self.0) {
+                let peak = std::fs::read_to_string(
+                    std::path::Path::new(cgroup::MOUNT)
+                        .join(group.trim_start_matches('/'))
+                        .join("memory.peak"),
+                );
+                if let Ok(peak) = peak {
+                    println!(
+                        "VVTEST_SLICE_PEAK slice={} peak_bytes={} max_bytes={}",
+                        self.0,
+                        peak.trim(),
+                        TEST_SLICE_MAX_BYTES
+                    );
+                }
+            }
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", &self.0])
+                .output();
+        }
+    }
+
+    /// The real `vivarium-pane` binary built alongside this test binary.
+    /// Cargo also builds a libtest-harness copy named `vivarium_pane-<hash>`
+    /// under `build/.../out/`; that copy rejects `--vivarium-pane`, so it
+    /// must never be selected. The test binary itself likewise cannot
+    /// dispatch `pane_entrypoint`. Fall back to `current_exe` only if no
+    /// real pane binary is found (fails the launch loudly).
+    fn pane_executable() -> std::path::PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        if let Some(dir) = exe.parent() {
+            let exact = |base: &std::path::Path| {
+                let candidate = base.join("vivarium-pane");
+                candidate.is_file().then_some(candidate)
+            };
+            if let Some(found) = exact(dir) {
+                return found;
+            }
+            if dir.file_name().is_some_and(|n| n == "deps") {
+                if let Some(found) = dir.parent().and_then(exact) {
+                    return found;
+                }
+            }
+            // Shared-target layout: walk up to the `debug` profile dir; the
+            // real binary is `<profile>/vivarium-pane`.
+            for anc in dir.ancestors() {
+                if anc.file_name().is_some_and(|n| n == "debug") {
+                    if let Some(found) = exact(anc) {
+                        return found;
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(path) = std::env::var_os("CARGO_BIN_EXE_vivarium-pane") {
+            let path = std::path::PathBuf::from(path);
+            if path.is_file() {
+                return path;
+            }
+        }
+        exe
+    }
+
     #[test]
     #[ignore = "needs tmux + a delegated systemd scope; D78 isolation (vvtest-*) required — run manually on a disposable host"]
     fn linux_terminal_contract_full() {
+        let slice = test_slice_name();
+        let _slice_guard = SliceGuard::new(slice.clone());
         let dir = tempfile::tempdir().unwrap();
-        let backend = LinuxBackend::with_pane_executable(
+        let backend = LinuxBackend::with_pane_executable_and_slice(
             dir.path().join("p"),
-            std::env::current_exe().unwrap(),
+            pane_executable(),
+            slice.clone(),
         )
         .unwrap();
         let session = backend
@@ -1150,7 +1299,9 @@ mod contract_tests {
                 agent: AgentId("vvtest-backend-contract".to_owned()),
                 owner_nonce_hex: "00".repeat(32),
                 cwd: dir.path().to_path_buf(),
-                command: vec!["true".to_owned()],
+                // Not "true": the workload must stay alive for the
+                // identity/capture/destroy assertions below.
+                command: vec!["sleep".to_owned(), "30".to_owned()],
                 env: Vec::new(),
             })
             .unwrap();
@@ -1166,21 +1317,34 @@ mod contract_tests {
     #[test]
     #[ignore = "creates a real cgroup under the host hierarchy; D78 isolation required — run manually on a disposable host"]
     fn linux_create_domain_contract() {
+        let slice = test_slice_name();
+        let _slice_guard = SliceGuard::new(slice.clone());
         let dir = tempfile::tempdir().unwrap();
-        let backend = LinuxBackend::with_pane_executable(
+        let backend = LinuxBackend::with_pane_executable_and_slice(
             dir.path().join("p"),
-            std::env::current_exe().unwrap(),
+            pane_executable(),
+            slice.clone(),
         )
         .unwrap();
-        let parent = backend.resources().manager_domain().unwrap();
+        // The domain must live under the configured slice: remove_domain
+        // refuses domains whose path has no slice component, so parent on
+        // the slice's real ControlGroup (systemd inserts the dash-prefix
+        // parent slices, so `<manager>/<leaf>` alone is not the cgroup path).
+        let slice_group = slice_control_group(&slice)
+            .expect("test slice ControlGroup (systemd --user required)");
+        let parent = DomainId(slice_group);
         let id = backend
             .resources()
             .create_domain(&CreateDomainRequest {
-                parent,
+                parent: Some(parent),
                 name: "vvtest-domain".to_owned(),
                 limits: DomainLimits::default(),
             })
             .unwrap();
+        assert!(
+            id.as_str().contains(&slice),
+            "domain {id:?} is not under the test slice {slice}"
+        );
         backend.resources().remove_domain(&id).unwrap();
     }
 

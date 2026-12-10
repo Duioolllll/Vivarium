@@ -581,6 +581,20 @@ fn ensure_within_boundary(backend: &LinuxBackend, abs: &Path) -> Result<(), Plat
     }
 }
 
+/// Roll back a partially created domain directory after a create
+/// failure. A successful rollback returns the original error; a
+/// failed rollback is reported combined with it instead of being
+/// swallowed (an orphaned domain must be visible, never silent).
+fn rollback_created_dir(path: &Path, err: PlatformError) -> PlatformError {
+    match fs::remove_dir(path) {
+        Ok(()) => err,
+        Err(rollback) => other(format!(
+            "{err}; rollback of {} failed: {rollback}",
+            path.display()
+        )),
+    }
+}
+
 fn create_domain_at(
     parent_abs: &Path,
     name: &str,
@@ -597,14 +611,10 @@ fn create_domain_at(
     fs::create_dir(&pinned_child).map_err(|e| io_error(&pinned_child, e))?;
     let child = match pinned_domain(&pinned_child) {
         Ok(child) => child,
-        Err(err) => {
-            let _ = fs::remove_dir(&pinned_child);
-            return Err(err);
-        }
+        Err(err) => return Err(rollback_created_dir(&pinned_child, err)),
     };
     if let Err(err) = cgroup::apply_limits(&child.path(), &limits_to_core(limits)) {
-        let _ = fs::remove_dir(&pinned_child);
-        return Err(err);
+        return Err(rollback_created_dir(&pinned_child, err));
     }
     Ok(parent_abs.join(name))
 }
@@ -1126,11 +1136,22 @@ impl LaunchBackend for LinuxBackend {
                         }
                     });
                 }
-                let child = command
+                let mut child = command
                     .spawn()
                     .map_err(|e| io_error(Path::new(&req.command[0]), e))?;
-                let identity = identity_of(child.id())?
-                    .ok_or_else(|| other("spawned workload exited immediately"))?;
+                let identity = match identity_of(child.id()) {
+                    Ok(Some(identity)) => identity,
+                    Ok(None) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(other("spawned workload exited immediately"));
+                    }
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(err);
+                    }
+                };
                 Ok(LaunchedWorkload {
                     identity,
                     domain: req.domain.clone(),
@@ -1872,6 +1893,46 @@ mod contract_tests {
             let pinned = pinned_domain(&abs).unwrap();
             remove_domain_pinned(&pinned, &abs, &dir.path().join(cgroup::VIVARIUM_SLICE)).unwrap();
             assert!(!abs.exists());
+        }
+
+        #[test]
+        fn create_domain_at_rolls_back_on_apply_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path().join(cgroup::VIVARIUM_SLICE);
+            fs::create_dir(&parent).unwrap();
+            // cpu_weight 0 fails cgroup::apply_limits validation.
+            let limits = DomainLimits {
+                cpu_weight: Some(0),
+                ..DomainLimits::default()
+            };
+            let err = create_domain_at(&parent, "agent-rollback.scope", &limits).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid cgroup CPU limit"),
+                "got: {err}"
+            );
+            assert!(
+                !parent.join("agent-rollback.scope").exists(),
+                "partially created domain must be rolled back"
+            );
+        }
+
+        #[test]
+        fn rollback_created_dir_reports_failed_rollback() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("stuck");
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("child"), "x").unwrap();
+            let err = rollback_created_dir(&path, other("original failure"));
+            let text = err.to_string();
+            assert!(text.contains("original failure"), "{text}");
+            assert!(text.contains("rollback"), "rollback failure must be reported: {text}");
+            assert!(path.is_dir(), "failed rollback leaves the dir for diagnosis");
+            // Successful rollback returns the original error unchanged.
+            let empty = dir.path().join("empty");
+            fs::create_dir(&empty).unwrap();
+            let err = rollback_created_dir(&empty, other("original failure"));
+            assert_eq!(err.to_string(), "original failure");
+            assert!(!empty.exists());
         }
 
         #[test]

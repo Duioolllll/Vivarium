@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -660,7 +660,7 @@ fn serve_requests(
     reader.deadline = Some(accepted + first_request_timeout);
     let mut bytes = Vec::new();
     loop {
-        let mut line_fds: Vec<std::os::fd::OwnedFd> = Vec::new();
+        let line_fds: Vec<std::os::fd::OwnedFd>;
         match reader.read_line(&mut bytes) {
             Ok((0, _)) => break,
             Ok((_, fds)) => {
@@ -1145,6 +1145,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
 
     #[test]
     fn classifies_accept_errors_by_errno() {

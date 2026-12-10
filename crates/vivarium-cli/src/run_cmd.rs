@@ -9,7 +9,6 @@
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -358,7 +357,7 @@ impl Drop for RawGuard {
 }
 
 fn run_pty(mut session: Session, master: OwnedFd, signals: SignalPipe) -> Result<i32> {
-    let mut master_fd = master;
+    let master_fd = master;
     let raw = RawGuard::new(0);
     let mut stdin_eof = false;
     let mut last_status = Instant::now();

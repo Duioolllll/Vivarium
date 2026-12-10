@@ -852,6 +852,7 @@ impl<B: Backend> Engine<B> {
         )
     }
 
+    #[cfg(test)]
     fn handle(&mut self, client: u64, method: &str, params: Value) -> Result<Reply, RpcError> {
         self.handle_with_fds(client, method, params, Vec::new())
     }

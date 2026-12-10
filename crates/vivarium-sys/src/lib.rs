@@ -103,9 +103,7 @@ pub fn send_rights(
         iov_len: payload.len(),
     };
     // SAFETY: CMSG_SPACE is a pure size computation over the count.
-    let control_len = unsafe {
-        libc::CMSG_SPACE((rights.len() * std::mem::size_of::<std::os::fd::RawFd>()) as u32)
-    } as usize;
+    let control_len = unsafe { libc::CMSG_SPACE(std::mem::size_of_val(rights) as u32) } as usize;
     let mut control = vec![0u8; control_len];
     let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
     header.msg_iov = &mut iov;
@@ -117,9 +115,7 @@ pub fn send_rights(
         let cmsg = libc::CMSG_FIRSTHDR(&header);
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len =
-            libc::CMSG_LEN((rights.len() * std::mem::size_of::<std::os::fd::RawFd>()) as u32)
-                as usize;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(rights) as u32) as usize;
         let data = libc::CMSG_DATA(cmsg).cast::<std::os::fd::RawFd>();
         for (index, right) in rights.iter().enumerate() {
             *data.add(index) = *right;

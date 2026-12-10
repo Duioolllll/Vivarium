@@ -224,11 +224,11 @@ fn execute(action: Action) -> Result<i32> {
     match action {
         Action::Run {
             agent,
-            prio,
-            memory_reserve,
-            memory_max,
-            cpu_max,
-            cpu_weight,
+            prio: _,
+            memory_reserve: _,
+            memory_max: _,
+            cpu_max: _,
+            cpu_weight: _,
             mode,
             command,
         } if matches!(mode, Some(RunMode::Stdio | RunMode::Pty)) => {

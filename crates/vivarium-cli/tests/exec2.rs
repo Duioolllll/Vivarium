@@ -38,7 +38,6 @@ struct FakeWorker {
     supervisor: Child,
     master: Option<File>,
     io_mode: String,
-    nonce: String,
 }
 
 struct FakeDaemon {
@@ -375,10 +374,8 @@ fn start_worker(
             supervisor,
             master: master_file.take(),
             io_mode: io_mode.clone(),
-            nonce: nonce.clone(),
         },
     );
-    let _ = &nonce;
     Ok((
         json!({
             "worker_id": worker_id,

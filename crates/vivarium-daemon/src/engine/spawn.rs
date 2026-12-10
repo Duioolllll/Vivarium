@@ -12,7 +12,6 @@
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -32,7 +31,6 @@ use super::{exec_refusal_detail, public_error, random_hex, Engine, TERM_GRACE};
 use crate::integration::{load_config, Paths};
 use crate::rpc::{Reply, RpcError};
 use crate::store::{OwnershipFields, ReservationRecord};
-use vivarium_core::runtime_model::ReservationState;
 
 pub(super) const PTY_HOLD_DEFAULT_S: u64 = 30;
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -77,7 +75,7 @@ pub(super) struct SpawnWorker {
 }
 
 #[derive(Deserialize)]
-struct WorkerStart {
+pub(super) struct WorkerStart {
     agent: String,
     worktree: PathBuf,
     pid: u32,

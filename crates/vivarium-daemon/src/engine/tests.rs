@@ -4502,7 +4502,7 @@ fn daemon_spawn_client_loss_term_then_kill() {
 fn daemon_spawn_restart_delivers_exit_and_lease_checks() {
     let mut fx = SpawnFixture::new();
     let (in_read, _in_write) = cloexec_pipe();
-    let (out_read, out_write) = cloexec_pipe();
+    let (_out_read, out_write) = cloexec_pipe();
     let err_write = out_write.try_clone().unwrap();
     let reply = fx
         .start(

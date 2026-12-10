@@ -17,8 +17,8 @@ use crate::{
 };
 
 use super::{
-    Managed, checked_worktree, copy_file, ensure_dirs, exclude, git, listed_untracked,
-    output_path, text,
+    checked_worktree, copy_file, ensure_dirs, exclude, git, listed_untracked, output_path, text,
+    Managed,
 };
 
 const WORKTREE_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -180,7 +180,10 @@ pub(super) fn setup_identity(
     ))
 }
 
-pub(super) fn completed_setup(worktree: &Managed, identity: &SetupIdentity) -> Result<bool, PlatformError> {
+pub(super) fn completed_setup(
+    worktree: &Managed,
+    identity: &SetupIdentity,
+) -> Result<bool, PlatformError> {
     let marker = worktree.gitdir.join(SETUP_MARKER);
     match fs::symlink_metadata(&marker) {
         Ok(meta) if meta.is_file() => {}
@@ -242,7 +245,10 @@ pub(super) fn complete_setup(
     })
 }
 
-pub(super) fn verify_setup_directory(path: &Path, identity: &SetupIdentity) -> Result<(), PlatformError> {
+pub(super) fn verify_setup_directory(
+    path: &Path,
+    identity: &SetupIdentity,
+) -> Result<(), PlatformError> {
     let meta = fs::symlink_metadata(path).map_err(|e| io_error(path, e))?;
     if !meta.is_dir() || (meta.dev(), meta.ino()) != (identity.dev, identity.ino) {
         return Err(worktree_mismatch(path));
@@ -258,7 +264,11 @@ pub(super) fn git_common_dir(root: &Path) -> Result<PathBuf, PlatformError> {
     output_path(git(root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))
 }
 
-pub(super) fn worktree_registered(root: &Path, path: &Path, branch: &str) -> Result<bool, PlatformError> {
+pub(super) fn worktree_registered(
+    root: &Path,
+    path: &Path,
+    branch: &str,
+) -> Result<bool, PlatformError> {
     let output = checked(
         git(root).args(["worktree", "list", "--porcelain", "-z"]),
         GIT_METADATA_TIMEOUT,

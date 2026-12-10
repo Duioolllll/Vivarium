@@ -8,7 +8,7 @@
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -36,20 +36,6 @@ fn random_hex(bytes: usize) -> Result<String> {
     Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Escape a workload argument for passage through `systemd-run`, which
-/// expands environment variables in its command line (the tmux launch
-/// path doubles `$` the same way): every `$` byte becomes `$$`.
-fn scope_escape(argument: &std::ffi::OsStr) -> OsString {
-    let mut escaped = Vec::with_capacity(argument.len() * 2);
-    for byte in argument.as_bytes() {
-        escaped.push(*byte);
-        if *byte == b'$' {
-            escaped.push(b'$');
-        }
-    }
-    OsString::from_vec(escaped)
-}
-
 /// Build the `systemd-run --user --scope` argv (without the program).
 /// `--collect` removes the scope when the workload exits.
 fn scope_argv(
@@ -58,6 +44,7 @@ fn scope_argv(
     owner_nonce: &str,
     agent_id: &str,
     command: &[OsString],
+    no_expand: bool,
 ) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec![
         "--user".into(),
@@ -68,9 +55,16 @@ fn scope_argv(
         unit.into(),
         format!("--setenv=VIVARIUM_OWNER_NONCE={owner_nonce}").into(),
         format!("--setenv=VIVARIUM_AGENT_ID={agent_id}").into(),
-        "--".into(),
     ];
-    argv.extend(command.iter().map(|arg| scope_escape(arg)));
+    if no_expand {
+        argv.push("--expand-environment=no".into());
+    }
+    argv.push("--".into());
+    argv.extend(
+        command
+            .iter()
+            .map(|arg| vivarium_sys::systemd_run_escape_arg(arg, no_expand)),
+    );
     argv
 }
 
@@ -81,6 +75,32 @@ fn direct_exec(command: &[OsString]) -> Result<i32> {
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]);
     Err(cmd.exec().into())
+}
+
+/// Structured refusal mapping (D96): prefer `error.data.code` when
+/// present, fall back to the message text (v0.1-compatible output).
+fn refusal_exit(error: &anyhow::Error) -> Option<i32> {
+    let rpc = error.downcast_ref::<RpcError>()?;
+    use vivarium_core::runtime_model::RpcErrorCode;
+    if !matches!(
+        rpc.code,
+        code if code == RpcErrorCode::Capacity.code()
+            || code == RpcErrorCode::PlacementRefused.code()
+            || code == RpcErrorCode::AccountingOverlap.code()
+    ) {
+        return None;
+    }
+    match rpc.data.as_ref().and_then(|data| data["code"].as_str()) {
+        Some(code) => {
+            let detail = rpc
+                .message
+                .strip_prefix(&format!("{code}: "))
+                .unwrap_or(&rpc.message);
+            eprintln!("vivarium: refused: {code}: {detail}");
+        }
+        None => eprintln!("vivarium: refused: {}", rpc.message),
+    }
+    Some(CLI_REFUSAL_EXIT_CODE)
 }
 
 pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i32> {
@@ -133,13 +153,8 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
                 break value;
             }
             Err(error) => {
-                if let Some(rpc) = error.downcast_ref::<RpcError>() {
-                    // -32015 placement, -32013 capacity, -32016 overlap:
-                    // daemon messages already read "<code>: <detail>".
-                    if matches!(rpc.code, -32013 | -32015 | -32016) {
-                        eprintln!("vivarium: refused: {}", rpc.message);
-                        return Ok(CLI_REFUSAL_EXIT_CODE);
-                    }
+                if let Some(code) = refusal_exit(&error) {
+                    return Ok(code);
                 }
                 if !ever_ok {
                     return Err(error);
@@ -165,6 +180,7 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
         &text("owner_nonce")?,
         &text("agent_id")?,
         &command,
+        vivarium_sys::systemd_run_no_expand_supported(),
     );
     vivarium_sys::tmux::reset_ignored_signals()?;
     let mut cmd = Command::new("systemd-run");
@@ -176,6 +192,36 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn scope_argv_no_expand_keeps_bytes_and_adds_flag() {
+        let command: Vec<OsString> = vec![
+            OsString::from("/bin/echo"),
+            OsString::from("$HOME"),
+            OsString::from("a$$b"),
+            OsString::from_vec(vec![0xff, b'$', 0xfe]),
+        ];
+        let argv = scope_argv(
+            "agent-a1.scope",
+            "vivarium.slice",
+            "noncehex",
+            "a1",
+            &command,
+            true,
+        );
+        assert!(argv.iter().any(|a| a == "--expand-environment=no"));
+        let tail: Vec<&[u8]> = argv[10..].iter().map(|a| a.as_bytes()).collect();
+        assert_eq!(
+            tail,
+            [
+                b"/bin/echo".as_slice(),
+                b"$HOME".as_slice(),
+                b"a$$b".as_slice(),
+                &[0xff, b'$', 0xfe][..],
+            ]
+        );
+    }
 
     #[test]
     fn probe_argv_table() {
@@ -210,6 +256,7 @@ mod tests {
             "noncehex",
             "a1",
             &command,
+            false,
         );
         assert_eq!(
             argv[..9],

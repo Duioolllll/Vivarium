@@ -74,7 +74,7 @@ v0.1 공개 인터페이스를 golden fixture로 고정한다. 이후 변경이 
 
 | systemd 버전 | 확장 동작 | argv 보존 방식 | 검증 |
 |---|---|---|---|
-| 259 (이 개발 호스트) | 확장함 (`a$$b`→`a$b`, `$HOME` 확장) | `$` → `$$` 이스케이프 | 실측 2026-12-10 (`vvtest-exprobe` scope) |
+| 259 (이 개발 호스트) | 확장함 (`a$$b`→`a$b`, `$HOME` 확장) | 버전 감지 시 `--expand-environment=no` + 원본 argv 그대로. 감지 불가/구버전은 `$`→`$$` 이스케이프 | 실측 2026-12-10 (`vvtest-exprobe` scope); 2026-12-11 두 모드 argv 바이트 동일 검증 (`vvtest-exec3b.slice`, MemoryMax=512M, scope/slice 자동 정리) |
 | 254~258 | `--expand-environment=` 옵션이 있는 버전대로 알려져 있음 | 미정 (D95: 명시적 비활성화 검토) | **미검증** |
 | < 254 | 확장 여부 미확인 | `$$`가 그대로 남을 위험 | **미검증** |
 | 2026-12-10 | D93: slice 이름 설정화. 기본값 `vivarium.slice` 불변, 신뢰된 전역 설정 `slice` 키로만 변경 가능(저장소 설정은 `can only be set in the global config` 거부). tmux.rs의 `--slice=vivarium.slice` 리터럴 핀을 `--slice={slice}` 포맷 핀으로 교체하고 기본값은 cgroup.rs 상수 핀으로 유지 | 사용자 승인 D93; additive 키라 기존 v0.1 설정 파싱은 불변 |

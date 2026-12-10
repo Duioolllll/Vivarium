@@ -72,11 +72,12 @@ pub(super) struct SpawnWorker {
     pub term_at: Option<Instant>,
     pub finished: bool,
     pub pending: Option<PendingSpawn>,
+    pub signature: String,
 }
 
 #[derive(Deserialize)]
 pub(super) struct WorkerStart {
-    agent: String,
+    pub(super) agent: String,
     worktree: PathBuf,
     pid: u32,
     #[serde(default)]
@@ -171,9 +172,10 @@ fn kill_pid(pid: u32, signal: i32) {
 }
 
 fn lease_error() -> RpcError {
-    RpcError::new(
+    RpcError::with_data(
         RpcErrorCode::Lease.code(),
         "lease token mismatch for worker",
+        json!({"code": RpcErrorCode::Lease.as_str()}),
     )
 }
 
@@ -265,9 +267,10 @@ impl<B: super::Backend> Engine<B> {
             return Err(RpcError::invalid());
         }
         if let Some(code) = self.backend.exec_refusal(request.pid, &program) {
-            return Err(RpcError::new(
+            return Err(RpcError::with_data(
                 RpcErrorCode::PlacementRefused.code(),
                 format!("{code}: {}", exec_refusal_detail(code)),
+                json!({"code": code}),
             ));
         }
         let now = chrono::Utc::now().timestamp();
@@ -277,12 +280,25 @@ impl<B: super::Backend> Engine<B> {
         // with the reservation counted in the ledger (decide inserts
         // it) before any process starts; otherwise the request
         // queues like `run` (tick recheck promotes it).
-        let reserve = early_config
+        // D96: same estimator path as `run` (history quantile when
+        // no manual reserve is configured).
+        let spawn_signature = {
+            let argv_strings: Vec<String> = argv_hex
+                .iter()
+                .map(|hex| String::from_utf8_lossy(&hex_decode(hex).unwrap()).into_owned())
+                .collect();
+            vivarium_core::history::CommandSignature::new(&request.worktree, &argv_strings)
+        };
+        let reserve = match early_config
             .agents
             .get(&request.agent)
             .and_then(|provider| provider.memory_reserve_mb)
-            .map(|mb| mb * vivarium_core::MIB)
-            .unwrap_or_else(|| early_config.admission.estimate_bytes(None));
+        {
+            Some(mb) => mb * vivarium_core::MIB,
+            None => self
+                .estimate(&spawn_signature, early_config.admission)
+                .map_err(public_error)?,
+        };
         let reserve = early_config
             .admission
             .floor_bytes(reserve)
@@ -290,9 +306,10 @@ impl<B: super::Backend> Engine<B> {
         let sample = self.sample_admission_memory();
         let memory = self.admission.check_memory(&sample, Some(reserve));
         if memory.exceeds_capacity(reserve) {
-            return Err(RpcError::new(
+            return Err(RpcError::with_data(
                 RpcErrorCode::Capacity.code(),
                 format!("capacity: {}", memory.capacity_diagnostic()),
+                json!({"code": "capacity"}),
             ));
         }
         let candidate = random_hex(6).map_err(public_error)?;
@@ -390,6 +407,7 @@ impl<B: super::Backend> Engine<B> {
                 term_at: None,
                 finished: false,
                 pending: Some(pending),
+                signature: String::new(),
             };
             let value = spawn_value(&worker);
             self.spawns.insert(worker_id.clone(), worker);
@@ -516,7 +534,8 @@ impl<B: super::Backend> Engine<B> {
 
         let unit = vivarium_sys::tmux::unit(agent);
         let supervisor = self.backend.supervisor_program();
-        let argv: Vec<std::ffi::OsString> = vec![
+        let no_expand = vivarium_sys::systemd_run_no_expand_supported();
+        let mut argv: Vec<std::ffi::OsString> = vec![
             "--user".into(),
             "--scope".into(),
             "--collect".into(),
@@ -526,11 +545,20 @@ impl<B: super::Backend> Engine<B> {
             unit.into(),
             format!("--setenv=VIVARIUM_OWNER_NONCE={nonce}").into(),
             format!("--setenv=VIVARIUM_AGENT_ID={}", agent.0).into(),
-            "--".into(),
-            scope_escape(&supervisor),
-            "--vivarium-supervise".into(),
-            scope_escape(&slot_dir),
         ];
+        if no_expand {
+            argv.push("--expand-environment=no".into());
+        }
+        argv.push("--".into());
+        argv.push(vivarium_sys::systemd_run_escape_arg(
+            supervisor.as_os_str(),
+            no_expand,
+        ));
+        argv.push("--vivarium-supervise".into());
+        argv.push(vivarium_sys::systemd_run_escape_arg(
+            slot_dir.as_os_str(),
+            no_expand,
+        ));
         let mut command = Command::new("systemd-run");
         command.args(&argv).current_dir(&request.worktree);
         if pty {
@@ -584,6 +612,15 @@ impl<B: super::Backend> Engine<B> {
             }
         };
         let inode = vivarium_sys::cgroup::inode_of(&cgroup_rel);
+        let spawn_signature = {
+            let argv_strings: Vec<String> = argv_hex
+                .iter()
+                .map(|hex| String::from_utf8_lossy(&hex_decode(hex).unwrap()).into_owned())
+                .collect();
+            let signature =
+                vivarium_core::history::CommandSignature::new(&request.worktree, &argv_strings);
+            super::signature_string(&signature).map_err(public_error)?
+        };
         self.store
             .record_supervised_ownership(
                 agent,
@@ -594,6 +631,8 @@ impl<B: super::Backend> Engine<B> {
                 ready.ticks,
                 &cgroup_rel,
                 inode,
+                &request.agent,
+                &spawn_signature,
             )
             .map_err(public_error)?;
         let go = Go {
@@ -629,6 +668,7 @@ impl<B: super::Backend> Engine<B> {
             term_at: None,
             finished: false,
             pending: None,
+            signature: spawn_signature,
         };
         let reply_fds = if pty {
             match worker.master.as_ref() {
@@ -1022,6 +1062,7 @@ impl<B: super::Backend> Engine<B> {
                 status.signal,
                 status.raw_status,
             );
+            self.record_exec_history(Some(worker.signature.as_str()), &worker.cgroup_rel.clone());
             self.release_spawn_reservation(&worker.worker_id);
             self.admission.finish(&worker.agent.clone());
             worker.finished = true;
@@ -1143,19 +1184,6 @@ fn read_spec_slice(slot_dir: &Path) -> String {
         }
     }
     String::new()
-}
-
-fn scope_escape(path: &Path) -> std::ffi::OsString {
-    use std::os::unix::ffi::OsStringExt;
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let mut escaped = Vec::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        escaped.push(*byte);
-        if *byte == b'$' {
-            escaped.push(b'$');
-        }
-    }
-    std::ffi::OsString::from_vec(escaped)
 }
 
 fn wait_ready(slot_dir: &Path) -> Result<Ready, RpcError> {
@@ -1292,6 +1320,7 @@ fn clone_worker_head(worker: &SpawnWorker) -> SpawnWorker {
         term_at: worker.term_at,
         finished: worker.finished,
         pending: None,
+        signature: worker.signature.clone(),
     }
 }
 
@@ -1328,6 +1357,7 @@ fn worker_from_fields(
         term_at: None,
         finished: false,
         pending: None,
+        signature: fields.signature.clone().unwrap_or_default(),
     }
 }
 

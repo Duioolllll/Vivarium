@@ -21,10 +21,12 @@ mod platform;
 
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -90,6 +92,64 @@ pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
         ) == 0)
             .then_some(peer.uid)
     }
+}
+
+/// Escape one argv element for `systemd-run`'s environment
+/// expansion (the single implementation shared by every launch
+/// path, ADDENDUM 2): every literal `$` byte doubles, because
+/// systemd collapses `$$` back to `$` when expanding.
+pub fn systemd_run_escape(argument: &std::ffi::OsStr) -> OsString {
+    let mut escaped = Vec::with_capacity(argument.len() * 2);
+    for byte in argument.as_bytes() {
+        escaped.push(*byte);
+        if *byte == b'$' {
+            escaped.push(b'$');
+        }
+    }
+    OsString::from_vec(escaped)
+}
+
+/// Escape `argument` for systemd-run, or pass it through unchanged
+/// when the host supports `--expand-environment=no` (D95).
+pub fn systemd_run_escape_arg(argument: &std::ffi::OsStr, no_expand: bool) -> OsString {
+    if no_expand {
+        argument.to_owned()
+    } else {
+        systemd_run_escape(argument)
+    }
+}
+
+fn parse_systemd_major(output: &str) -> Option<u32> {
+    let line = output.lines().next()?;
+    let version = line.split_whitespace().nth(1)?;
+    let digits: String = version
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn expand_supported(major: Option<u32>) -> bool {
+    // `--expand-environment` for systemd-run arrived in systemd 254;
+    // older (or undetectable) hosts keep the `$$` escaping path.
+    major.is_some_and(|major| major >= 254)
+}
+
+/// Whether this host's systemd-run accepts `--expand-environment=no`
+/// (detected once per process, bounded; failures fall back to the
+/// escaping path).
+pub fn systemd_run_no_expand_supported() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let mut cmd = Command::new("systemd-run");
+        cmd.arg("--version");
+        match run_bounded(&mut cmd, Duration::from_secs(5)) {
+            Ok(output) => expand_supported(parse_systemd_major(&String::from_utf8_lossy(
+                &output.stdout,
+            ))),
+            Err(_) => false,
+        }
+    })
 }
 
 /// Send one small payload plus file descriptors with SCM_RIGHTS.
@@ -770,5 +830,38 @@ mod command_tests {
         let output =
             checked_input(&mut Command::new("cat"), Duration::from_secs(2), &input).unwrap();
         assert_eq!(output.stdout, input);
+    }
+
+    #[test]
+    fn systemd_major_version_parsing() {
+        assert_eq!(
+            parse_systemd_major("systemd 259 (259.9-0ubuntu0.1)\n"),
+            Some(259)
+        );
+        assert_eq!(parse_systemd_major("systemd 254 (254.1)"), Some(254));
+        assert_eq!(parse_systemd_major("systemd 253 (253.5)"), Some(253));
+        assert_eq!(parse_systemd_major(""), None);
+        assert_eq!(parse_systemd_major("garbage"), None);
+        assert_eq!(parse_systemd_major("systemd abc"), None);
+    }
+
+    #[test]
+    fn systemd_expand_support_threshold() {
+        assert!(expand_supported(Some(259)));
+        assert!(expand_supported(Some(254)));
+        assert!(!expand_supported(Some(253)));
+        assert!(!expand_supported(None));
+    }
+
+    #[test]
+    fn systemd_run_escape_doubles_dollars_and_keeps_non_utf8_bytes() {
+        let argument = OsString::from_vec(vec![b'a', b'$', 0xff, b'$', b'$', b'b']);
+        let escaped = systemd_run_escape(&argument);
+        assert_eq!(
+            escaped.as_bytes(),
+            &[b'a', b'$', b'$', 0xff, b'$', b'$', b'$', b'$', b'b']
+        );
+        assert_eq!(systemd_run_escape_arg(&argument, true), argument);
+        assert_eq!(systemd_run_escape_arg(&argument, false), escaped);
     }
 }

@@ -5357,6 +5357,8 @@ fn sweep_terminalizes_orphaned_exec_reservations() {
                 dead_pid,
                 999_999,
                 "/user.slice/user-1000.slice/vivarium.slice/agent-orphan2.scope",
+                "codex",
+                "",
             )
             .unwrap();
         let mut rec = crate::store::NewReservation {
@@ -5532,6 +5534,8 @@ fn exec_pid_reuse_is_not_ours() {
             sleeper.id(),
             ticks2,
             fields.cgroup.as_deref().unwrap(),
+            fields.provider.as_deref().unwrap_or("codex"),
+            fields.signature.as_deref().unwrap_or(""),
         )
         .unwrap();
     let fields = engine.store.ownership_fields(&agent).unwrap().unwrap();
@@ -5550,6 +5554,8 @@ fn exec_pid_reuse_is_not_ours() {
             sleeper.id(),
             fields.root_start_ticks.unwrap() as u64 + 999_999,
             fields.cgroup.as_deref().unwrap(),
+            fields.provider.as_deref().unwrap_or("codex"),
+            fields.signature.as_deref().unwrap_or(""),
         )
         .unwrap();
     let corrupted = engine.store.ownership_fields(&agent).unwrap().unwrap();
@@ -5648,5 +5654,53 @@ fn capacity_policy_skipped_on_unavailable_sample() {
         record.state,
         vivarium_core::runtime_model::ReservationState::Rejected,
         "oversized reservation rejected once measurement recovers: {record:?}"
+    );
+}
+
+#[test]
+fn ls_includes_live_exec_rows() {
+    // D96: live exec workloads appear in `ls` like run workloads
+    // (additive rows only; AgentView 19-field shape unchanged).
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = exec_params(dir.path(), sleeper.id(), "exec-ls-key", None);
+    let Reply::Value(claimed) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("claimed value");
+    };
+    let agent_id = claimed["agent_id"].as_str().unwrap().to_owned();
+    let Reply::Value(ls) = engine.handle(0, "ls", json!({})).unwrap() else {
+        panic!("ls value");
+    };
+    let rows: Vec<Value> = ls.as_array().unwrap().clone();
+    let row = rows
+        .iter()
+        .find(|row| row["id"].as_str() == Some(agent_id.as_str()))
+        .expect("exec row in ls");
+    assert_eq!(row["agent"], json!("codex"), "{row}");
+    assert_eq!(row["state"], json!("Starting"), "{row}");
+    assert_eq!(row["memory_reserve_bytes"], json!(256 * MIB), "{row}");
+    assert_eq!(
+        row.as_object().unwrap().len(),
+        18,
+        "AgentView serialized field set unchanged (outcome skipped when None, as for live run rows): {row}"
+    );
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+    backend.0.lock().unwrap().exec_ended = true;
+    engine.reconcile_execs();
+    let Reply::Value(ls) = engine.handle(0, "ls", json!({})).unwrap() else {
+        panic!("ls value");
+    };
+    assert!(
+        ls.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"].as_str() != Some(agent_id.as_str())),
+        "finished exec rows leave ls: {ls}"
     );
 }

@@ -95,7 +95,10 @@ impl IndexLock {
         Self::take_with_timeout(worktree, INDEX_LOCK_TIMEOUT)
     }
 
-    pub(super) fn take_with_timeout(worktree: &Managed, timeout: Duration) -> Result<Self, PlatformError> {
+    pub(super) fn take_with_timeout(
+        worktree: &Managed,
+        timeout: Duration,
+    ) -> Result<Self, PlatformError> {
         let checkpoints = worktree.lock_checkpoints()?;
         let path = worktree.gitdir.join("index.lock");
         let marker = worktree.gitdir.join("vivarium-index.owner");
@@ -230,7 +233,10 @@ pub(super) fn stage_index_lock(
     Ok((file, staged))
 }
 
-pub(super) fn finish_index_unlock(marker: &Path, staged: Option<&Path>) -> Result<(), PlatformError> {
+pub(super) fn finish_index_unlock(
+    marker: &Path,
+    staged: Option<&Path>,
+) -> Result<(), PlatformError> {
     let dir = marker.parent().expect("marker in git directory");
     // Make removal of the lock durable before removing its recovery record.
     sync_path(dir)?;
@@ -249,7 +255,11 @@ pub(super) fn finish_index_unlock(marker: &Path, staged: Option<&Path>) -> Resul
 }
 
 // The checkpoint flock must be held while checking the marker and lock.
-pub(super) fn recover_index_lock(path: &Path, marker: &Path, boot_id: &str) -> Result<(), PlatformError> {
+pub(super) fn recover_index_lock(
+    path: &Path,
+    marker: &Path,
+    boot_id: &str,
+) -> Result<(), PlatformError> {
     let owner: IndexOwner = match read_json(marker) {
         Ok(owner) => owner,
         Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {

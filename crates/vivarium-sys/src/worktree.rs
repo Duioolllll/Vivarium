@@ -21,35 +21,26 @@ mod index_lock;
 mod restore;
 mod setup;
 
-use copy::{
-    Scratch, checked_worktree, copy_file, ensure_dirs, git, git_text, index_git,
-    listed_untracked, nul_fields, output_path, text,
+use checkpoint::{
+    checkpoint_refs, hold_checkpoint_lock, publish_checkpoint, ref_prefix, save, Checkpoint,
+    Unregistered,
 };
 pub use checkpoint::{
-    CheckpointRegistration, reconcile_checkpoints, snapshot, snapshot_registered,
+    reconcile_checkpoints, snapshot, snapshot_registered, CheckpointRegistration,
 };
-pub use restore::{
-    RestoreOutcome, RestorePlan, RestoreUpdate, recover_restore, restore, restore_registered,
-    restore_with_registration,
+use copy::{
+    checked_worktree, copy_file, ensure_dirs, git, git_text, index_git, listed_untracked,
+    nul_fields, output_path, text, Scratch,
 };
-pub use setup::{create, verify_for_agent, verify_persisted};
-use setup::require_checkout_index;
-use checkpoint::{
-    Checkpoint, Unregistered, checkpoint_refs, hold_checkpoint_lock, publish_checkpoint,
-    ref_prefix, save,
-};
-use index_lock::{IndexLock, Managed, sync_path};
 #[cfg(test)]
-use index_lock::{IndexOwner, recover_index_lock, stage_index_lock};
-
-
-
-
-
-
-
-
-
+use index_lock::{recover_index_lock, stage_index_lock, IndexOwner};
+use index_lock::{sync_path, IndexLock, Managed};
+pub use restore::{
+    recover_restore, restore, restore_registered, restore_with_registration, RestoreOutcome,
+    RestorePlan, RestoreUpdate,
+};
+use setup::require_checkout_index;
+pub use setup::{create, verify_for_agent, verify_persisted};
 
 #[cfg(test)]
 mod tests {

@@ -455,6 +455,20 @@ fn has_capacity_reason(agent: &Agent) -> bool {
         .is_some_and(|reason| reason.starts_with(Reason::ReservationExceedsCapacity.as_str()))
 }
 
+/// History-quantile estimator shared by run/exec/spawn (D96).
+fn estimate_from_store(
+    store: &crate::store::Store,
+    signature: &CommandSignature,
+    config: AdmissionConfig,
+) -> Result<u64> {
+    let peaks: Vec<_> = store
+        .samples(&signature_string(signature)?)?
+        .into_iter()
+        .map(|sample| sample.peak_bytes)
+        .collect();
+    Ok(config.estimate_bytes(quantile(&peaks, config.estimate_quantile)))
+}
+
 fn signature_string(signature: &CommandSignature) -> Result<String> {
     Ok(serde_json::to_string(&(&signature.repo, &signature.argv))?)
 }
@@ -679,6 +693,7 @@ pub(super) struct PreparedExec {
     sample: vivarium_core::admission::AdmissionSample,
     evidence_ticks: u64,
     boot_id: String,
+    signature: String,
 }
 
 /// Lifecycle-lane preparation for exec.prepare (B5): all I/O
@@ -687,29 +702,45 @@ pub(super) struct PreparedExec {
 fn prepare_exec<B: Backend>(
     backend: &B,
     config_path: &Path,
+    state_path: &Path,
     request: &ExecPrepare,
 ) -> Result<PreparedExec, RpcError> {
     if let Some(code) = backend.exec_refusal(request.pid, &request.program) {
-        return Err(RpcError::new(
+        return Err(RpcError::with_data(
             RpcErrorCode::PlacementRefused.code(),
             format!("{code}: {}", exec_refusal_detail(code)),
+            json!({"code": code}),
         ));
     }
     let config = load_config(config_path, Some(&request.worktree)).map_err(public_error)?;
-    let reserve = config
+    // D96: same estimator path as `run` — manual reserve wins,
+    // otherwise the history quantile for this command signature.
+    let signature = vivarium_core::history::CommandSignature::new(
+        &request.worktree,
+        std::slice::from_ref(&request.program),
+    );
+    let signature_string = signature_string(&signature).map_err(public_error)?;
+    let reserve = match config
         .agents
         .get(&request.agent)
         .and_then(|provider| provider.memory_reserve_mb)
-        .map(|mb| mb * MIB)
-        .unwrap_or_else(|| config.admission.estimate_bytes(None));
+    {
+        Some(mb) => mb * MIB,
+        None => {
+            let store = crate::store::Store::connect(&state_path.join("vivarium.sqlite3"))
+                .map_err(public_error)?;
+            estimate_from_store(&store, &signature, config.admission).map_err(public_error)?
+        }
+    };
     let reserve = config.admission.floor_bytes(reserve).max(MIB);
     let sample = enforce::build_admission_sample(backend.platform());
     let memory = vivarium_core::admission::Admission::new(config.admission)
         .check_memory(&sample, Some(reserve));
     if memory.exceeds_capacity(reserve) {
-        return Err(RpcError::new(
+        return Err(RpcError::with_data(
             RpcErrorCode::Capacity.code(),
             format!("capacity: {}", memory.capacity_diagnostic()),
+            json!({"code": "capacity"}),
         ));
     }
     let evidence = vivarium_sys::procfs::evidence(request.pid)
@@ -724,6 +755,7 @@ fn prepare_exec<B: Backend>(
         sample,
         evidence_ticks: evidence.process.start_ticks,
         boot_id,
+        signature: signature_string,
     })
 }
 
@@ -981,11 +1013,12 @@ impl<B: Backend> Engine<B> {
         peer_pid: Option<u32>,
     ) -> Result<Reply, RpcError> {
         let value = match method {
-            "ls" | "top" => json!(self
-                .agents
-                .values()
-                .map(|agent| self.view(agent))
-                .collect::<Vec<_>>()),
+            "ls" | "top" => {
+                let mut views: Vec<AgentView> =
+                    self.agents.values().map(|agent| self.view(agent)).collect();
+                views.extend(self.exec_views());
+                json!(views)
+            }
             "events.follow" => {
                 let Follow { after } = parse(params)?;
                 return Ok(Reply::Follow(after.max(0)));
@@ -1054,7 +1087,12 @@ impl<B: Backend> Engine<B> {
         peer_pid: Option<u32>,
         request: ExecPrepare,
     ) -> Result<Value, RpcError> {
-        let prepared = prepare_exec(&*self.backend, &self.paths.config, &request)?;
+        let prepared = prepare_exec(
+            &*self.backend,
+            &self.paths.config,
+            &self.paths.state,
+            &request,
+        )?;
         self.exec_prepare_finish(peer_pid, request, prepared)
     }
 
@@ -1073,6 +1111,7 @@ impl<B: Backend> Engine<B> {
             mut sample,
             evidence_ticks,
             boot_id,
+            signature,
         } = prepared;
         if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128 {
             return Err(RpcError::invalid());
@@ -1212,6 +1251,8 @@ impl<B: Backend> Engine<B> {
                     request.pid,
                     evidence_ticks,
                     &cgroup,
+                    &request.agent,
+                    &signature,
                 ) {
                     if let Err(fail_err) = self.store.fail_reservation(
                         &current.id,
@@ -1376,6 +1417,8 @@ impl<B: Backend> Engine<B> {
                         .unwrap_or(request.pid),
                     fields.root_start_ticks.unwrap_or(0) as u64,
                     &cgroup,
+                    fields.provider.as_deref().unwrap_or(&request.agent),
+                    fields.signature.as_deref().unwrap_or_default(),
                 ) {
                     self.admission.finish(&fields.agent);
                     if let Err(fail_err) = self.store.fail_reservation(
@@ -1416,6 +1459,140 @@ impl<B: Backend> Engine<B> {
                 record.state.as_str()
             ))),
         }
+    }
+
+    /// D96: record the finished workload's cgroup peak into the
+    /// shared history estimator (same signature space as `run`).
+    /// Unreadable peak => no sample (never fabricate usage).
+    fn record_exec_history(&self, signature: Option<&str>, cgroup_rel: &str) {
+        let Some(signature) = signature.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let path = Path::new("/sys/fs/cgroup").join(cgroup_rel.trim_start_matches('/'));
+        let Ok(text) = std::fs::read_to_string(path.join("memory.peak")) else {
+            return;
+        };
+        let Ok(peak) = text.trim().parse::<u64>() else {
+            return;
+        };
+        if peak == 0 {
+            return;
+        }
+        let sample = crate::store::Sample {
+            peak_bytes: peak,
+            cpu_usec: 0,
+            memory_source: crate::store::UsageSource::Cgroup,
+            cpu_source: crate::store::UsageSource::Unknown,
+        };
+        if let Err(err) = self.store.sample(signature, &sample) {
+            eprintln!("vivarium: cannot record exec history sample: {err}");
+        }
+    }
+
+    /// Live exec/DaemonSpawn rows for `ls`/`top` (D96): additive
+    /// rows built from reservation+ownership state; existing Agent
+    /// rows and the 19-field AgentView shape are unchanged (D84).
+    fn exec_views(&self) -> Vec<AgentView> {
+        let config = load_config(&self.paths.config, None).ok();
+        let cores_available = self.backend.platform().cpu_cores();
+        let make_view = |id: AgentId,
+                         provider: String,
+                         state: AgentState,
+                         reserved: u64,
+                         reason: Option<String>|
+         -> AgentView {
+            let provider_cfg = config.as_ref().and_then(|cfg| cfg.agents.get(&provider));
+            AgentView {
+                id,
+                agent: provider,
+                state,
+                priority: vivarium_core::Priority::Interactive,
+                memory_reserve_bytes: reserved,
+                memory_max_bytes: provider_cfg
+                    .and_then(|pc| pc.memory_max_mb)
+                    .map(|mb| mb * MIB)
+                    .unwrap_or(0),
+                cpu_weight: provider_cfg.and_then(|pc| pc.cpu_weight),
+                cpu_max: provider_cfg.and_then(|pc| {
+                    pc.cpu_max
+                        .as_ref()
+                        .and_then(|max| max.cores().ok())
+                        .and_then(|cores| cpu_quota(cores, cores_available).ok())
+                }),
+                resource_sources: vivarium_core::config::ResourceSources::default(),
+                memory_mb: Metric::Unavailable,
+                memory_peak_mb: Metric::Unavailable,
+                cpu_percent: Metric::Unavailable,
+                processes: Metric::Unavailable,
+                pressure: None,
+                outcome: None,
+                reason,
+                gate_position: None,
+                lingering_build_count: 0,
+                lingering_build_memory_mb: None,
+            }
+        };
+        let mut views = Vec::new();
+        if let Ok(rows) = self.store.in_place_ownerships() {
+            for fields in rows {
+                let reservation_id = format!("exec-{}", fields.agent.0);
+                let Ok(Some(record)) = self.store.reservation(&reservation_id) else {
+                    continue;
+                };
+                let state = match record.state {
+                    vivarium_core::runtime_model::ReservationState::Active => AgentState::Running,
+                    vivarium_core::runtime_model::ReservationState::Starting => {
+                        AgentState::Starting
+                    }
+                    _ => AgentState::Queued,
+                };
+                let provider = fields.provider.clone().unwrap_or_else(|| "exec".to_owned());
+                views.push(make_view(
+                    fields.agent.clone(),
+                    provider,
+                    state,
+                    record.reserved_bytes,
+                    record.diagnostic.clone(),
+                ));
+            }
+        }
+        for worker in self.spawns.values() {
+            if worker.finished {
+                continue;
+            }
+            let provider = worker
+                .pending
+                .as_ref()
+                .map(|pending| pending.request.agent.clone())
+                .or_else(|| {
+                    self.store
+                        .ownership_fields(&worker.agent)
+                        .ok()
+                        .flatten()
+                        .and_then(|fields| fields.provider)
+                })
+                .unwrap_or_else(|| "spawn".to_owned());
+            let reserved = self
+                .store
+                .reservation(&worker.worker_id)
+                .ok()
+                .flatten()
+                .map(|record| record.reserved_bytes)
+                .unwrap_or(0);
+            let state = if worker.pending.is_some() {
+                AgentState::Queued
+            } else {
+                AgentState::Running
+            };
+            views.push(make_view(
+                worker.agent.clone(),
+                provider,
+                state,
+                reserved,
+                None,
+            ));
+        }
+        views
     }
 
     /// B1/M-3/F4 sweep: terminalize ownership-less or never-verified
@@ -1583,6 +1760,10 @@ impl<B: Backend> Engine<B> {
                 }
                 if current.state.is_terminal() {
                     self.admission.finish(&fields.agent);
+                    self.record_exec_history(
+                        fields.signature.as_deref(),
+                        fields.cgroup.as_deref().unwrap_or(""),
+                    );
                     let event = Event {
                         ts: timestamp(),
                         agent: Some(fields.agent.clone()),
@@ -1747,13 +1928,7 @@ impl<B: Backend> Engine<B> {
     }
 
     fn estimate(&self, signature: &CommandSignature, config: AdmissionConfig) -> Result<u64> {
-        let peaks: Vec<_> = self
-            .store
-            .samples(&signature_string(signature)?)?
-            .into_iter()
-            .map(|sample| sample.peak_bytes)
-            .collect();
-        Ok(config.estimate_bytes(quantile(&peaks, config.estimate_quantile)))
+        estimate_from_store(&self.store, signature, config)
     }
 
     fn agent_estimate(

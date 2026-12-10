@@ -577,6 +577,7 @@ impl<B: Backend> Engine<B> {
                 // Lifecycle lane; claim+record stay on the scheduler.
                 let backend = self.backend.clone();
                 let config_path = self.paths.config.clone();
+                let state_path = self.paths.state.clone();
                 let reply = reply.clone();
                 self.workers
                     .submit(
@@ -585,7 +586,7 @@ impl<B: Backend> Engine<B> {
                                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                                     return Err(RpcError::timeout());
                                 }
-                                prepare_exec(&*backend, &config_path, &request)
+                                prepare_exec(&*backend, &config_path, &state_path, &request)
                             })();
                             Completion::ExecPrepare {
                                 peer_pid,
@@ -2921,7 +2922,8 @@ mod tests {
         );
 
         let db = rusqlite::Connection::open(&database).unwrap();
-        db.execute_batch("DROP TRIGGER reject_registration;").unwrap();
+        db.execute_batch("DROP TRIGGER reject_registration;")
+            .unwrap();
         drop(db);
         let (reply, done) = mpsc::channel();
         engine.dispatch(1, "resume", json!({"id": id}), reply);

@@ -123,6 +123,9 @@ fn product_sources() -> String {
 fn daemon_dispatch_sources() -> String {
     let mut text = repo_file("crates/vivarium-daemon/src/engine.rs");
     text.push_str(&repo_file("crates/vivarium-daemon/src/engine/work.rs"));
+    text.push_str(&repo_file(
+        "crates/vivarium-daemon/src/engine/work/dispatch.rs",
+    ));
     text
 }
 

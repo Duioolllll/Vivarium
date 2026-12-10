@@ -307,7 +307,8 @@ trait ProviderAdapter: Send + Sync {
     fn detect(&self, env: &DetectEnv) -> Detection;      // 설치 위치, 버전, 걸린 시간 (bounded)
     fn capabilities(&self, d: &Detection) -> Capabilities; // 아래 표, 버전별
     fn build(&self, req: &LaunchRequest) -> Result<LaunchPlan>; // argv(인자 배열), env 허용 목록, 모드, cwd
-    fn session(&self) -> SessionSupport;                 // 세션 ID를 어디서 얻나, resume argv 만드는 법
+    fn session(&self) -> SessionSupport;                 // 세션 ID를 어디서 얻나, 재개 지원 여부
+    fn resume(&self, req: &ResumeRequest) -> Result<ResumePlan, ResumeUnsupported>; // 검증된 세션 재개 argv (D91, 기본 구현은 NotSupported)
     fn translate(&self, src: EventSource, line: &[u8]) -> Option<ProviderEvent>; // 상태 이벤트
     fn stop_plan(&self) -> StopPlan;                      // 프로토콜 취소 → SIGINT → SIGTERM → cgroup.kill 순서와 대기
 }
@@ -398,10 +399,11 @@ cpu_max = 2.0
 | 구분 | 방법 | 조건 |
 |---|---|---|
 | 작업 파일 복구 | v0.1 커밋 객체 스냅샷 (`refs/vivarium/<id>/cp-<n>`) | 모든 모드. 외부 worktree에서도 커밋 객체만 만들고 브랜치·인덱스·작업 트리는 건드리지 않음. restore는 외부 worktree에서 기본 거부 (`--allow-external` + 현재 상태 선 보관) |
-| Provider 세션 재개 | adapter의 `session().resume_argv(session_id)` | adapter가 `resume = supported`이고 세션 ID를 알 때 |
+| Provider 세션 재개 (LLM 대화 복구, `RestartKind::SessionResume`) | adapter의 `resume(ResumeRequest)` → 구조화 argv (D91). 미지원이면 `ResumeUnsupported` 진단 | adapter가 재개를 검증했고(`resume = supported`) 세션 ID가 `validate_session_id`를 통과할 때 |
+| 단순 재실행 (`RestartKind::ProcessRerun`) | 원래 launch plan으로 새로 시작. 대화 상태 복구 없음 | 재개를 못 할 때 호출자가 허용한 경우만. 결과에 재개가 아니었음을 표시 |
 | 프로세스 상태 복원 | 하지 않음 | 비목표 (N-11) |
 
-축출 → 재실행 시: resume 지원 provider면 저장된 provider 세션 ID로 재개, 아니면 작업 파일을 보존한 채 새 세션. 자동 체크포인트(W-5)는 `turn_events = supported` adapter에서 턴 종료 이벤트마다.
+축출 → 재실행 시 (작업 파일 복구와 세션 재개는 서로 독립이며 각각 따로 기록): resume 지원 provider면 저장된 provider 세션 ID로 재개, 아니면 작업 파일을 보존한 채 새 세션. 자동 체크포인트(W-5)는 `turn_events = supported` adapter에서 턴 종료 이벤트마다.
 
 ## 11. Docker daemon identity (K-1, K-2)
 

@@ -286,6 +286,13 @@ pub struct Daemon<B> {
     paths: Paths,
 }
 
+/// Run the scheduler body catching panics: returns true when it
+/// panicked (B6: the caller exits the process instead of leaving
+/// a half-dead daemon that accepts but never schedules).
+fn scheduler_panicked<F: FnOnce()>(work: F) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err()
+}
+
 impl<B: Backend> Daemon<B> {
     pub fn new(backend: B, paths: Paths) -> Self {
         Self { backend, paths }
@@ -298,15 +305,25 @@ impl<B: Backend> Daemon<B> {
         let mut engine = Engine::new(self.backend, self.paths)?;
         let worker = std::thread::Builder::new()
             .name("vivarium-scheduler".into())
-            .spawn(move || engine.schedule(messages))?;
+            .spawn(move || {
+                // B6: a scheduler panic must not leave a half-dead
+                // daemon accepting connections that can never run.
+                if scheduler_panicked(|| engine.schedule(messages)) {
+                    eprintln!("vivarium: scheduler thread panicked; exiting");
+                    std::process::exit(1);
+                }
+            })?;
         let result = socket.serve(sender);
-        // On a listener failure, established clients might still hold the scheduler sender.
-        if result.is_ok() {
-            worker
-                .join()
-                .map_err(|_| anyhow!("scheduler has stopped"))?;
+        // Always join: scheduler exit (panic handled above, or the
+        // channel closing) is fatal to serve(), never silent.
+        let joined = worker.join();
+        if joined.is_err() {
+            anyhow::bail!("scheduler has stopped");
         }
-        result
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -656,6 +673,60 @@ struct Follow {
     after: i64,
 }
 
+pub(super) struct PreparedExec {
+    config: Config,
+    reserve: u64,
+    sample: vivarium_core::admission::AdmissionSample,
+    evidence_ticks: u64,
+    boot_id: String,
+}
+
+/// Lifecycle-lane preparation for exec.prepare (B5): all I/O
+/// (placement probe, config load, admission sample, /proc reads)
+/// happens here off the scheduler thread.
+pub(super) fn prepare_exec<B: Backend>(
+    backend: &B,
+    config_path: &Path,
+    request: &ExecPrepare,
+) -> Result<PreparedExec, RpcError> {
+    if let Some(code) = backend.exec_refusal(request.pid, &request.program) {
+        return Err(RpcError::new(
+            RpcErrorCode::PlacementRefused.code(),
+            format!("{code}: {}", exec_refusal_detail(code)),
+        ));
+    }
+    let config = load_config(config_path, Some(&request.worktree)).map_err(public_error)?;
+    let reserve = config
+        .agents
+        .get(&request.agent)
+        .and_then(|provider| provider.memory_reserve_mb)
+        .map(|mb| mb * MIB)
+        .unwrap_or_else(|| config.admission.estimate_bytes(None));
+    let reserve = config.admission.floor_bytes(reserve).max(MIB);
+    let sample = enforce::build_admission_sample(backend.platform());
+    let memory = vivarium_core::admission::Admission::new(config.admission)
+        .check_memory(&sample, Some(reserve));
+    if memory.exceeds_capacity(reserve) {
+        return Err(RpcError::new(
+            RpcErrorCode::Capacity.code(),
+            format!("capacity: {}", memory.capacity_diagnostic()),
+        ));
+    }
+    let evidence = vivarium_sys::procfs::evidence(request.pid)
+        .ok()
+        .flatten()
+        .filter(|evidence| evidence.process.pid == request.pid)
+        .ok_or_else(|| RpcError::domain("caller process vanished before exec"))?;
+    let boot_id = vivarium_sys::ownership::boot_id().map_err(|err| public_error(err.into()))?;
+    Ok(PreparedExec {
+        config,
+        reserve,
+        sample,
+        evidence_ticks: evidence.process.start_ticks,
+        boot_id,
+    })
+}
+
 impl<B: Backend> Engine<B> {
     fn new(backend: B, paths: Paths) -> Result<Self> {
         let config = load_config(&paths.config, None)?;
@@ -983,6 +1054,26 @@ impl<B: Backend> Engine<B> {
         peer_pid: Option<u32>,
         request: ExecPrepare,
     ) -> Result<Value, RpcError> {
+        let prepared = prepare_exec(&*self.backend, &self.paths.config, &request)?;
+        self.exec_prepare_finish(peer_pid, request, prepared)
+    }
+
+    /// Scheduler-thread tail of exec.prepare (B5): claim + record
+    /// only; all I/O happened in prepare_exec on a Lifecycle worker
+    /// (or inline for direct/internal calls).
+    fn exec_prepare_finish(
+        &mut self,
+        peer_pid: Option<u32>,
+        request: ExecPrepare,
+        prepared: PreparedExec,
+    ) -> Result<Value, RpcError> {
+        let PreparedExec {
+            config,
+            reserve,
+            mut sample,
+            evidence_ticks,
+            boot_id,
+        } = prepared;
         if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128 {
             return Err(RpcError::invalid());
         }
@@ -999,16 +1090,8 @@ impl<B: Backend> Engine<B> {
                 return Err(RpcError::invalid());
             }
         }
-        if let Some(code) = self.backend.exec_refusal(request.pid, &request.program) {
-            return Err(RpcError::new(
-                RpcErrorCode::PlacementRefused.code(),
-                format!("{code}: {}", exec_refusal_detail(code)),
-            ));
-        }
         let adapter = adapter_id_for(&request.agent);
         let now = chrono::Utc::now().timestamp();
-        let config =
-            load_config(&self.paths.config, Some(&request.worktree)).map_err(public_error)?;
         if config.slice != self.startup_slice && !self.slice_drift_logged {
             eprintln!(
                 "vivarium: global slice changed to {} while daemon runs with {}; restart the daemon to apply",
@@ -1016,29 +1099,11 @@ impl<B: Backend> Engine<B> {
             );
             self.slice_drift_logged = true;
         }
-        let reserve = config
-            .agents
-            .get(&request.agent)
-            .and_then(|provider| provider.memory_reserve_mb)
-            .map(|mb| mb * MIB)
-            .unwrap_or_else(|| config.admission.estimate_bytes(None));
-        let reserve = config.admission.floor_bytes(reserve).max(MIB);
-        let sample = self.sample_admission_memory();
-        let memory = self.admission.check_memory(&sample, Some(reserve));
-        if memory.exceeds_capacity(reserve) {
-            return Err(RpcError::new(
-                RpcErrorCode::Capacity.code(),
-                format!("capacity: {}", memory.capacity_diagnostic()),
-            ));
-        }
-        // Identity evidence BEFORE creating anything (M-3: no
-        // post-claim early-return leaks).
-        let evidence = vivarium_sys::procfs::evidence(request.pid)
-            .ok()
-            .flatten()
-            .filter(|evidence| evidence.process.pid == request.pid)
-            .ok_or_else(|| RpcError::domain("caller process vanished before exec"))?;
-        let boot_id = vivarium_sys::ownership::boot_id().map_err(|err| public_error(err.into()))?;
+        sample.memory_psi = if self.admission.uses_memory_psi() {
+            self.psi(vivarium_core::PsiResource::Memory)
+        } else {
+            vivarium_core::Metric::Unavailable
+        };
         let presented = request
             .lease_token
             .clone()
@@ -1051,7 +1116,7 @@ impl<B: Backend> Engine<B> {
         // B3: dedup by workload identity before creating anything.
         if let Some(fields) = self
             .store
-            .in_place_by_identity(request.pid, evidence.process.start_ticks, &boot_id)
+            .in_place_by_identity(request.pid, evidence_ticks, &boot_id)
             .map_err(public_error)?
         {
             let reservation_id = format!("exec-{}", fields.agent.0);
@@ -1145,7 +1210,7 @@ impl<B: Backend> Engine<B> {
                     &owner_nonce,
                     &boot_id,
                     request.pid,
-                    evidence.process.start_ticks,
+                    evidence_ticks,
                     &cgroup,
                 ) {
                     if let Err(fail_err) = self.store.fail_reservation(

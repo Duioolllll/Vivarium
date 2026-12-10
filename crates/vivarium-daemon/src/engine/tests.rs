@@ -5572,3 +5572,37 @@ fn exec_pid_reuse_is_not_ours() {
     sleeper.kill().unwrap();
     let _ = sleeper.wait();
 }
+
+#[test]
+fn scheduler_panic_is_detected_as_fatal() {
+    // B6 regression: the guard reports a panicking scheduler body
+    // (serve() then exits) and a clean body as non-fatal.
+    assert!(super::scheduler_panicked(|| panic!("boom")));
+    assert!(!super::scheduler_panicked(|| {}));
+}
+
+#[test]
+fn exec_prepare_via_lifecycle_lane_claims() {
+    // B5: the scheduler dispatch path (Lifecycle worker prepares,
+    // scheduler finishes) claims exactly like the direct handle path.
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let reply = request(
+        &mut engine,
+        "exec.prepare",
+        exec_params(dir.path(), sleeper.id(), "exec-lane-key", None),
+    )
+    .unwrap();
+    let Reply::Value(prepared) = reply else {
+        panic!("claimed value");
+    };
+    assert_eq!(prepared["state"], json!("claimed"), "{prepared}");
+    assert_eq!(engine.store.reservations().unwrap().len(), 1);
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}

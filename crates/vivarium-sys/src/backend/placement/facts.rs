@@ -19,7 +19,6 @@ use super::{AncestorFacts, ProbeFacts};
 /// stall a launch on a hung user manager).
 pub const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(5);
 
-
 /// systemd unit delegation facts for one unit (`Delegate`,
 /// `DelegateControllers`, `OOMPolicy`).
 #[derive(Debug, Clone, PartialEq, Default)]

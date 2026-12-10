@@ -15,21 +15,20 @@ pub mod adapter;
 #[cfg(feature = "fake-backend")]
 pub mod fake;
 
-pub mod placement;
 mod linux_launch;
 mod linux_placement;
 mod linux_processes;
 mod linux_resources;
 mod linux_terminal;
+pub mod placement;
 mod types;
 
 use linux_processes::identity_of;
 use linux_resources::{apply_limits_pinned, domain_abs, is_placement_changed, pinned_domain};
 #[cfg(test)]
 use linux_resources::{
-    create_domain_at, freeze_pinned, kill_tree_pinned,
-    pressure_sample_at, read_core_limits, reclaim_pinned, remove_domain_pinned,
-    rollback_created_dir,
+    create_domain_at, freeze_pinned, kill_tree_pinned, pressure_sample_at, read_core_limits,
+    reclaim_pinned, remove_domain_pinned, rollback_created_dir,
 };
 
 pub use types::{
@@ -40,7 +39,6 @@ pub use types::{
     PressureKind, ProcessCatalog, ProcessIdentity, ProcessSignal, ResourceDomainBackend,
     SpawnRequest, TerminalBackend, TerminalSessionId,
 };
-
 
 #[cfg(test)]
 use vivarium_core::{Metric, PlatformError};
@@ -60,15 +58,10 @@ use vivarium_core::AgentId;
 
 use crate::platform::LinuxBackend;
 
-
 // ---------------------------------------------------------------------------
 // Linux implementation: trait-level delegation to the existing modules.
 // The v0.1 agent/record control paths (launch_agent, terminate, ...)
 // stay on LinuxPlatform itself and are reached by the core adapter.
-
-
-
-
 
 #[cfg(test)]
 mod contract_tests {
@@ -589,7 +582,10 @@ mod contract_tests {
         let mut req = spawn_request(LaunchKind::Terminal);
         req.env = vec![("VVTEST_X".to_owned(), "1".to_owned())];
         let err = fake.launch().spawn(&req).unwrap_err();
-        assert!(err.to_string().contains("env"), "spawn env must refuse: {err}");
+        assert!(
+            err.to_string().contains("env"),
+            "spawn env must refuse: {err}"
+        );
         let err = fake
             .launch()
             .exec_in_place(&spawn_request(LaunchKind::DaemonSpawn))
@@ -652,7 +648,10 @@ mod contract_tests {
             memory_max_bytes: Some(1024 * 1024),
             ..DomainLimits::default()
         };
-        let err = backend.resources().apply_limits(&root, &limits).unwrap_err();
+        let err = backend
+            .resources()
+            .apply_limits(&root, &limits)
+            .unwrap_err();
         assert!(
             err.to_string().contains("outside control boundary"),
             "apply_limits(/) must refuse by boundary, got: {err}"
@@ -824,7 +823,11 @@ mod contract_tests {
             let abs = fake_domain(dir.path());
             let pinned = pinned_domain(&abs).unwrap();
             replace_domain(&abs);
-            assert_placement_changed(&remove_domain_pinned(&pinned, &abs, &dir.path().join(cgroup::VIVARIUM_SLICE)));
+            assert_placement_changed(&remove_domain_pinned(
+                &pinned,
+                &abs,
+                &dir.path().join(cgroup::VIVARIUM_SLICE),
+            ));
             assert!(abs.is_dir(), "replacement directory must survive");
         }
 
@@ -892,8 +895,14 @@ mod contract_tests {
             let err = rollback_created_dir(&path, other("original failure"));
             let text = err.to_string();
             assert!(text.contains("original failure"), "{text}");
-            assert!(text.contains("rollback"), "rollback failure must be reported: {text}");
-            assert!(path.is_dir(), "failed rollback leaves the dir for diagnosis");
+            assert!(
+                text.contains("rollback"),
+                "rollback failure must be reported: {text}"
+            );
+            assert!(
+                path.is_dir(),
+                "failed rollback leaves the dir for diagnosis"
+            );
             // Successful rollback returns the original error unchanged.
             let empty = dir.path().join("empty");
             fs::create_dir(&empty).unwrap();

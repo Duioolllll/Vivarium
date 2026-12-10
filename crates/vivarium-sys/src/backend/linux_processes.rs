@@ -7,7 +7,7 @@ use vivarium_core::PlatformError;
 
 use crate::{cgroup, other, ownership, procfs};
 
-use super::{DomainId, LinuxBackend, ProcessCatalog, ProcessIdentity, ProcessSignal, domain_abs};
+use super::{domain_abs, DomainId, LinuxBackend, ProcessCatalog, ProcessIdentity, ProcessSignal};
 
 pub(super) fn identity_of(pid: u32) -> Result<Option<ProcessIdentity>, PlatformError> {
     let Some(evidence) = procfs::evidence(pid)? else {
@@ -40,7 +40,6 @@ pub(super) fn signal_of(sig: ProcessSignal) -> i32 {
         ProcessSignal::Cont => libc::SIGCONT,
     }
 }
-
 
 impl ProcessCatalog for LinuxBackend {
     fn boot_id(&self) -> Result<String, PlatformError> {
@@ -102,4 +101,3 @@ impl ProcessCatalog for LinuxBackend {
         crate::ownership::signal(&evidence, signal_of(sig))
     }
 }
-

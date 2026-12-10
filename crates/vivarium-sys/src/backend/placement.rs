@@ -39,23 +39,22 @@ use super::{Diagnostic, DomainId, PlacementKind, PlacementPlan};
 #[cfg(test)]
 use std::collections::BTreeMap;
 #[cfg(test)]
-use vivarium_core::runtime_model::LimitReading;
-#[cfg(test)]
 use std::fs;
 #[cfg(test)]
 use std::process::Command;
 #[cfg(test)]
 use std::time::Duration;
-
+#[cfg(test)]
+use vivarium_core::runtime_model::LimitReading;
 
 mod evaluate;
 mod facts;
 
 pub use evaluate::{
-    AncestorFacts, ProbeEvaluation, ProbeFacts, Selection, evaluate_probe, select_placement,
+    evaluate_probe, select_placement, AncestorFacts, ProbeEvaluation, ProbeFacts, Selection,
 };
 pub use facts::{
-    ProbeSource, SYSTEMCTL_TIMEOUT, SystemdSource, UnitQuery, mountinfo_has_cgroup2, read_facts,
+    mountinfo_has_cgroup2, read_facts, ProbeSource, SystemdSource, UnitQuery, SYSTEMCTL_TIMEOUT,
 };
 
 use evaluate::build_plan;

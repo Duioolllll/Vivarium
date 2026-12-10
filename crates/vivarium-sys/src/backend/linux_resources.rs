@@ -134,7 +134,11 @@ pub(super) fn apply_limits_pinned(
     })
 }
 
-pub(super) fn reclaim_pinned(dir: &cgroup::Dir, abs: &Path, bytes: u64) -> Result<Metric<u64>, PlatformError> {
+pub(super) fn reclaim_pinned(
+    dir: &cgroup::Dir,
+    abs: &Path,
+    bytes: u64,
+) -> Result<Metric<u64>, PlatformError> {
     dir.verify_unchanged(abs)?;
     // §2.11: unsupported/unpermitted reclaim is an explicit Unavailable
     // metric, distinct from a successful Value(0). An inode change above
@@ -146,12 +150,19 @@ pub(super) fn reclaim_pinned(dir: &cgroup::Dir, abs: &Path, bytes: u64) -> Resul
     })
 }
 
-pub(super) fn freeze_pinned(dir: &cgroup::Dir, abs: &Path, frozen: bool) -> Result<(), PlatformError> {
+pub(super) fn freeze_pinned(
+    dir: &cgroup::Dir,
+    abs: &Path,
+    frozen: bool,
+) -> Result<(), PlatformError> {
     dir.verify_unchanged(abs)?;
     cgroup::freeze(&dir.path(), frozen)
 }
 
-pub(super) fn kill_tree_pinned(dir: &cgroup::Dir, abs: &Path) -> Result<KillOutcome, PlatformError> {
+pub(super) fn kill_tree_pinned(
+    dir: &cgroup::Dir,
+    abs: &Path,
+) -> Result<KillOutcome, PlatformError> {
     dir.verify_unchanged(abs)?;
     cgroup::write(&dir.path().join("cgroup.kill"), "1", false)?;
     let descendants_left = cgroup::members(&dir.path()).map_or(0, |members| members.len());
@@ -201,10 +212,12 @@ pub(super) fn control_boundary_abs(backend: &LinuxBackend) -> Option<PathBuf> {
         .map(|group| group.join(backend.slice_name()))
 }
 
-pub(super) fn ensure_within_boundary(backend: &LinuxBackend, abs: &Path) -> Result<(), PlatformError> {
-    let boundary = control_boundary_abs(backend).ok_or_else(|| {
-        unavailable("no control boundary (systemd user manager unavailable)")
-    })?;
+pub(super) fn ensure_within_boundary(
+    backend: &LinuxBackend,
+    abs: &Path,
+) -> Result<(), PlatformError> {
+    let boundary = control_boundary_abs(backend)
+        .ok_or_else(|| unavailable("no control boundary (systemd user manager unavailable)"))?;
     if abs.starts_with(&boundary) {
         Ok(())
     } else {
@@ -280,17 +293,13 @@ pub(super) fn pressure_sample_at(abs: &Path, domain: &DomainId) -> DomainPressur
         },
     };
     let effective_limit = match (read("memory.max"), read("memory.high")) {
-        (Some(max), Some(high)) => {
-            match (limit_read(&max), limit_read(&high)) {
-                (LimitRead::Unavailable, _) | (_, LimitRead::Unavailable) => {
-                    Metric::Unavailable
-                }
-                (LimitRead::Unlimited, LimitRead::Unlimited) => Metric::Value(u64::MAX),
-                (LimitRead::Finite(a), LimitRead::Unlimited) => Metric::Value(a),
-                (LimitRead::Unlimited, LimitRead::Finite(b)) => Metric::Value(b),
-                (LimitRead::Finite(a), LimitRead::Finite(b)) => Metric::Value(a.min(b)),
-            }
-        }
+        (Some(max), Some(high)) => match (limit_read(&max), limit_read(&high)) {
+            (LimitRead::Unavailable, _) | (_, LimitRead::Unavailable) => Metric::Unavailable,
+            (LimitRead::Unlimited, LimitRead::Unlimited) => Metric::Value(u64::MAX),
+            (LimitRead::Finite(a), LimitRead::Unlimited) => Metric::Value(a),
+            (LimitRead::Unlimited, LimitRead::Finite(b)) => Metric::Value(b),
+            (LimitRead::Finite(a), LimitRead::Finite(b)) => Metric::Value(a.min(b)),
+        },
         _ => Metric::Unavailable,
     };
     DomainPressureSample {
@@ -308,7 +317,6 @@ pub(super) fn pressure_sample_at(abs: &Path, domain: &DomainId) -> DomainPressur
         ),
     }
 }
-
 
 impl ResourceDomainBackend for LinuxBackend {
     fn capabilities(&self) -> BackendCapabilities {
@@ -369,9 +377,7 @@ impl ResourceDomainBackend for LinuxBackend {
         // Honour the requested scope (trait contract): a non-empty list
         // returns only those domains (the synthetic host snapshot only
         // when "/" was requested); empty keeps the legacy full walk.
-        let scoped = |domain: &DomainId| {
-            domains.is_empty() || domains.iter().any(|d| d == domain)
-        };
+        let scoped = |domain: &DomainId| domains.is_empty() || domains.iter().any(|d| d == domain);
         let mut snapshots: Vec<AdmissionDomainSnapshot> = cgroup::admission_memory_limits(
             self.manager_group_path().as_deref(),
             self.slice_name(),
@@ -445,9 +451,8 @@ impl ResourceDomainBackend for LinuxBackend {
 
     fn remove_domain(&self, domain: &DomainId) -> Result<(), PlatformError> {
         let abs = domain_abs(domain)?;
-        let boundary = control_boundary_abs(self).ok_or_else(|| {
-            unavailable("no control boundary (systemd user manager unavailable)")
-        })?;
+        let boundary = control_boundary_abs(self)
+            .ok_or_else(|| unavailable("no control boundary (systemd user manager unavailable)"))?;
         let dir = pinned_domain(&abs)?;
         remove_domain_pinned(&dir, &abs, &boundary)
     }
@@ -459,4 +464,3 @@ impl ResourceDomainBackend for LinuxBackend {
             .map(DomainId))
     }
 }
-

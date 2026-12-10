@@ -10,9 +10,9 @@ use vivarium_core::{Limits, Metric, PlatformError};
 use crate::{io_error, other, unavailable};
 
 use super::{
-    DomainId, LaunchBackend, LaunchKind, LaunchedWorkload, LinuxBackend, PlacementProber,
-    PlatformBackend, ProcessCatalog, ResourceDomainBackend, SpawnRequest, TerminalBackend,
-    domain_abs, identity_of, pinned_domain,
+    domain_abs, identity_of, pinned_domain, DomainId, LaunchBackend, LaunchKind, LaunchedWorkload,
+    LinuxBackend, PlacementProber, PlatformBackend, ProcessCatalog, ResourceDomainBackend,
+    SpawnRequest, TerminalBackend,
 };
 
 impl LaunchBackend for LinuxBackend {
@@ -41,9 +41,7 @@ impl LaunchBackend for LinuxBackend {
             }
             LaunchKind::DaemonSpawn => {
                 if !req.owner_nonce_hex.is_empty() {
-                    return Err(unavailable(
-                        "daemon spawn does not accept an owner nonce",
-                    ));
+                    return Err(unavailable("daemon spawn does not accept an owner nonce"));
                 }
                 if req.command.first().is_some_and(String::is_empty) || req.command.is_empty() {
                     return Err(other("empty workload command"));

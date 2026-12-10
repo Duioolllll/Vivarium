@@ -2,9 +2,9 @@
 
 use super::placement;
 use super::{
-    Diagnostic, DomainLimits, LinuxBackend, PlacementContext, PlacementKind, PlacementPlan,
-    PlacementProber, PreparedPlacement, apply_limits_pinned, domain_abs, is_placement_changed,
-    pinned_domain,
+    apply_limits_pinned, domain_abs, is_placement_changed, pinned_domain, Diagnostic, DomainLimits,
+    LinuxBackend, PlacementContext, PlacementKind, PlacementPlan, PlacementProber,
+    PreparedPlacement,
 };
 
 impl PlacementProber for LinuxBackend {

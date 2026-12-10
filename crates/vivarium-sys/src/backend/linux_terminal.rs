@@ -7,8 +7,8 @@ use crate::tmux;
 use crate::unavailable;
 
 use super::{
-    CreateTerminalRequest, LinuxBackend, ProcessIdentity, TerminalBackend, TerminalSessionId,
-    identity_of,
+    identity_of, CreateTerminalRequest, LinuxBackend, ProcessIdentity, TerminalBackend,
+    TerminalSessionId,
 };
 
 impl TerminalBackend for LinuxBackend {

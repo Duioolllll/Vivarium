@@ -74,14 +74,8 @@ pub(crate) fn probe_version_with(
     timeout: Duration,
     parse: fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let mut child = Command::new(exe)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
     let deadline = Instant::now() + timeout;
+    let mut child = spawn_version(exe, deadline)?;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -106,6 +100,36 @@ pub(crate) fn probe_version_with(
         .read_to_string(&mut text)
         .ok()?;
     parse(&text)
+}
+
+/// `ETXTBSY` (26 on Linux and the BSDs). `io::ErrorKind::ExecutableFileBusy`
+/// needs Rust 1.83, above this crate's MSRV.
+const ETXTBSY: i32 = 26;
+
+/// Spawn `<exe> --version`. `exec` of a just-written file fails with
+/// ETXTBSY while any process still holds a write descriptor to it — for
+/// example a child another thread forked while the writer's descriptor
+/// was open, in the window before that child's own `exec`. That error is
+/// transient, so it is retried until `deadline`; any other spawn error
+/// is final.
+fn spawn_version(exe: &Path, deadline: Instant) -> Option<std::process::Child> {
+    loop {
+        match Command::new(exe)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => return Some(child),
+            Err(error)
+                if error.raw_os_error() == Some(ETXTBSY) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Extract a dotted version (`0.172.0`, `2.3.2`) from CLI banner text such
@@ -173,6 +197,31 @@ mod tests {
         fs::write(&path, body).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    #[test]
+    fn version_probe_retries_a_busy_executable() {
+        // A write descriptor still open on the script makes `exec` fail
+        // with ETXTBSY (as when a concurrently forked child inherited the
+        // writer's descriptor). The probe must retry that transient error
+        // within its deadline instead of reporting no version.
+        let dir = tempdir("busy");
+        let exe = script(&dir, "busy-cli", "#!/bin/sh\necho 'busy-cli 1.2.3'\n");
+        let writer = fs::OpenOptions::new().write(true).open(&exe).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(writer);
+        });
+        let version = probe_version(&exe, Duration::from_secs(5));
+        release.join().unwrap();
+        assert_eq!(version.as_deref(), Some("1.2.3"));
+        // A busy file that never becomes free is still bounded.
+        let writer = fs::OpenOptions::new().write(true).open(&exe).unwrap();
+        let started = Instant::now();
+        assert_eq!(probe_version(&exe, Duration::from_millis(100)), None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

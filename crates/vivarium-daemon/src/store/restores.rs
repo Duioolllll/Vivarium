@@ -6,7 +6,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{params, OptionalExtension};
 use vivarium_core::AgentId;
 use vivarium_sys::worktree::{RestoreOutcome, RestorePlan, RestoreUpdate};
 

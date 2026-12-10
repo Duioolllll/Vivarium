@@ -4,18 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use vivarium_core::admission::Reason;
 use vivarium_core::config::{AgentConfig, ResourceSources};
 use vivarium_core::history::{BinaryIdentity, SampleOutcome};
-use vivarium_core::{
-    AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, Priority,
-};
+use vivarium_core::{AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, Priority};
 
 use crate::providers::PendingRestart;
 
-use super::{FinishedSample, RESTORE_RECEIPTS, Store, Throttle};
+use super::{FinishedSample, Store, Throttle, RESTORE_RECEIPTS};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Agent {
@@ -107,7 +105,6 @@ pub(crate) struct AgentLaunch {
     pub start_events: Option<MemoryEvents>,
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StopIntent {
     pub state: AgentState,
@@ -174,8 +171,6 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-
-
 
     fn write_launch(
         db: &Connection,
@@ -251,7 +246,6 @@ impl Store {
         })
         .collect()
     }
-
 
     pub fn save(&mut self, agent: &Agent, event: Option<&Event>) -> Result<()> {
         self.save_with_history(agent, event, None).map(|_| ())

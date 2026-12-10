@@ -2,16 +2,16 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 #[cfg(test)]
 use vivarium_core::config::ResourceSources;
 #[cfg(test)]
 use vivarium_core::history::{BinaryIdentity, SampleOutcome};
 #[cfg(test)]
-use vivarium_core::runtime_model::{ReservationEvent, ReservationState, reservation_transition};
+use vivarium_core::runtime_model::{reservation_transition, ReservationEvent, ReservationState};
+use vivarium_core::{AgentId, Event, PlatformError};
 #[cfg(test)]
 use vivarium_core::{AgentState, OwnershipRecord, Priority};
-use vivarium_core::{AgentId, Event, PlatformError};
 #[cfg(test)]
 use vivarium_providers::{RestartKind, ResumeUnsupported};
 use vivarium_sys::worktree::CheckpointRegistration;
@@ -24,9 +24,6 @@ use crate::providers::WorkFileStatus;
 use vivarium_core::config::CapacityLostPolicy;
 const RESTORE_RECEIPTS: usize = 1024;
 
-
-
-
 pub(crate) struct Store(Connection);
 
 mod agents;
@@ -38,9 +35,9 @@ mod restores;
 mod samples;
 mod schema;
 
-pub(crate) use agents::{Agent, StopIntent};
 #[cfg(test)]
 pub(crate) use agents::AgentLaunch;
+pub(crate) use agents::{Agent, StopIntent};
 pub(crate) use builds::Build;
 
 pub(crate) use samples::{FinishedSample, Sample, Throttle, UsageSource};
@@ -48,14 +45,13 @@ pub(crate) use samples::{FinishedSample, Sample, Throttle, UsageSource};
 pub(crate) use ownership::OwnershipFields;
 
 pub(crate) use reservations::{
-    MAX_IDEMPOTENCY_KEY_LEN, MAX_LEASE_TOKEN_LEN, MIN_LEASE_TOKEN_LEN, NewReservation,
-    ReservationError, ReservationRecord, RESERVATION_TTL_DEFAULT_S, hash_lease_token,
+    hash_lease_token, NewReservation, ReservationError, ReservationRecord, MAX_IDEMPOTENCY_KEY_LEN,
+    MAX_LEASE_TOKEN_LEN, MIN_LEASE_TOKEN_LEN, RESERVATION_TTL_DEFAULT_S,
 };
 #[cfg(test)]
 pub(crate) use reservations::{
-    IDEMPOTENCY_RETENTION_S, RESERVATION_TTL_MAX_S, reservation_params_hash, sha256_hex,
+    reservation_params_hash, sha256_hex, IDEMPOTENCY_RETENTION_S, RESERVATION_TTL_MAX_S,
 };
-
 
 pub(crate) struct CheckpointRow<'a> {
     store: &'a Store,
@@ -136,9 +132,6 @@ impl CheckpointRegistration for CheckpointRow<'_> {
 }
 
 impl Store {
-
-
-
     pub fn event(&self, event: &Event) -> Result<i64> {
         self.0.execute(
             "INSERT INTO events (json) VALUES (?1)",
@@ -154,7 +147,6 @@ impl Store {
         )?;
         Ok(())
     }
-
 
     fn insert_event(tx: &Transaction<'_>, event: &Event) -> Result<()> {
         tx.execute(
@@ -176,11 +168,7 @@ impl Store {
         })
         .collect()
     }
-
-
 }
-
-
 
 #[cfg(test)]
 mod tests {

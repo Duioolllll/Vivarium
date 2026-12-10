@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 
-use super::{Store, hash_lease_token};
+use super::{hash_lease_token, Store};
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {

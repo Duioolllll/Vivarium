@@ -1,7 +1,7 @@
 //! History samples, estimates inputs, finished-sample retry.
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use vivarium_core::history::{BinaryIdentity, BoundSample, SampleOutcome};
 
@@ -129,7 +129,6 @@ impl Store {
         )?;
         Ok(())
     }
-
 
     pub fn sample(&self, signature: &str, sample: &Sample) -> Result<()> {
         Self::insert_sample(&self.0, signature, sample)

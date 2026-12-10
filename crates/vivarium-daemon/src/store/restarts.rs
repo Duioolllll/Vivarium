@@ -1,11 +1,11 @@
 //! Provider session ids + restart decisions (W-4).
 
 use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{params, OptionalExtension};
 use vivarium_core::AgentId;
 use vivarium_providers::{RestartKind, ResumeUnsupported};
 
-use crate::providers::{WorkFileStatus, restart_kind_from_name, restart_kind_name};
+use crate::providers::{restart_kind_from_name, restart_kind_name, WorkFileStatus};
 
 use super::Store;
 
@@ -19,7 +19,6 @@ pub(crate) struct RestartRecord {
     pub work_file_status: WorkFileStatus,
     pub resumed_session_id: Option<String>,
 }
-
 
 impl Store {
     /// Record the provider session id for one launch (`seq` is the

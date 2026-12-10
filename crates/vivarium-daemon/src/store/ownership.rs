@@ -1,7 +1,7 @@
 //! Ownership-proof rows (Terminal/InPlace/Supervised legs, spawn exits).
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use vivarium_core::runtime_model::{Launch, Placement};
 use vivarium_core::{AgentId, OwnershipRecord};

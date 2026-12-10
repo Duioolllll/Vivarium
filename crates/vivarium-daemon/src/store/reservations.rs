@@ -1,10 +1,10 @@
 //! Reservation machine persistence, TTL, and idempotency keys.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use vivarium_core::config::CapacityLostPolicy;
 use vivarium_core::runtime_model::{
-    InvalidTransition, ReservationEvent, ReservationState, reservation_transition,
+    reservation_transition, InvalidTransition, ReservationEvent, ReservationState,
 };
 
 use super::Store;
@@ -42,7 +42,6 @@ pub(crate) struct ReservationRecord {
     pub updated_at: i64,
     pub diagnostic: Option<String>,
 }
-
 
 /// Creation parameters for [`Store::create_reservation`]. `id: None`
 /// generates a random id; `ttl_s: None` uses the 60 s default.
@@ -122,7 +121,9 @@ impl From<serde_json::Error> for ReservationError {
 
 /// Parse a persisted snake_case state. Unknown values are a diagnostic,
 /// not a panic (the frozen enum has `as_str` but no inverse).
-pub(super) fn reservation_state_from_name(name: &str) -> Result<ReservationState, ReservationError> {
+pub(super) fn reservation_state_from_name(
+    name: &str,
+) -> Result<ReservationState, ReservationError> {
     ReservationState::ALL
         .iter()
         .find(|state| state.as_str() == name)
@@ -244,7 +245,9 @@ pub(super) type ReservationRow = (
 );
 
 impl Store {
-    pub(super) fn reservation_from_row(row: ReservationRow) -> Result<ReservationRecord, ReservationError> {
+    pub(super) fn reservation_from_row(
+        row: ReservationRow,
+    ) -> Result<ReservationRecord, ReservationError> {
         let (
             id,
             generation,

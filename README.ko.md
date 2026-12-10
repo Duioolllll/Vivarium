@@ -5,7 +5,7 @@
 
 
 
-<p align="center"><b>한 컴퓨터에서 AI 코딩 에이전트를 더 많이 실행하고, 멈춤 없이 사용합니다.</b></p>
+<p align="center"><b>한 컴퓨터에서 AI 코딩 에이전트를 더 많이 실행하고, 메모리 허용과 깨끗한 중지를 함께 사용합니다.</b></p>
 
 <p align="center">
   <a href="#quick-start">빠른 시작</a> ·
@@ -39,11 +39,11 @@ vivarium top                           # who is running, how much they use, why 
 ## Vivarium을 사용하는 이유
 
 - **에이전트 변경 없음.** MCP 서버도, 프롬프트 지침도, 기억해야 할 래퍼 스크립트도 없습니다. Vivarium이 에이전트를 실행하고 프로세스 트리 전체를 제어합니다.
-- **데스크톱을 계속 사용할 수 있습니다.** 새 에이전트와 무거운 빌드는 몰려들지 않고 메모리를 기다립니다. 상호작용 세션이 항상 먼저입니다.
-- **메모리를 사용하는 모든 것을 계산합니다.** 에이전트, 빌드(빌드가 남긴 프로세스 포함), 에이전트가 시작한 Docker 컨테이너가 모두 같은 메모리 예산에 들어가므로 이중으로 계산되거나 잊히는 것이 없습니다.
-- **중지해야 할 때 잃는 것이 없습니다.** 에이전트가 메모리 때문에 중지되기 전에 worktree를 스냅샷합니다. 큐로 돌아가 공간이 생기면 다시 시작합니다.
+- **데스크톱이 계속 응답합니다.** 새 에이전트와 무거운 빌드는 몰려들지 않고 허용(admission)을 기다립니다. 상호작용 세션이 먼저입니다. 허용은 호스트 메모리 압박을 줄이지만 메모리 부족이 절대 일어나지 않음을 보장하지는 않습니다.
+- **하나의 메모리 예산.** 에이전트, 빌드(빌드가 남긴 프로세스 포함), 에이전트가 시작한 Docker 컨테이너가 모두 같은 허용 예산에 계산됩니다. 예약은 사용하지 않은 부분만 계산하므로 이미 사용 중인 메모리가 이중으로 계산되지 않습니다. 측정할 수 없는 사용량은 0으로 계산합니다.
+- **퇴거 전에 작업을 스냅샷합니다.** 에이전트가 메모리 때문에 중지되기 전에 worktree를 커밋 객체 스냅샷으로 저장합니다(추적 중인 파일과 목록에 올린 추적되지 않은 파일; 모델 대화 상태는 복원되지 않습니다). 큐로 돌아가 공간이 생기면 다시 시작합니다.
 - **시작한 것만 건드립니다.** 프로세스는 세 가지 독립 기록이 모두 Vivarium 소속이라고 일치할 때만 제어합니다. 그 외의 것은 건드리지 않습니다.
-- **깨끗한 중지.** 에이전트를 중지해도 분리되려 했던 프로세스를 포함해 남은 프로세스가 없습니다.
+- **위임 경로에서의 깨끗한 중지.** 에이전트를 중지하면 cgroup 트리 전체가 종료됩니다. 내장 CLI 8종을 대기 상태에서, 그리고 `exec`/DaemonSpawn 워크로드에서 검증했습니다. 프로세스 그룹 대체 경로에서는 그룹을 바꾸는 프로세스가 벗어날 수 있습니다(알려진 제한 사항 참조).
 
 <a id="quick-start"></a>
 
@@ -87,7 +87,7 @@ daemon socket           available
 
 cgroup 위임이 없으면 Vivarium은 프로세스 그룹으로 대체하고 이 위치에 해당 사실을 알려 줍니다. 측정할 수 없는 값은 0으로 표시하지 않고 사용할 수 없음으로 표시합니다.
 
-**또는 설치 마법사로 진행합니다.** `vivarium init`은 다섯 단계 터미널 UI를 엽니다. 이 컴퓨터와 `PATH`에 있는 에이전트 CLI(Codex, OpenCode, Claude Code, Gemini CLI)를 탐지하고, 리소스 정책(`conservative`, `balanced` 또는 `performance`)을 제안하고, 각 에이전트의 설정을 조정할 수 있게 하고, 아무것도 쓰기 전에 설정을 보여 줍니다. `--start-daemon`을 추가하면 systemd 사용자 서비스도 설치하고 시작합니다. 스크립트에서는 `vivarium init --non-interactive --policy balanced --yes`를 사용합니다. `--dry-run`은 제안된 설정을 저장하지 않고 출력합니다.
+**또는 설치 마법사로 진행합니다.** `vivarium init`은 다섯 단계 터미널 UI를 엽니다. 이 컴퓨터와 `PATH`에 있는 에이전트 CLI(Codex, OpenCode, Claude Code, Gemini CLI, Copilot, Qwen Code, Cursor, Aider)를 탐지하고, 리소스 정책(`conservative`, `balanced` 또는 `performance`)을 제안하고, 각 에이전트의 설정을 조정할 수 있게 하고, 아무것도 쓰기 전에 설정을 보여 줍니다. `--start-daemon`을 추가하면 systemd 사용자 서비스도 설치하고 시작합니다. 스크립트에서는 `vivarium init --non-interactive --policy balanced --yes`를 사용합니다. `--dry-run`은 제안된 설정을 저장하지 않고 출력합니다.
 
 **3. 로그인 시 데몬 시작**
 
@@ -135,7 +135,7 @@ $$
 A-H-\sum_{i=1}^{n}\max(0,R_i-U_i)\geq R_{\mathrm{new}}
 $$
 
-$`A`$와 $`H`$는 항상 같은 도메인에서 가져옵니다. Vivarium은 모든 도메인 $`d \in D`$를 평가합니다. 호스트와 유한한 `memory.max` 또는 `memory.high`를 가진 `vivarium.slice` 및 그 조상들이 해당합니다. 가장 엄격한 도메인이 유효 예산을 결정합니다:
+$`A`$와 $`H`$는 항상 같은 도메인에서 가져옵니다. Vivarium은 모든 도메인 $`d \in D`$를 평가합니다. 호스트와 유한한 `memory.max` 또는 `memory.high`를 가진 설정된 slice(기본값 `vivarium.slice`; 전역 설정의 `slice = "…"`로만 변경 가능) 및 그 조상들이 해당합니다. 가장 엄격한 도메인이 유효 예산을 결정합니다:
 
 $$
 B_{\mathrm{eff}}=\min_{d\in D}(A_d-H_d)
@@ -156,13 +156,13 @@ $$
 | $`U_i`$ | 예약 $`i`$가 이미 사용 중인 메모리 | 시작 중인 에이전트는 0, 위임된 에이전트와 빌드는 `memory.current`, 컨테이너는 `docker stats`입니다. 없는 사용량은 0으로 계산합니다. |
 | $`R_{\mathrm{new}}`$ | 새 에이전트 또는 빌드를 위한 예약 | 기본값으로 과거 실행의 p90 또는 기록이 없을 때 1.5GB입니다. 선택적 추정 설정은 분위수를 선택하고, 이를 `estimate_gamma`로 곱하고, 하한 `estimate_min_mb`를 적용합니다. 기록이 비어 있을 때는 설정된 대체값이 분위수를 대신합니다. |
 
-각 예약의 사용되지 않은 부분만 계산하면 워크로드가 이미 보유한 메모리를 이중으로 계산하지 않습니다. 결정은 한 번에 하나씩 이루어지고, 허용된 에이전트는 즉시 예약되므로 요청이 몰려도 한꺼번에 모두 통과할 수 없습니다. 나머지는 모두 큐에서 대기하며, 상호작용 세션이 백그라운드보다 먼저입니다. cgroup 파일을 읽을 수 없으면 호스트 도메인만 사용합니다. `vivarium doctor`와 허용 이벤트는 어떤 도메인이 예산을 구속했는지 보고합니다. 다른 작업이 전혀 실행 중이 아니더라도 수용되지 않는 예약, 즉 $`\min_{d\in D}(T_d-H_d)`$보다 큰 예약은 $`T_d`$가 도메인의 전체 용량일 때 무한히 대기하는 대신 에이전트를 실행할 때 거부됩니다.
+각 예약의 사용되지 않은 부분만 계산하면 워크로드가 이미 보유한 메모리를 이중으로 계산하지 않습니다. 결정은 한 번에 하나씩 이루어지고, 허용된 에이전트는 즉시 예약되므로 요청이 몰려도 한꺼번에 모두 통과할 수 없습니다. 나머지는 모두 큐에서 대기하며, 상호작용 세션이 백그라운드보다 먼저입니다. 필요한 도메인의 한도나 사용량을 읽을 수 없으면 호스트 수치만으로 허용하지 않고 대기합니다(fail-closed, 사유 `domain_metrics_unavailable`). 측정 실패만으로 실행 중인 작업은 중지하지 않습니다. `vivarium doctor`와 허용 이벤트는 어떤 도메인이 예산을 구속했는지 보고합니다. 다른 작업이 전혀 실행 중이 아니더라도 수용되지 않는 예약, 즉 $`\min_{d\in D}(T_d-H_d)`$보다 큰 예약은 $`T_d`$가 도메인의 전체 용량일 때 무한히 대기하는 대신 에이전트를 실행할 때 거부됩니다.
 
 동적 헤드룸과 추정 인플레이션은 기본적으로 꺼져 있습니다. 선택적 계수는 아직 워크로드로 검증되지 않았습니다. 헤드룸 설정은 데몬 전체에 적용되며 전역 설정에서 읽습니다.
 
 호스트가 구속 도메인일 때, OS가 4GB를 사용하는 16GB 컴퓨터는 헤드룸을 적용한 뒤 에이전트에 9.6GB를 남깁니다. 에이전트당 2.5GB이면 요청 여섯 개 중 세 개는 즉시 시작하고 세 개는 대기합니다.
 
-각 에이전트는 하드 메모리 제한(추정값의 2×)도 받으므로, 폭주하는 에이전트는 컴퓨터를 함께 다운시키는 대신 자체 제한에 부딪힙니다.
+각 에이전트는 하드 메모리 제한도 받습니다(기본값 추정값의 2×, `hard_limit_factor`). 따라서 폭주하는 에이전트는 먼저 자체 cgroup 제한에 부딪힙니다. 이는 에이전트를 제한할 뿐 호스트 OOM을 보장하지 않습니다.
 
 <a id="build-gate-heavy-commands-take-turns"></a>
 
@@ -231,7 +231,8 @@ Vivarium은 자체 데이터베이스 기록, tmux 세션 메타데이터, `/pro
 
 | 명령어 | 수행 작업 |
 |---|---|
-| `vivarium run <agent> [--prio interactive\|background]` | 현재 저장소에서 에이전트를 시작하거나 큐에 넣습니다 |
+| `vivarium run <agent> [--prio interactive\|background] [--memory-reserve <크기>] [--memory-max <크기>] [--cpu-max <코어\|%>] [--mode terminal\|stdio\|pty]` | 현재 저장소에서 에이전트를 시작하거나 큐에 넣습니다 |
+| `vivarium exec --agent <agent> --worktree <path> -- <cmd>` | 허용(admission) 하에 같은 PID로 실행합니다(tmux 없음) |
 | `vivarium ls` | 상태, 우선순위, 사유와 함께 에이전트 목록을 표시합니다 |
 | `vivarium top` | 실시간 보기: 상태, 메모리, CPU, 압박, 중지 사유 |
 | `vivarium attach <id>` | 에이전트의 터미널을 엽니다 |
@@ -271,12 +272,17 @@ Vivarium은 자체 데이터베이스 기록, tmux 세션 메타데이터, `/pro
 
 | 에이전트 | 상태 |
 |---|---|
-| Codex | 지원합니다. 상태는 worktree에만 설정된 `notify` 훅에서 가져옵니다. Codex 설정은 절대 수정하지 않습니다. |
-| OpenCode | 지원합니다. 설정에 `cmd = "opencode"`와 함께 `[agents.opencode]`를 추가합니다. |
-| Claude Code, Gemini CLI | 전체 리소스 제어로 실행합니다. `vivarium init`은 `PATH`에서 `claude` 또는 `gemini`를 찾으면 이들을 추가합니다. 상태 훅은 계획 중입니다. |
-| 기타 모든 터미널 CLI | `cmd = "..."`와 함께 `[agents.<name>]`를 추가합니다. |
+| Codex | 실제 CLI에서 L2 검증됨(0.172.0): headless 실행, 구조화 이벤트, 세션 ID, 재개 연속성, 취소, 종료 코드. 터미널 모드에서는 worktree에만 설정되는 `notify` 훅으로도 상태를 보고합니다. Codex 설정은 수정하지 않습니다. |
+| Claude Code | 실제 CLI에서 L2 검증됨(2.1.339): headless stream-json 파싱, 세션 ID, 재개 연속성, 취소, 종료 코드. |
+| Gemini CLI | 터미널 대기 상태에서 검증됨(트리 포함, 제한, 중지, 재시작). Headless는 차단됨: 검증 호스트에서 로그인되지 않음. |
+| OpenCode | 부분 검증: 터미널 대기는 검증됨. Headless 이벤트 파싱과 세션 ID 위치는 확인됐으나 검증 호스트에 연결된 provider가 없어 실제 턴은 미검증입니다. |
+| Copilot | 실제 CLI에서 L2 검증됨(배너 1.0.124/세션 1.0.123): headless 실행, 구조화 이벤트, 세션 ID, 재개 연속성, 취소, 종료 코드. |
+| Qwen Code | 터미널 대기 상태에서 검증됨. Headless 차단: 검증 호스트에 auth 타입이 설정되지 않음. |
+| Cursor | 터미널 대기 상태에서 검증됨. Headless 차단: 검증 호스트에서 로그인되지 않음. |
+| Aider | 터미널 대기 상태에서 검증됨. Headless 차단: 검증 호스트에 API 키 없음. Aider에는 upstream에 구조화 출력과 세션 ID가 없습니다. |
+| 기타 모든 터미널 CLI | `cmd = "..."`와 함께 `[agents.<name>]`를 추가합니다(generic 어댑터: L1 리소스 제어만). |
 
-모든 에이전트는 동일한 허용, 빌드 게이트, 압박 처리, 스냅샷, 깨끗한 중지를 적용받습니다. Codex는 `notify` 훅을 통해서도 상태를 보고합니다. 모든 에이전트에 대해 Vivarium은 tmux 창을 읽습니다. 인식된 승인 프롬프트는 `WaitingInput`으로 표시되고, 한동안 활동이 없으면 `Idle`로 표시됩니다. 어떤 에이전트든 자체 훅으로 `vivarium event`를 사용해 상태를 보고할 수 있습니다.
+모든 에이전트는 동일한 허용, 빌드 게이트, 압박 처리, 스냅샷, 깨끗한 중지를 적용받습니다. 모든 에이전트에 대해 Vivarium은 tmux 창을 읽습니다. 인식된 승인 프롬프트는 `WaitingInput`으로 표시되고, 한동안 활동이 없으면 `Idle`로 표시됩니다. 어떤 에이전트든 자체 훅으로 `vivarium event`를 사용해 상태를 보고할 수 있습니다.
 
 <a id="configuration"></a>
 
@@ -287,6 +293,8 @@ Vivarium은 자체 데이터베이스 기록, tmux 세션 메타데이터, `/pro
 큐잉 후 또는 `vivarium resume`를 포함해 실행 시 Vivarium은 저장된 에이전트 명령과 훅을 현재 전역 설정 및 내장 기본값과 비교합니다. 둘 중 하나라도 다르거나 에이전트 정의가 제거되었으면 실행이 `provider_changed`로 실패합니다. 이전에 신뢰한 정의를 복원하거나 새 에이전트를 시작해 업데이트된 명령 또는 훅을 사용합니다. 재개 시에는 에이전트에 저장된 리소스 설정을 계속 사용합니다.
 
 ```toml
+slice = "vivarium.slice"     # workload slice name (global config only)
+
 [admission]
 headroom = 0.15              # share of each memory domain kept free for you
 dynamic_headroom = false
@@ -373,7 +381,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --ignored   # real cgroups, gate and Docker; needs a systemd user session
 ```
 
-워크스페이스에는 네 개의 크레이트가 있습니다. `vivarium-core`(스케줄링 로직, I/O 없음), `vivarium-sys`(Linux 플랫폼 계층), `vivarium-daemon`(소켓 API, SQLite, 스케줄러 루프), `vivarium-cli`(`vivarium` 바이너리)입니다. 설계 문서는 [`docs/design`](docs/design/vivarium-resource-scheduler.md)(한국어)에 있습니다.
+워크스페이스에는 여섯 개의 크레이트가 있습니다. `vivarium-core`(스케줄링 로직, I/O 없음), `vivarium-sys`(Linux 플랫폼 계층), `vivarium-daemon`(소켓 API, SQLite, 스케줄러 루프), `vivarium-providers`(CLI별 어댑터), `vivarium-mock-agent`(테스트 에이전트), `vivarium-cli`(`vivarium` 바이너리)입니다. 설계 문서는 [`docs/design`](docs/design/vivarium-resource-scheduler.md)(한국어)에 있습니다.
 
 ---
 
@@ -393,7 +401,7 @@ cargo test --workspace -- --ignored   # real cgroups, gate and Docker; needs a s
 
 ### v0.1의 알려진 제한 사항
 
-- **WSL `PATH` shim.** 에이전트를 실행할 때마다 데몬은 자체 `PATH`의 모든 디렉터리를 스캔하고 일치하는 각 실행 파일마다 shim을 씁니다. 기본 패턴인 `* build`와 `* test`에서는 찾은 모든 실행 파일이 대상입니다. 대화형 WSL 셸에서 시작한 데몬은 보통 `PATH`에 `/mnt/c` 아래 Windows 디렉터리를 포함하므로 그곳의 파일 수천 개를 확인하는 데 시간이 오래 걸립니다. 한 WSL2 호스트에서는 shim 6,822개와 에이전트 시작당 약 21 s가 사용되었고, `/mnt/` 디렉터리를 제거하면 shim 약 1,370개와 0.6 s였습니다. 데몬은 `/mnt/`를 제외하되 에이전트에 필요한 Linux 디렉터리는 유지하는 `PATH`로 시작합니다(3단계에서 systemd 서비스에 이 방법을 보여 줍니다). 트레이드오프는 `dotnet.exe` 같은 Windows 실행 파일이 에이전트 내부에서 찾지도 빌드 게이트를 적용받지도 않는다는 점입니다. 스캔 제한은 v0.2에 계획되어 있습니다.
+- **WSL `PATH` shim.** 에이전트를 실행할 때마다 데몬은 자체 `PATH`의 모든 디렉터리를 스캔하고 일치하는 각 실행 파일마다 shim을 씁니다. 기본 패턴인 `* build`와 `* test`에서는 찾은 모든 실행 파일이 대상입니다. 대화형 WSL 셸에서 시작한 데몬은 보통 `PATH`에 `/mnt/c` 아래 Windows 디렉터리를 포함하므로 그곳의 파일 수천 개를 확인하는 데 시간이 오래 걸립니다. 한 WSL2 호스트에서는 shim 6,822개와 에이전트 시작당 약 21 s가 사용되었고, `/mnt/` 디렉터리를 제거하면 shim 약 1,370개와 0.6 s였습니다. 데몬은 `/mnt/`를 제외하되 에이전트에 필요한 Linux 디렉터리는 유지하는 `PATH`로 시작합니다(3단계에서 systemd 서비스에 이 방법을 보여 줍니다). 트레이드오프는 `dotnet.exe` 같은 Windows 실행 파일이 에이전트 내부에서 찾지도 빌드 게이트를 적용받지도 않는다는 점입니다. 스캔 제한은 아직 구현되지 않았습니다(캐시 계획, D59/D90).
 - **용량 감소 후에도 살아남는 예약.** 에이전트가 큐에 들어간 뒤 허용 용량이 줄어들면, 예를 들어 cgroup 제한이 낮아졌으면 예약은 거부되지도 실패하지도 않습니다. 에이전트는 `Queued` 상태를 유지하고 줄에서 순서를 유지하며 사유 `reservation_exceeds_capacity (Reservation of … MiB exceeds admission capacity of … MiB. Lower memory_reserve_mb, raise the cgroup memory limit, or reduce headroom.)`를 표시합니다. 용량이 허용할 때만 다시 허용될 수 있습니다. 계속 대기하고 싶지 않으면 `vivarium stop <id>`로 중지합니다.
 - **Docker 데몬은 ID가 아니라 소켓으로 구분합니다.** Vivarium은 Docker 데몬에 도달하는 소켓이나 컨텍스트로 데몬을 인식합니다. 추적 중인 컨테이너를 시작할 때 사용한 컨텍스트나 소켓이 컨테이너가 여전히 실행 중일 때 다른 데몬에 도달하면, 예를 들어 컨텍스트나 소켓 심볼릭 링크를 다시 지정한 경우, 해당 데몬의 컨테이너 목록에는 그 컨테이너가 포함되지 않습니다. 이 호스트의 데몬에 대해서는 컨테이너의 cgroup에 프로세스가 남아 있는 동안 Vivarium이 예약을 유지합니다. cgroup을 여기서 볼 수 없는 컨테이너(원격 데몬, Docker Desktop의 VM)나 사용자 지정 cgroup 부모를 사용하는 컨테이너는 예약이 일찍 해제될 수 있고, 동일한 전체 ID의 컨테이너를 목록에 올리는 대체 데몬 때문에 계산이 중단될 수 있습니다. 반대로 그런 전환 후에는 같은 컨테이너에 가끔 두 번 계산될 수 있습니다. 데몬을 ID로 식별하는 기능은 v0.2에 계획되어 있습니다.
 - **시작 중인 에이전트 중지.** `Starting` 에이전트에 대한 `vivarium stop`은 이미 실행 중인 시작 단계(shim 설치 포함)를 중단하지 않습니다. 취소는 시작 단계 사이에서만 확인하기 때문입니다. 중지는 해당 단계가 끝날 때 적용됩니다. WSL 데몬의 `PATH`에 Windows 디렉터리가 있으면 측정상 최대 약 17 s가 걸렸고, `PATH`를 줄이면 1초보다 훨씬 짧았습니다. 데몬은 각 중지 요청에 최대 240 s를 주고, 기본값으로 CLI는 응답을 최대 270 s까지 기다립니다(`VIVARIUM_RPC_TIMEOUT_SECS`로 이 값을 높일 수 있고, `0`이면 비활성화합니다). CLI가 기다리기를 중단해도 중지 요청은 데몬에 기록된 상태로 남습니다.

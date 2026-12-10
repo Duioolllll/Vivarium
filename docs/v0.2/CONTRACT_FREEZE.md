@@ -44,7 +44,7 @@
 |---|---|---|---|---|
 | 2026-12-10 | P2-C | `SessionSupport::resume_argv`가 계약 본문에서 항상 `None`을 돌려 adapter가 재개 argv를 줄 수 없음. W-4(세션 재개) 구현 전에 adapter가 채우는 형태로 바꿔야 함 | 추가 변경(기존 호출부 호환 가능) | **반영** (2026-12-10, 사용자 승인 D91, `v02/contract-resume`) |
 | 2026-12-10 | P1-C | trait 문서의 detect "no provider execution" 문구가 ARCH §5의 bounded `--version` probe와 다름 | 문서만 | **반영** (`v02/contract-resume`) |
-| 2026-12-11 | PM (PLATFORM_BACKEND 검증 항목 7) | `ExecutionMode` 필드가 `pub`이고 `Deserialize`가 `validate_combination`을 거치지 않아, 잘못된 조합이 역직렬화로 들어올 수 있음. 역직렬화에서 검증하도록 바꾼다(정상 wire format 불변) | 지금까지 받던 **잘못된** JSON이 거절됨. 정상 producer 중 그런 JSON을 만드는 곳은 없음(검증 예정). 저장 데이터에 잘못된 조합이 있으면 변환·삭제하지 않고 거절과 진단만 | **승인** (2026-12-11, D97). 구현은 pbfix |
+| 2026-12-11 | PM (PLATFORM_BACKEND 검증 항목 7) | `ExecutionMode` 필드가 `pub`이고 `Deserialize`가 `validate_combination`을 거치지 않아, 잘못된 조합이 역직렬화로 들어올 수 있음. 역직렬화에서 검증하도록 바꾼다(정상 wire format 불변) | 지금까지 받던 **잘못된** JSON이 거절됨. 정상 producer 중 그런 JSON을 만드는 곳은 없음(검증 예정). 저장 데이터에 잘못된 조합이 있으면 변환·삭제하지 않고 거절과 진단만 | **승인** (2026-12-11, D97). 구현 완료: pbfix `c7726b4` |
 
 ## 변경 기록
 
@@ -53,3 +53,4 @@
 | 2026-12-10 | `2458211` | 최초 동결 | PM |
 | 2026-12-10 | `v02/p1-c` merge | `GenericAdapter::build` 본문: `program`을 그대로 argv[0]으로 (시그니처·enum·serde 무변경). 워커가 넣은 shell-words 분해는 v0.1과 달라 PM이 되돌림. 후속 정리 후보: trait 문서의 detect "no provider execution" 문구는 ARCH §5의 bounded `--version` probe와 맞춰야 함 | PM |
 | 2026-12-10 | `v02/contract-resume` merge (0c7e47b·5a0d217·e4eb097; clippy `--locked` clean, test 530/0/19) | **추가 변경 (D91):** `ProviderAdapter::resume(&ResumeRequest) -> Result<ResumePlan, ResumeUnsupported>` (기본 구현 = `NotSupported`, 기존 adapter 무수정 컴파일), `ResumeRequest`, `ResumePlan`, `RestartKind {SessionResume, ProcessRerun}`, `ResumeUnsupported` (NotSupported/Unverified/NoSessionId/InvalidSessionId/ExecutableUnavailable, serde `kind`/`detail`), `validate_session_id` + `MAX_SESSION_ID_LEN = 128`. `SessionSupport::resume_argv`는 v0.1 호환용으로 남김(항상 `None`, 의미 무변경). 작업 파일 복구는 계약 밖(daemon, ARCH §10)이며 두 RestartKind와 독립. 같은 PR에서 detect 문서 문구를 ARCH §5에 맞춤. W-4·exec의 daemon 연결용으로 `ADAPTER_IDS`와 `adapter(id) -> Option<Box<dyn ProviderAdapter>>`(기본 형태 조회, provider 이름 분기 없음) 추가. telemetry/runtime_model/schema 무변경 | 사용자 (D91) + PM |
+| 2026-12-11 | `v02/p2-pbfix` merge `dce95c5` (구현 `c7726b4`) | **D97:** `ExecutionMode`의 `Deserialize`가 shadow wire struct를 거쳐 `validate_combination`을 적용한다. 정상 조합의 wire format은 그대로이고 바이트 단위로 왕복한다. 잘못된 조합(예: Nested×Terminal, Adopt×DaemonSpawn, Standalone×None)은 모든 serde 진입 경로(`from_str`, `from_value`)에서 거절된다. 24개 조합 전체를 테스트(`execution_mode_deserialize_enforces_combination_matrix`). DB 행과 slot JSON에는 `ExecutionMode`가 저장되지 않는다(daemon은 `io_mode` 문자열을 저장하고 `ExecutionMode::new`로 만든다). 따라서 읽을 수 없게 되는 기존 데이터는 없다 | 사용자 D97 |

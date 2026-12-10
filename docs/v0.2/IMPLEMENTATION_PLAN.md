@@ -157,3 +157,10 @@
 | 실제 AI 호출 사용량 | 한도 소진 | Q4 상한, 합성 테스트 우선 |
 | 범위가 큼 | 일정 지연 | Phase 종료 조건을 지키고 범위를 줄일 때는 사용자 결정으로 |
 | 7.6 GiB 호스트에서 빌드·테스트·워커 동시 실행 | 호스트 메모리 고갈 | 빌드 직렬화, 워커 수 상한, 벤치마크 중 다른 빌드 금지 (v0.1 D36 방식) |
+
+## 후속: 플랫폼 확장 (v0.3 설계 입력, PLATFORM_BACKEND 항목 9·10, 2026-12-11)
+
+- 항목 9: Linux 전용 로직을 backend 경계 뒤로 옮긴다: Docker cgroup probe(`docker.rs`), gate 프로세스 그룹 추적, shim 생성, PTY attach 검증, CLI exec scope 생성(배선 시 trait `exec_in_place` 경유), daemon의 `/proc` identity 읽기.
+- 항목 10: macOS 기능 단위: 운영 코드가 `PlatformCapabilities`로 분기(현재 daemon/cli 호출자 0), KillTree 격리 수준 표시(동결 `runtime_model.rs`의 새 capability → v0.3 설계 시 계약 변경), 도메인별 사용량 측정 capability.
+- CR-PB1: `apply_limits`/`freeze`/`kill_tree`에 준비된 plan(동의 포함)을 넘기도록 trait 시그니처 변경. trait 경로를 운영에 연결하기 전에 필요(D99).
+

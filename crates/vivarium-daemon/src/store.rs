@@ -240,6 +240,9 @@ pub(crate) struct ReservationRecord {
 /// from v0.1, which keep using the v0.1 triple-match rule exactly.
 #[allow(dead_code)] // read by recovery/tests; written at register_launch
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Delivered DaemonSpawn exit: (exit_code, signal, raw_status).
+pub(crate) type SpawnExit = (Option<i32>, Option<i32>, i32);
+
 pub(crate) struct OwnershipFields {
     pub agent: AgentId,
     pub generation: i64,
@@ -1059,9 +1062,6 @@ impl Store {
         )?;
         Ok(())
     }
-
-    /// (exit_code, signal, raw_status) as delivered by the supervisor.
-    pub(crate) type SpawnExit = (Option<i32>, Option<i32>, i32);
 
     /// The recorded exit for a DaemonSpawn worker, if delivered.
     pub fn spawn_exit(&self, worker_id: &str) -> Result<Option<SpawnExit>> {

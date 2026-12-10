@@ -259,6 +259,8 @@ A build that has exited but left processes running is shown next to its agent as
 | Aider | Terminal mode verified at idle. Headless blocked: no API key on the verification host. Aider has no structured output or session id upstream |
 | Any other terminal CLI | Add `[agents.<name>]` with `cmd = "..."` (generic adapter: L1 resource control only) |
 
+"Verified" above describes the real CLI's own protocol (checked against Vivarium's adapter parsers). Vivarium does not yet track provider session ids or resume provider sessions itself; that is planned after v0.2.
+
 Every agent gets the same admission, build gate, pressure handling, snapshots and clean stops. For every agent, Vivarium reads the tmux pane: a recognised approval prompt shows as `WaitingInput`, and no activity for a while shows as `Idle`. Any agent's own hooks can report states with `vivarium event`.
 
 ## Configuration

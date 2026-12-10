@@ -5605,3 +5605,48 @@ fn exec_prepare_via_lifecycle_lane_claims() {
     sleeper.kill().unwrap();
     let _ = sleeper.wait();
 }
+
+#[test]
+fn capacity_policy_skipped_on_unavailable_sample() {
+    // F11 regression: with the reject capacity policy, an
+    // UNAVAILABLE sample (budget 0) must not terminalize waiting
+    // reservations; once measurement recovers the policy applies.
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(
+        &paths.config,
+        "[admission]\non_capacity_lost = \"reject\"\n",
+    )
+    .unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().cgroup_error = true;
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    engine
+        .store
+        .create_reservation(
+            crate::store::NewReservation {
+                id: Some("exec-f11".into()),
+                reserved_bytes: 9000 * MIB,
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    engine.reconcile_reservations();
+    let record = engine.store.reservation("exec-f11").unwrap().unwrap();
+    assert_eq!(
+        record.state,
+        vivarium_core::runtime_model::ReservationState::Queued,
+        "unavailable sample must skip the capacity policy: {record:?}"
+    );
+    backend.0.lock().unwrap().cgroup_error = false;
+    engine.reconcile_reservations();
+    let record = engine.store.reservation("exec-f11").unwrap().unwrap();
+    assert_eq!(
+        record.state,
+        vivarium_core::runtime_model::ReservationState::Rejected,
+        "oversized reservation rejected once measurement recovers: {record:?}"
+    );
+}

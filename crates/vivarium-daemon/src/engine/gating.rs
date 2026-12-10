@@ -620,8 +620,7 @@ impl<B: Backend> Engine<B> {
                 .values()
                 .filter(|agent| {
                     agent.state == AgentState::Queued
-                        && (self.admission.is_capacity_lost(&agent.id)
-                            || has_capacity_reason(agent))
+                        && (self.admission.is_capacity_lost(&agent.id) || agent.capacity_reason)
                 })
                 .map(|agent| agent.id.clone())
                 .collect();

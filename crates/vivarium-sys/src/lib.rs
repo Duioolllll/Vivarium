@@ -580,13 +580,31 @@ pub(crate) fn private_dir(path: &Path, create: bool) -> Result<PathBuf, Platform
     fs::canonicalize(path).map_err(|e| io_error(path, e))
 }
 
-pub(crate) fn random_hex() -> Result<String, PlatformError> {
+fn random_bytes_vec(bytes: usize) -> Result<Vec<u8>, PlatformError> {
     let path = Path::new("/dev/urandom");
-    let mut random = [0u8; 16];
+    let mut random = vec![0u8; bytes];
     File::open(path)
         .and_then(|mut file| file.read_exact(&mut random))
         .map_err(|e| io_error(path, e))?;
-    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(random)
+}
+
+/// Shared random bytes for daemon/cli callers (single entropy source;
+/// keeps each caller's byte length, error mapping stays call-site).
+pub fn random_bytes(bytes: usize) -> Result<Vec<u8>, PlatformError> {
+    random_bytes_vec(bytes)
+}
+
+/// Shared random lowercase hex for daemon/cli callers.
+pub fn random_hex_bytes(bytes: usize) -> Result<String, PlatformError> {
+    Ok(random_bytes_vec(bytes)?
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+pub(crate) fn random_hex() -> Result<String, PlatformError> {
+    random_hex_bytes(16)
 }
 
 pub(crate) fn lock(path: &Path) -> Result<File, PlatformError> {

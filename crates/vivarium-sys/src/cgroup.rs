@@ -41,7 +41,7 @@ pub fn unified() -> bool {
     })
 }
 
-pub(crate) fn absolute(group: &str) -> Option<PathBuf> {
+pub fn absolute(group: &str) -> Option<PathBuf> {
     let path = Path::new(group);
     if !path.is_absolute()
         || !path
@@ -52,6 +52,30 @@ pub(crate) fn absolute(group: &str) -> Option<PathBuf> {
         return None;
     }
     Some(Path::new(MOUNT).join(path.strip_prefix("/").ok()?))
+}
+
+/// Build the user-manager scope cgroup path for `unit` under `slice`
+/// (single-component names only; anything with separators or `.`/`..`
+/// components is refused so the result can never escape the slice).
+pub fn agent_scope_path(slice: &str, unit: &str) -> Option<String> {
+    agent_scope_path_for_uid(crate::current_uid(), slice, unit)
+}
+
+fn agent_scope_path_for_uid(uid: u32, slice: &str, unit: &str) -> Option<String> {
+    fn component(name: &str) -> bool {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && Path::new(name).components().count() == 1
+            && matches!(
+                Path::new(name).components().next(),
+                Some(Component::Normal(_))
+            )
+    }
+    if !component(slice) || !component(unit) {
+        return None;
+    }
+    Some(format!("/user.slice/user-{uid}.slice/{slice}/{unit}"))
 }
 
 pub(crate) fn relative(path: &Path) -> Result<String, PlatformError> {
@@ -772,6 +796,25 @@ mod tests {
         );
         assert_eq!(absolute("/user.slice/../../etc"), None);
         assert_eq!(absolute("relative"), None);
+    }
+
+    #[test]
+    fn agent_scope_path_builds_validated_user_scope_paths() {
+        assert_eq!(
+            agent_scope_path_for_uid(1000, "vivarium.slice", "agent-a1.scope").as_deref(),
+            Some("/user.slice/user-1000.slice/vivarium.slice/agent-a1.scope")
+        );
+        assert_eq!(
+            agent_scope_path_for_uid(1000, "../evil.slice", "a.scope"),
+            None
+        );
+        assert_eq!(
+            agent_scope_path_for_uid(1000, "vivarium.slice", "../evil.scope"),
+            None
+        );
+        assert_eq!(agent_scope_path_for_uid(1000, "a/b.slice", "a.scope"), None);
+        assert_eq!(agent_scope_path_for_uid(1000, "", "a.scope"), None);
+        assert_eq!(agent_scope_path_for_uid(1000, "vivarium.slice", ""), None);
     }
 
     #[test]

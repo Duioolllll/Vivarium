@@ -29,13 +29,6 @@ fn is_probe(command: &[OsString]) -> bool {
             .any(|probe| command[1].as_bytes() == *probe)
 }
 
-fn random_hex(bytes: usize) -> Result<String> {
-    let mut buffer = vec![0u8; bytes];
-    getrandom::getrandom(&mut buffer)
-        .map_err(|_| anyhow::anyhow!("cannot generate random bytes"))?;
-    Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
 /// Build the `systemd-run --user --scope` argv (without the program).
 /// `--collect` removes the scope when the workload exits.
 fn scope_argv(
@@ -125,7 +118,8 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
     // idempotency key (and the lease token once issued) until the
     // reservation is claimed or refused; the daemon promotes on
     // replay through the same decide path as `run`.
-    let idempotency_key = random_hex(16)?;
+    let idempotency_key = vivarium_sys::random_hex_bytes(16)
+        .map_err(|_| anyhow::anyhow!("cannot generate random bytes"))?;
     let mut lease_token: Option<String> = None;
     let mut ever_ok = false;
     let prepared: Value = loop {

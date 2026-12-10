@@ -1009,7 +1009,7 @@ impl Tracker {
         }
         Ok(Self {
             reservations,
-            cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+            cgroup_root: PathBuf::from(vivarium_sys::cgroup::MOUNT),
             context_sockets: BTreeMap::new(),
             connected: BTreeSet::new(),
             probes: BTreeMap::new(),

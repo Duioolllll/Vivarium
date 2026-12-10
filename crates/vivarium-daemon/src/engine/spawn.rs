@@ -27,10 +27,10 @@ use vivarium_core::runtime_model::{
 use vivarium_core::{AgentId, Metric, Priority};
 use vivarium_sys::spawn::{Go, Ready, SpawnSpec};
 
-use super::{exec_refusal_detail, public_error, random_hex, Engine, TERM_GRACE};
+use super::{exec_refusal_detail, public_error, Engine, TERM_GRACE};
 use crate::integration::{load_config, Paths};
 use crate::rpc::{Reply, RpcError};
-use crate::store::{OwnershipFields, ReservationRecord};
+use crate::store::{OwnershipFields, ReservationRecord, MAX_IDEMPOTENCY_KEY_LEN};
 
 pub(super) const PTY_HOLD_DEFAULT_S: u64 = 30;
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -214,7 +214,9 @@ impl<B: super::Backend> Engine<B> {
                 return Err(RpcError::invalid());
             }
         }
-        if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128 {
+        if request.idempotency_key.is_empty()
+            || request.idempotency_key.len() > MAX_IDEMPOTENCY_KEY_LEN
+        {
             return Err(RpcError::invalid());
         }
         let io_mode = match request.io_mode.as_str() {
@@ -312,9 +314,13 @@ impl<B: super::Backend> Engine<B> {
                 json!({"code": "capacity"}),
             ));
         }
-        let candidate = random_hex(6).map_err(public_error)?;
+        let candidate = vivarium_sys::random_hex_bytes(6)
+            .map_err(|_| anyhow::anyhow!("cannot generate random bytes"))
+            .map_err(public_error)?;
         let mut agent_id = candidate.clone();
-        let lease_token = random_hex(16).map_err(public_error)?;
+        let lease_token = vivarium_sys::random_hex_bytes(16)
+            .map_err(|_| anyhow::anyhow!("cannot generate random bytes"))
+            .map_err(public_error)?;
         let hash_extra = format!("daemon_spawn:{}:{}", request.io_mode, program);
         let mut params_hash =
             super::exec_params_hash(&request.agent, &request.worktree, request.pid, reserve);
@@ -496,7 +502,9 @@ impl<B: super::Backend> Engine<B> {
         stdout_fd: Option<OwnedFd>,
         stderr_fd: Option<OwnedFd>,
     ) -> Result<(SpawnWorker, Vec<OwnedFd>), RpcError> {
-        let nonce = random_hex(32).map_err(public_error)?;
+        let nonce = vivarium_sys::random_hex_bytes(32)
+            .map_err(|_| anyhow::anyhow!("cannot generate random bytes"))
+            .map_err(public_error)?;
         let boot_id = vivarium_sys::ownership::boot_id().map_err(|e| public_error(e.into()))?;
         let slot_dir = slot_dir_for(&self.paths.runtime, &agent.0);
         let _ = std::fs::remove_dir_all(&slot_dir);
@@ -1161,9 +1169,9 @@ impl<B: super::Backend> Engine<B> {
         let slice_name = read_spec_slice(&worker.slot_dir);
         let suffix = format!("{slice_name}/{}", vivarium_sys::tmux::unit(&worker.agent));
         if worker.cgroup_rel.ends_with(&suffix) {
-            let abs = Path::new(vivarium_sys::cgroup::MOUNT)
-                .join(worker.cgroup_rel.trim_start_matches('/'));
-            let _ = std::fs::write(abs.join("cgroup.kill"), "1");
+            if let Some(abs) = vivarium_sys::cgroup::absolute(&worker.cgroup_rel) {
+                let _ = std::fs::write(abs.join("cgroup.kill"), "1");
+            }
         }
         if let Some(pid) = read_started(&worker.slot_dir).or(worker.workload_pid) {
             kill_pid(pid, libc::SIGKILL);

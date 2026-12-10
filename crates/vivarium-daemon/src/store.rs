@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use vivarium_core::admission::Reason;
 use vivarium_core::config::{AgentConfig, CapacityLostPolicy, ResourceSources};
 use vivarium_core::gate::{BuildCgroup, GateKey};
 use vivarium_core::history::{BinaryIdentity, BoundSample, SampleOutcome};
@@ -56,6 +57,11 @@ pub(crate) struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<SampleOutcome>,
     pub reason: Option<String>,
+    /// Typed mirror of a capacity-exceeded queue reason (F-18):
+    /// derived from `reason` at write/load time and never
+    /// re-parsed at read sites.
+    #[serde(default)]
+    pub capacity_reason: bool,
     #[serde(default)]
     pub throttle: Throttle,
     // Set before stopping the workload so recovery can resume an interrupted stop.
@@ -67,7 +73,16 @@ pub(crate) struct Agent {
     pub pending_restart: Option<PendingRestart>,
 }
 
+fn reason_is_capacity(reason: Option<&str>) -> bool {
+    reason.is_some_and(|reason| reason.starts_with(Reason::ReservationExceedsCapacity.as_str()))
+}
+
 impl Agent {
+    pub fn set_reason(&mut self, reason: Option<String>) {
+        self.capacity_reason = reason_is_capacity(reason.as_deref());
+        self.reason = reason;
+    }
+
     pub fn cpu_weight_under(&self, pressure: Option<u32>) -> Option<u32> {
         match (self.cpu_weight, pressure) {
             (Some(manual), Some(pressure)) => Some(manual.min(pressure)),
@@ -212,6 +227,11 @@ pub(crate) const RESERVATION_TTL_DEFAULT_S: i64 = 60;
 /// Maximum lease TTL for a reservation.
 #[allow(dead_code)]
 pub(crate) const RESERVATION_TTL_MAX_S: i64 = 600;
+/// Longest accepted idempotency key (bytes, ARCH section 4).
+pub(crate) const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
+/// Accepted lease-token length range (bytes) for exec/spawn replay.
+pub(crate) const MIN_LEASE_TOKEN_LEN: usize = 16;
+pub(crate) const MAX_LEASE_TOKEN_LEN: usize = 128;
 
 #[allow(dead_code)]
 /// One persisted daemon-side reservation (migration 7). Times are epoch
@@ -362,11 +382,7 @@ fn reservation_state_from_name(name: &str) -> Result<ReservationState, Reservati
 /// (FNV-1a; not a security hash). Lease tokens arrive already hashed.
 #[allow(dead_code)]
 pub(crate) fn reservation_params_hash(reserved_bytes: u64, ttl_s: i64) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in format!("{reserved_bytes}:{ttl_s}").bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = vivarium_core::history::fnv1a64(format!("{reserved_bytes}:{ttl_s}").as_bytes());
     format!("{hash:016x}")
 }
 
@@ -378,8 +394,7 @@ fn resolve_ttl(ttl_s: Option<i64>) -> i64 {
 }
 
 fn random_reservation_id() -> Result<String, ReservationError> {
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes).map_err(|error| {
+    let bytes = vivarium_sys::random_bytes(16).map_err(|error| {
         ReservationError::Invalid(format!("cannot generate a reservation id: {error}"))
     })?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
@@ -1492,7 +1507,14 @@ impl Store {
     pub fn agents(&self) -> Result<Vec<Agent>> {
         let mut statement = self.0.prepare("SELECT record FROM agents ORDER BY rowid")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        rows.map(|row| {
+            let mut agent: Agent = serde_json::from_str(&row?)?;
+            // Legacy rows predate the typed flag: derive it once at
+            // the persistence boundary (F-18), never re-parse later.
+            agent.capacity_reason = reason_is_capacity(agent.reason.as_deref());
+            Ok(agent)
+        })
+        .collect()
     }
 
     pub fn docker_reservations(&self) -> Result<BTreeMap<String, Reservation>> {
@@ -4246,6 +4268,13 @@ mod tests {
             .is_some());
         // Idempotent: a second prune removes nothing more.
         assert_eq!(store.prune_terminal_exec_data(now).unwrap(), 0);
+    }
+
+    #[test]
+    fn reservation_params_hash_matches_known_fnv_vector() {
+        // DB-persisted values must not change when the loop moved
+        // to vivarium_core::history::fnv1a64 (FNV-1a 64 of "1000:60").
+        assert_eq!(reservation_params_hash(1000, 60), "025a62208d22597c");
     }
 
     #[test]

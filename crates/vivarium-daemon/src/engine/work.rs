@@ -1925,12 +1925,9 @@ fn fill_terminal_ownership_identity(store: &Store, record: &OwnershipRecord) {
         .ok()
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty());
-    let cgroup_inode = if record.cgroup.is_empty() {
-        None
-    } else {
-        let path = Path::new("/sys/fs/cgroup").join(record.cgroup.trim_start_matches('/'));
-        std::fs::metadata(&path).ok().map(|m| m.ino())
-    };
+    let cgroup_inode = vivarium_sys::cgroup::absolute(&record.cgroup)
+        .and_then(|path| std::fs::metadata(&path).ok())
+        .map(|m| m.ino());
     if boot_id.is_some() || cgroup_inode.is_some() {
         if let Err(err) =
             store.fill_ownership_identity(&record.agent, boot_id.as_deref(), cgroup_inode)
@@ -2186,6 +2183,44 @@ mod tests {
     use super::super::tests::{blocked_launch, eviction_fixture, paths, row, FakePlatform};
     use super::*;
     use crate::store::UsageSource;
+
+    #[test]
+    fn terminal_identity_fill_rejects_escaping_cgroup_paths() {
+        for cgroup in ["/../../tmp", "/user.slice/../../etc"] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let paths = paths(&dir);
+            paths.prepare().unwrap();
+            let engine = Engine::new(FakePlatform::default(), paths).unwrap();
+            let agent = AgentId("a3f2".into());
+            engine
+                .store
+                .record_in_place_ownership(
+                    &agent,
+                    1,
+                    "nonce",
+                    "boot",
+                    4242,
+                    99,
+                    "/user.slice/user-1000.slice/vivarium.slice/agent-a3f2.scope",
+                    "codex",
+                    "sig",
+                )
+                .unwrap();
+            let record = OwnershipRecord {
+                agent: agent.clone(),
+                owner_token: "tok".into(),
+                tmux_socket: "s".into(),
+                tmux_session: "sess".into(),
+                root_pid: 4242,
+                root_start_ticks: 99,
+                cgroup: cgroup.into(),
+                worktree: dir.path().to_owned(),
+            };
+            fill_terminal_ownership_identity(&engine.store, &record);
+            let fields = engine.store.ownership_fields(&agent).unwrap().unwrap();
+            assert_eq!(fields.cgroup_inode, None, "{cgroup}");
+        }
+    }
 
     fn sample() -> crate::store::Sample {
         crate::store::Sample {

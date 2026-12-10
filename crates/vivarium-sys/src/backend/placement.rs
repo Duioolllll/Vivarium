@@ -787,6 +787,21 @@ pub fn probe_with_source(
     Ok(build_plan(selection, &facts, &evaluation))
 }
 
+/// Re-read the §2.12 fingerprint for `pid` from `source` (same facts
+/// pipeline as `probe_with_source`, minus selection): `prepare` diffs
+/// this against the plan's stamped fingerprint and refuses on the
+/// first changed field instead of trusting a stale plan.
+pub(crate) fn fingerprint_now(
+    source: &ProbeSource,
+    pid: u32,
+    delegated_roots: &[PathBuf],
+    allow_parent_limit_escape: bool,
+) -> Result<vivarium_core::runtime_model::PlacementFingerprint, Vec<Diagnostic>> {
+    let facts = read_facts(source, pid, delegated_roots, allow_parent_limit_escape)
+        .map_err(|d| vec![diag(&d.code())])?;
+    Ok(evaluate_probe(&facts).fingerprint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1315,6 +1330,31 @@ mod tests {
         assert!(fp.sole_process);
         assert!(fp.delegate.delegated);
         assert_eq!(fp.nodes.len(), 4);
+    }
+
+    #[test]
+    fn fingerprint_now_detects_ancestor_limit_change() {
+        use vivarium_core::runtime_model::FingerprintField;
+        let procs = format!("{PID}\n");
+        let mut nodes = scope_nodes(&procs);
+        nodes[1].max = "300000000\n";
+        let tree = fake_tree(&nodes, scope_tree(true), MOUNTINFO_V2, false);
+        let before = fingerprint_now(&tree.source, PID, &[], false).unwrap();
+        std::fs::write(
+            tree.source
+                .cgroup_root
+                .join("user.slice/user-1000.slice/memory.max"),
+            "400000000\n",
+        )
+        .unwrap();
+        let after = fingerprint_now(&tree.source, PID, &[], false).unwrap();
+        let diffs = before.diff(&after);
+        assert!(
+            diffs.contains(&FingerprintField::AncestorLimit),
+            "ancestor memory.max change must diff, got {diffs:?}"
+        );
+        // Unchanged tree: no diff.
+        assert!(after.diff(&after).is_empty());
     }
 
     #[test]

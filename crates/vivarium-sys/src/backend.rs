@@ -904,11 +904,45 @@ impl PlacementProber for LinuxBackend {
             // writes to a real cgroup here yet.
             return Err(diag("nested_prepare_not_implemented"));
         }
+        // §2.12/D80: re-probe and diff the fingerprint before writing
+        // anything; a changed ancestor limit (or chain) since probe
+        // time refuses placement_changed:<field> instead of silently
+        // applying limits under a stale plan.
+        if let Some(fingerprint) = &plan.fingerprint {
+            let now = placement::fingerprint_now(
+                &placement::ProbeSource::real(),
+                plan.probe_pid,
+                &plan.probe_delegated_roots,
+                plan.probe_allow_parent_limit_escape,
+            )?;
+            if let Some(field) = fingerprint.diff(&now).first() {
+                return Err(diag(&format!("placement_changed:{}", field.as_str())));
+            }
+        }
         let domain = plan
             .accounting_domain
             .clone()
             .or_else(|| plan.control_boundary.clone())
             .ok_or_else(|| diag("no_domain"))?;
+        // Pin-verify the domain even for default limits: a stale plan
+        // naming a nonexistent/replaced domain must not return Ok.
+        {
+            let abs = domain_abs(&domain).map_err(|_| diag("invalid_domain"))?;
+            let dir = pinned_domain(&abs).map_err(|err| {
+                if is_placement_changed(&err) {
+                    diag("placement_changed:inode")
+                } else {
+                    diag("invalid_domain")
+                }
+            })?;
+            dir.verify_unchanged(&abs).map_err(|err| {
+                if is_placement_changed(&err) {
+                    diag("placement_changed:inode")
+                } else {
+                    diag("invalid_domain")
+                }
+            })?;
+        }
         if *limits != DomainLimits::default() {
             // Write + read-back on the dirfd-pinned domain (D80): a
             // directory replaced after the open refuses with
@@ -1491,6 +1525,31 @@ mod contract_tests {
         assert_eq!(
             err.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
             vec!["nested_prepare_not_implemented"]
+        );
+    }
+
+    #[test]
+    fn prepare_rejects_plan_naming_nonexistent_domain() {
+        // Even with default limits, prepare must pin-verify the plan
+        // domain instead of blindly accepting a stale plan.
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let mut plan = nested_plan(false, false);
+        plan.kind = PlacementKind::Standalone;
+        plan.accounting_domain = Some(DomainId("/vvtest-nonexistent-domain".to_owned()));
+        plan.control_boundary = None;
+        plan.fingerprint = None;
+        let err = backend
+            .placement()
+            .prepare(&plan, &DomainLimits::default())
+            .unwrap_err();
+        assert_eq!(
+            err.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+            vec!["invalid_domain"]
         );
     }
 

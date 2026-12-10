@@ -607,6 +607,11 @@ impl PlacementProber for FakeBackend {
                     code: "no_domain".to_owned(),
                 }]
             })?;
+        if !self.lock().domains.contains_key(&domain) {
+            return Err(vec![Diagnostic {
+                code: "invalid_domain".to_owned(),
+            }]);
+        }
         if *limits != DomainLimits::default() {
             let _ = self.apply_limits(&domain, limits);
         }

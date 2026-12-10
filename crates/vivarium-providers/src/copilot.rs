@@ -414,7 +414,7 @@ mod tests {
         }
         let windows = Detection {
             executable: Some(PathBuf::from(
-                "/mnt/c/Users/skqew/AppData/Roaming/npm/copilot",
+                "/mnt/c/Users/user/AppData/Roaming/npm/copilot",
             )),
             version: Some("1.0.61".into()),
         };

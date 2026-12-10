@@ -10,7 +10,7 @@
 //! deterministically.
 //!
 //! The event shapes below are based **only** on the research reports
-//! `/home/kimdajungboom/Vivarium/.vivarium-dev/v0.2/research/providers-a.md`
+//! `providers-a.md`
 //! (group A: Codex, Claude Code, Gemini, OpenCode) and `providers-b.md`
 //! (group B: Copilot, Aider, Cursor, Qwen), summarised in
 //! `docs/v0.2/PROVIDER_COMPATIBILITY.md` §3. Every field that the research

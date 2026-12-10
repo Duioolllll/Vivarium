@@ -294,7 +294,7 @@ mod tests {
         // cgroup control (PROVIDER_COMPATIBILITY §4).
         let windows = Detection {
             executable: Some(PathBuf::from(
-                "/mnt/c/Users/skqew/AppData/Roaming/npm/gemini",
+                "/mnt/c/Users/user/AppData/Roaming/npm/gemini",
             )),
             version: Some("0.45.2".into()),
         };

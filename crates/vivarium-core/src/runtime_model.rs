@@ -3,8 +3,9 @@
 //! capabilities (ARCHITECTURE §2–§4, §2.11–§2.13;
 //! DECISIONS D43–D47, D62, D64–D69, D77, D80, D81).
 //!
-//! Pure types and pure functions only (Phase 1): nothing in this module is
-//! wired into the daemon yet, and it changes no v0.1 behavior. The admission
+//! Pure types and pure functions only (Phase 1): the daemon wires these
+//! types in (store reservation states, engine admission), and it changes
+//! no v0.1 behavior. The admission
 //! formula is unchanged and applies per domain (D62):
 //! `A - H - \sum_{i=1}^{n} \max(0,\ R_i - U_i) \ge R_{new}`
 

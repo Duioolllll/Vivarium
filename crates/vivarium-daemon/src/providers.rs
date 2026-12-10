@@ -1,11 +1,12 @@
 //! Daemon-side provider boundary for restart-after-eviction (W-3, W-4,
 //! D50, D84, D85, D91).
 //!
-//! This is the ONLY daemon module that imports `vivarium-providers`. It
+//! This is the only daemon module that constructs provider adapters. It
 //! owns adapter lookup by the configured provider name and the
 //! conversions between daemon records and the contract's
-//! `LaunchRequest`/`ResumeRequest`. Engine code calls this module; no
-//! other daemon file learns provider names or adapter details. The v0.1
+//! `LaunchRequest`/`ResumeRequest`. Engine code calls this module for
+//! adapter construction; store.rs and engine/work.rs also refer to
+//! provider types (RestartKind, ResumeUnsupported) for persistence. The v0.1
 //! launch path (`prepare_command`) is not rewired through adapters: an
 //! adapter's `build` is consulted only for a `CallerProvided` session id,
 //! and an adapter's `resume` plan only replaces the argv when one exists.

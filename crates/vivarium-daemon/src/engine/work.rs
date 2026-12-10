@@ -437,6 +437,7 @@ impl<B: Backend> Engine<B> {
         self.dispatch_before(client, method, params, reply, None, None, Vec::new());
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_before(
         &mut self,
         client: u64,

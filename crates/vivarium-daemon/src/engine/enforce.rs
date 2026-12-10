@@ -428,7 +428,7 @@ impl<B: Backend> Engine<B> {
             }
         }
 
-        if let Some(host) = host.filter(|_| self.admission.has_queued()) {
+        if let Some(_host) = host.filter(|_| self.admission.has_queued()) {
             self.refresh_agent_admission_usage();
             let mut sample = build_admission_sample(self.backend.platform());
             sample.memory_psi = memory_psi;

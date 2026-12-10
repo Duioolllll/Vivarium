@@ -684,7 +684,7 @@ pub(super) struct PreparedExec {
 /// Lifecycle-lane preparation for exec.prepare (B5): all I/O
 /// (placement probe, config load, admission sample, /proc reads)
 /// happens here off the scheduler thread.
-pub(super) fn prepare_exec<B: Backend>(
+fn prepare_exec<B: Backend>(
     backend: &B,
     config_path: &Path,
     request: &ExecPrepare,

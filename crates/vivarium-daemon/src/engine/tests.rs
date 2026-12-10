@@ -5269,7 +5269,7 @@ fn exec_restart_counts_starting_reservation_exactly_once() {
             .check_memory(&sample, None)
             .available_for_new_bytes
     };
-    let (mut engine, reservation_id) = {
+    let (engine, reservation_id) = {
         let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
         let params = exec_params(dir.path(), sleeper.id(), "exec-restart-key", None);
         let Reply::Value(claimed) = engine.handle(0, "exec.prepare", params).unwrap() else {

@@ -824,7 +824,12 @@ impl Store {
         // M-9 legacy upgrade: rehash any plaintext lease tokens
         // stored by older builds (our tokens are 32 hex chars;
         // digests are 64). Idempotent: hashed rows are skipped.
-        {
+        let has_reservations: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reservations')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_reservations {
             let mut stmt = db.prepare(
                 "SELECT id, lease_token_hash FROM reservations
                  WHERE lease_token_hash IS NOT NULL AND length(lease_token_hash) != 64",

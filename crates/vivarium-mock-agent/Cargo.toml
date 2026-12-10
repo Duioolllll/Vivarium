@@ -11,6 +11,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
 signal-hook = "0.3"
+vivarium-core = { path = "../vivarium-core" }
+vivarium-providers = { path = "../vivarium-providers" }
 
 [dev-dependencies]
 serde_json = "1"

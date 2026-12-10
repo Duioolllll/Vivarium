@@ -600,25 +600,7 @@ pub fn generate_turn_id() -> String {
 
 /// Validate a user-supplied session id (it becomes a file name).
 pub fn validate_session_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.len() > 128 {
-        return Err(format!(
-            "invalid session id {id:?} (must be 1..128 chars of [A-Za-z0-9._-])"
-        ));
-    }
-    if id == "." || id == ".." || id.starts_with('.') {
-        return Err(format!(
-            "invalid session id {id:?} (must not be \".\"/\"..\"/leading '.')"
-        ));
-    }
-    if !id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return Err(format!(
-            "invalid session id {id:?} (only [A-Za-z0-9._-] allowed)"
-        ));
-    }
-    Ok(())
+    vivarium_providers::validate_session_id(id).map_err(|e| e.to_string())
 }
 
 /// Sanitised one-line prompt preview: first 80 chars, non-printable -> '?'.
@@ -1426,8 +1408,8 @@ mod unit_tests {
         assert!(validate_session_id("abc-123_X.y").is_ok());
         assert!(validate_session_id("x").is_ok());
         assert!(validate_session_id("").is_err());
-        assert!(validate_session_id(".hidden").is_err());
-        assert!(validate_session_id("..").is_err());
+        assert!(validate_session_id(".hidden").is_ok(), "providers rules allow a leading dot");
+        assert!(validate_session_id("..").is_ok(), "providers rules allow .. (mock store suffixes .json)");
         assert!(validate_session_id("../evil").is_err());
         assert!(validate_session_id("a/b").is_err());
         assert!(validate_session_id("a b").is_err());

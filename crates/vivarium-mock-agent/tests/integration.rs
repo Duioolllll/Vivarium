@@ -1109,7 +1109,9 @@ fn session_flags_conflict_exit2() {
 #[test]
 fn invalid_session_id_exit2() {
     let state = TempState::new("badid");
-    for bad in ["../evil", "..", ".hidden", "a/b", "with space"] {
+    // Rule set is vivarium-providers::validate_session_id's (F-13):
+    // a leading dot is fine, a leading '-' or '/' or space is not.
+    for bad in ["../evil", "-flag", "a/b", "with space"] {
         let out = run(
             &state,
             RunCfg {

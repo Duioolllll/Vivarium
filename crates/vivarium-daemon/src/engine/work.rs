@@ -1994,7 +1994,9 @@ fn launch<B: Backend>(
             }
         }
         restart_record = Some((kind, diagnostic, work_files, resumed_session_id));
-        store.clear_pending_restart(&agent.id)?;
+        // W-4: pending_restart is cleared only after the launch is
+        // registered (inside the launch closure below), so a launch
+        // that fails before registration keeps its resume context.
         check_cancelled(token)?;
     } else if caller_provided {
         match crate::providers::caller_provided_launch(adapter.as_ref(), &provider.cmd, &worktree) {
@@ -2039,6 +2041,17 @@ fn launch<B: Backend>(
                     backend.platform().memory_events(record),
                 )?;
                 *persisted = Some(record.clone());
+                // The launch is registered: the restart is consumed.
+                // Best effort — a clear failure must not fail a launch
+                // that already persisted.
+                if agent.pending_restart.is_some() {
+                    if let Err(err) = store.clear_pending_restart(&agent.id) {
+                        eprintln!(
+                            "vivarium: cannot clear pending restart for {}: {err:#}",
+                            agent.id
+                        );
+                    }
+                }
                 // v0.2 Terminal ownership evidence (best effort, never a
                 // new refusal): record the boot id and pane cgroup inode
                 // the launcher already knows, when they can be read.
@@ -2805,5 +2818,54 @@ mod tests {
         release.send(()).unwrap();
         engine.await_work();
         assert_eq!(engine.get(&id).unwrap().state, AgentState::Running);
+    }
+
+    #[test]
+    fn failed_launch_before_registration_keeps_pending_restart() {
+        // M-4 regression: pending_restart must survive a launch that
+        // fails before registration, and clear only once a launch is
+        // actually registered.
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut engine, _backend, id) = eviction_fixture(&dir, false);
+        engine.start_eviction(&id).unwrap();
+        engine.await_work();
+        assert!(
+            engine.store.agent(&id).unwrap().pending_restart.is_some(),
+            "eviction must leave a pending restart"
+        );
+        // Reject the registration write, like
+        // failed_registration_prevents_launch_and_releases_reservation.
+        let database = paths(&dir).state.join("vivarium.sqlite3");
+        let db = rusqlite::Connection::open(&database).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_registration BEFORE UPDATE ON agents
+             WHEN json_extract(new.record, '$.reason') = 'launch_prepared'
+             BEGIN SELECT RAISE(ABORT, 'registration rejected'); END;",
+        )
+        .unwrap();
+        drop(db);
+
+        engine.tick().unwrap();
+        engine.await_work();
+        assert!(
+            engine.store.agent(&id).unwrap().pending_restart.is_some(),
+            "launch failed before registration: resume context must survive"
+        );
+
+        let db = rusqlite::Connection::open(&database).unwrap();
+        db.execute_batch("DROP TRIGGER reject_registration;").unwrap();
+        drop(db);
+        let (reply, done) = mpsc::channel();
+        engine.dispatch(1, "resume", json!({"id": id}), reply);
+        engine.await_work();
+        assert!(
+            matches!(done.try_recv(), Ok(Ok(Reply::Value(value))) if value["state"] == "Running"),
+            "resume after fixing registration must relaunch"
+        );
+        assert_eq!(
+            engine.store.agent(&id).unwrap().pending_restart,
+            None,
+            "registered launch consumes the pending restart"
+        );
     }
 }

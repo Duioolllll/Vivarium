@@ -17,7 +17,8 @@ use std::time::Duration;
 use crate::probe::{self, DEFAULT_VERSION_TIMEOUT};
 use crate::{
     CapabilitySet, DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter,
-    ProviderError, ProviderEvent, SessionIdSource, SessionSupport, StopPlan, StopStep,
+    ProviderError, ProviderEvent, RestartKind, ResumePlan, ResumeRequest, ResumeUnsupported,
+    SessionIdSource, SessionSupport, StopPlan, StopStep, validate_session_id,
 };
 
 /// Grace before escalation, matching the daemon's `TERM_GRACE`
@@ -106,17 +107,70 @@ impl ProviderAdapter for OpencodeAdapter {
     }
 
     fn session(&self) -> SessionSupport {
-        // v0.1 reads no OpenCode session id (server-assigned ids from
-        // `run --format json` events are a later L2 step).
+        // Verified 2026-12-10 (opencode 2.3.2, task V02-P2-CLICOMPAT):
+        // `run --format json --standalone` events carry top-level
+        // `sessionID`, and `-s <id>` continued that same session (to
+        // the expected provider.free-limit error: no authenticated
+        // provider is connected on this host, so no turn completes).
         SessionSupport {
-            source: SessionIdSource::Unavailable,
-            can_resume: false,
+            source: SessionIdSource::StructuredOutputField("sessionID".to_owned()),
+            can_resume: true,
         }
     }
 
-    fn translate(&self, _source: EventSource, _line: &[u8]) -> Option<ProviderEvent> {
-        // v0.1 has no OpenCode event channel at all.
-        None
+    fn resume(&self, request: &ResumeRequest) -> Result<ResumePlan, ResumeUnsupported> {
+        validate_session_id(&request.session_id)?;
+        if request.detection.executable.is_none() {
+            return Err(ResumeUnsupported::ExecutableUnavailable(
+                self.id().to_owned(),
+            ));
+        }
+        let mut argv = vec![
+            request.launch.program.clone(),
+            "run".to_owned(),
+            "--format".to_owned(),
+            "json".to_owned(),
+            "--standalone".to_owned(),
+            "-s".to_owned(),
+            request.session_id.clone(),
+        ];
+        argv.extend(request.launch.args.iter().cloned());
+        Ok(ResumePlan {
+            kind: RestartKind::SessionResume,
+            plan: LaunchPlan {
+                argv,
+                cwd: request.launch.cwd.clone(),
+                env_allowlist: Vec::new(),
+                mode: request.launch.mode,
+            },
+        })
+    }
+
+    fn translate(&self, source: EventSource, line: &[u8]) -> Option<ProviderEvent> {
+        if source != EventSource::Stdout {
+            return None;
+        }
+        // Verified headless shape (2026-12-10, opencode 2.3.2):
+        // `run --format json --standalone` emits step_start/error
+        // JSONL on stdout (stderr empty), each with top-level
+        // `sessionID`. step_finish stays unmapped: no successful
+        // turn was observed on this host (free-limit 429).
+        let payload: serde_json::Value = serde_json::from_slice(line).ok()?;
+        let session_id = payload
+            .get("sessionID")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        match payload.get("type")?.as_str()? {
+            "step_start" => Some(ProviderEvent {
+                kind: "session_started".to_owned(),
+                session_id,
+            }),
+            "error" => Some(ProviderEvent {
+                kind: "error".to_owned(),
+                session_id,
+            }),
+            _ => None,
+        }
     }
 
     fn stop_plan(&self) -> StopPlan {
@@ -264,8 +318,11 @@ mod tests {
         // platform sequence with TERM_GRACE (engine.rs:45).
         let adapter = OpencodeAdapter::new();
         let session = adapter.session();
-        assert_eq!(session.source, SessionIdSource::Unavailable);
-        assert!(!session.can_resume);
+        assert_eq!(
+            session.source,
+            SessionIdSource::StructuredOutputField("sessionID".to_owned())
+        );
+        assert!(session.can_resume);
         assert_eq!(session.resume_argv("s1"), None);
         for source in [
             EventSource::Stdout,

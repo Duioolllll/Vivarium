@@ -308,11 +308,10 @@ pub(crate) fn caller_provided_launch(
 }
 
 /// Generate a fresh caller-provided session id (UUIDv4-shaped, from
-/// `getrandom`). Returns `None` only when the OS RNG is unavailable;
+/// the sys random source). Returns `None` only when it is unavailable;
 /// the id always passes [`validate_session_id`].
 pub(crate) fn generated_session_id() -> Option<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes).ok()?;
+    let mut bytes = vivarium_sys::random_bytes(16).ok()?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();

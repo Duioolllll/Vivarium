@@ -45,12 +45,16 @@ use crate::providers::{adapter_id_for, PendingRestart, WorkFileStatus};
 use crate::rpc::{Message, Reply, RpcError, Socket};
 use crate::store::{
     Agent, FinishedSample, NewReservation, ReservationError, StopIntent, Store, Throttle,
-    RESERVATION_TTL_DEFAULT_S,
+    MAX_IDEMPOTENCY_KEY_LEN, MAX_LEASE_TOKEN_LEN, MIN_LEASE_TOKEN_LEN, RESERVATION_TTL_DEFAULT_S,
 };
 use work::{skip_busy, Busy, Flight, Workers};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const TERM_GRACE: Duration = Duration::from_secs(2);
+/// Scheduler ingress queue bound (messages).
+const SCHEDULER_CHANNEL_CAPACITY: usize = 128;
+/// Longest accepted TERM value (bytes) for attach.
+const MAX_TERM_LEN: usize = 128;
 
 /// Host operations beyond the resource-control methods shared in `Platform`.
 /// The executable supplies this adapter at its platform boundary.
@@ -59,17 +63,12 @@ pub trait Backend: Send + Sync + 'static {
     fn create_worktree(&self, repo: &Path, id: &AgentId, copy: &[String]) -> Result<PathBuf>;
     fn verify_worktree(
         &self,
-        repo: &Path,
-        id: &AgentId,
-        path: &Path,
-        setup_required: bool,
+        _repo: &Path,
+        _id: &AgentId,
+        _path: &Path,
+        _setup_required: bool,
     ) -> Result<()> {
-        Ok(vivarium_sys::worktree::verify_persisted(
-            repo,
-            id,
-            path,
-            setup_required,
-        )?)
+        bail!("worktree verification is unavailable")
     }
     /// Persist the checked ownership record before releasing the workload.
     fn launch(
@@ -99,16 +98,11 @@ pub trait Backend: Send + Sync + 'static {
     }
     fn snapshot(
         &self,
-        record: &OwnershipRecord,
-        copy: &[String],
-        registration: &dyn CheckpointRegistration,
+        _record: &OwnershipRecord,
+        _copy: &[String],
+        _registration: &dyn CheckpointRegistration,
     ) -> Result<u64> {
-        Ok(worktree::snapshot_registered(
-            &record.worktree,
-            &record.agent,
-            copy,
-            registration,
-        )?)
+        bail!("checkpoint snapshot is unavailable")
     }
     fn reconcile_checkpoints(
         &self,
@@ -123,23 +117,14 @@ pub trait Backend: Send + Sync + 'static {
     }
     fn restore(
         &self,
-        worktree: &Path,
-        id: &AgentId,
-        cp: u64,
-        copy: &[String],
-        registration: &dyn CheckpointRegistration,
-        mut journal: impl FnMut(RestoreUpdate<'_>) -> Result<()>,
+        _worktree: &Path,
+        _id: &AgentId,
+        _cp: u64,
+        _copy: &[String],
+        _registration: &dyn CheckpointRegistration,
+        _journal: impl FnMut(RestoreUpdate<'_>) -> Result<()>,
     ) -> Result<RestoreOutcome> {
-        Ok(worktree::restore_registered(
-            worktree,
-            id,
-            cp,
-            copy,
-            registration,
-            |update| {
-                journal(update).map_err(|err| vivarium_core::PlatformError::Other(err.to_string()))
-            },
-        )?)
+        bail!("checkpoint restore is unavailable")
     }
     fn recover_restore(
         &self,
@@ -183,15 +168,17 @@ pub trait Backend: Send + Sync + 'static {
         bail!("cannot read terminal output")
     }
     fn attach(&self, record: &OwnershipRecord, term: &str) -> Command;
-    /// Standalone placement probe for `vivarium exec` (ARCH §2.1/§2.6):
+    /// Standalone placement probe for `vivarium exec` (ARCH section 2.1/2.6):
     /// the frozen diagnostic code refusing this caller, if any. The
-    /// default is the real Linux probe; test backends override it.
-    fn exec_refusal(&self, pid: u32, program: &str) -> Option<&'static str> {
-        vivarium_sys::cgroup::standalone_refusal_code(pid, program)
+    /// default refuses fail-closed; the Linux backend overrides it
+    /// with the sys probe.
+    fn exec_refusal(&self, _pid: u32, _program: &str) -> Option<&'static str> {
+        Some("domain_metrics_unavailable")
     }
     /// Positive-evidence end check for an InPlaceExec workload: the
     /// recorded main process is gone/mismatched AND its cgroup is gone
-    /// or empty. The default reads /proc + cgroupfs; tests override.
+    /// or empty. The default never reports ended (fail-closed); the
+    /// Linux backend overrides it with the /proc + cgroupfs check.
     /// Program exec'd (through the scope) as the DaemonSpawn
     /// supervisor; must dispatch `--vivarium-supervise`.
     fn supervisor_program(&self) -> std::path::PathBuf {
@@ -199,47 +186,13 @@ pub trait Backend: Send + Sync + 'static {
     }
     fn exec_workload_ended(
         &self,
-        root_pid: Option<u32>,
-        root_start_ticks: Option<u64>,
-        boot_id: Option<&str>,
-        cgroup: Option<&str>,
+        _root_pid: Option<u32>,
+        _root_start_ticks: Option<u64>,
+        _boot_id: Option<&str>,
+        _cgroup: Option<&str>,
     ) -> bool {
-        exec_ended_default(root_pid, root_start_ticks, boot_id, cgroup)
+        false
     }
-}
-
-/// Positive-evidence end check (F9/D7): release only on genuinely
-/// empty/absent scope cgroup with the recorded pid gone/mismatched;
-/// unreadable populated evidence keeps holding.
-fn exec_ended_default(
-    root_pid: Option<u32>,
-    root_start_ticks: Option<u64>,
-    boot_id: Option<&str>,
-    cgroup: Option<&str>,
-) -> bool {
-    use vivarium_sys::cgroup::PopulatedState;
-    let cgroup_ended = |group: Option<&str>| match group {
-        Some(group) => matches!(
-            vivarium_sys::cgroup::populated_state_of(group),
-            PopulatedState::Empty | PopulatedState::Absent
-        ),
-        None => true,
-    };
-    let Some(pid) = root_pid else {
-        return cgroup_ended(cgroup);
-    };
-    let boot_now = vivarium_sys::ownership::boot_id().unwrap_or_default();
-    if boot_id.is_some_and(|boot| boot != boot_now) {
-        return true;
-    }
-    let alive = vivarium_sys::procfs::evidence(pid)
-        .ok()
-        .flatten()
-        .is_some_and(|evidence| Some(evidence.process.start_ticks) == root_start_ticks);
-    if alive {
-        return false;
-    }
-    cgroup_ended(cgroup)
 }
 
 pub struct Launch<'a> {
@@ -301,7 +254,7 @@ impl<B: Backend> Daemon<B> {
     pub fn serve(self) -> Result<()> {
         self.paths.prepare()?;
         let socket = Socket::bind(&self.paths.socket, &self.paths.runtime.join("daemon.lock"))?;
-        let (sender, messages) = crate::rpc::scheduler_channel(128);
+        let (sender, messages) = crate::rpc::scheduler_channel(SCHEDULER_CHANNEL_CAPACITY);
         let mut engine = Engine::new(self.backend, self.paths)?;
         let worker = std::thread::Builder::new()
             .name("vivarium-scheduler".into())
@@ -448,13 +401,6 @@ fn admission_reserve(
     }
 }
 
-fn has_capacity_reason(agent: &Agent) -> bool {
-    agent
-        .reason
-        .as_deref()
-        .is_some_and(|reason| reason.starts_with(Reason::ReservationExceedsCapacity.as_str()))
-}
-
 /// History-quantile estimator shared by run/exec/spawn (D96).
 fn estimate_from_store(
     store: &crate::store::Store,
@@ -544,18 +490,10 @@ fn reservation_rpc(error: ReservationError) -> RpcError {
     }
 }
 
-fn random_hex(bytes: usize) -> Result<String> {
-    let mut buffer = vec![0u8; bytes];
-    getrandom::getrandom(&mut buffer).map_err(|_| anyhow!("cannot generate random bytes"))?;
-    Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
 fn exec_params_hash(agent: &str, worktree: &Path, pid: u32, reserve: u64) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in format!("{agent}:{}:{pid}:{reserve}", worktree.display()).bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = vivarium_core::history::fnv1a64(
+        format!("{agent}:{}:{pid}:{reserve}", worktree.display()).as_bytes(),
+    );
     format!("{hash:016x}")
 }
 
@@ -1113,7 +1051,9 @@ impl<B: Backend> Engine<B> {
             boot_id,
             signature,
         } = prepared;
-        if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128 {
+        if request.idempotency_key.is_empty()
+            || request.idempotency_key.len() > MAX_IDEMPOTENCY_KEY_LEN
+        {
             return Err(RpcError::invalid());
         }
         let io_mode = match request.io_mode.as_str() {
@@ -1148,7 +1088,7 @@ impl<B: Backend> Engine<B> {
             .clone()
             .filter(|token| !token.is_empty());
         if let Some(token) = &presented {
-            if !(16..=128).contains(&token.len()) {
+            if !(MIN_LEASE_TOKEN_LEN..=MAX_LEASE_TOKEN_LEN).contains(&token.len()) {
                 return Err(RpcError::invalid());
             }
         }
@@ -1190,10 +1130,17 @@ impl<B: Backend> Engine<B> {
         // Create (or idempotency-replay) the Queued reservation.
         let (token_plain, fresh) = match &presented {
             Some(token) => (token.clone(), false),
-            None => (random_hex(16).map_err(public_error)?, true),
+            None => (
+                vivarium_sys::random_hex_bytes(16)
+                    .map_err(|_| anyhow!("cannot generate random bytes"))
+                    .map_err(public_error)?,
+                true,
+            ),
         };
         let params_hash = exec_params_hash(&request.agent, &request.worktree, request.pid, reserve);
-        let candidate = random_hex(6).map_err(public_error)?;
+        let candidate = vivarium_sys::random_hex_bytes(6)
+            .map_err(|_| anyhow!("cannot generate random bytes"))
+            .map_err(public_error)?;
         let created = self
             .store
             .create_reservation(
@@ -1236,13 +1183,12 @@ impl<B: Backend> Engine<B> {
         let fields = match self.store.ownership_fields(&agent).map_err(public_error)? {
             Some(fields) => fields,
             None => {
-                let owner_nonce = random_hex(32).map_err(public_error)?;
+                let owner_nonce = vivarium_sys::random_hex_bytes(32)
+                    .map_err(|_| anyhow!("cannot generate random bytes"))
+                    .map_err(public_error)?;
                 let unit = vivarium_sys::tmux::unit(&agent);
-                let cgroup = format!(
-                    "/user.slice/user-{}.slice/{}/{unit}",
-                    vivarium_sys::current_uid(),
-                    self.startup_slice
-                );
+                let cgroup = vivarium_sys::cgroup::agent_scope_path(&self.startup_slice, &unit)
+                    .unwrap_or_default();
                 if let Err(err) = self.store.record_in_place_ownership(
                     &agent,
                     current.generation,
@@ -1400,11 +1346,8 @@ impl<B: Backend> Engine<B> {
                 // Refresh the ownership generation to the claimed one.
                 let unit = vivarium_sys::tmux::unit(&fields.agent);
                 let cgroup = fields.cgroup.clone().unwrap_or_else(|| {
-                    format!(
-                        "/user.slice/user-{}.slice/{}/{unit}",
-                        vivarium_sys::current_uid(),
-                        self.startup_slice
-                    )
+                    vivarium_sys::cgroup::agent_scope_path(&self.startup_slice, &unit)
+                        .unwrap_or_default()
                 });
                 if let Err(err) = self.store.record_in_place_ownership(
                     &fields.agent,
@@ -1468,7 +1411,9 @@ impl<B: Backend> Engine<B> {
         let Some(signature) = signature.filter(|s| !s.is_empty()) else {
             return;
         };
-        let path = Path::new("/sys/fs/cgroup").join(cgroup_rel.trim_start_matches('/'));
+        let Some(path) = vivarium_sys::cgroup::absolute(cgroup_rel) else {
+            return;
+        };
         let Ok(text) = std::fs::read_to_string(path.join("memory.peak")) else {
             return;
         };
@@ -1887,7 +1832,7 @@ impl<B: Backend> Engine<B> {
                 }),
         };
         agent.state = state;
-        agent.reason = Some(reason.into());
+        agent.set_reason(Some(reason.into()));
         agent.outcome = history.as_ref().map(|sample| sample.outcome);
         let ended = agent.ownership.is_none()
             && matches!(
@@ -2120,8 +2065,8 @@ impl<B: Backend> Engine<B> {
                 sources.priority = ResourceSource::Default;
                 Priority::Interactive
             });
-        let mut random = [0u8; 6];
-        getrandom::getrandom(&mut random).map_err(|_| anyhow!("cannot generate an agent ID"))?;
+        let random =
+            vivarium_sys::random_bytes(6).map_err(|_| anyhow!("cannot generate an agent ID"))?;
         let id = AgentId(random.iter().map(|byte| format!("{byte:02x}")).collect());
         if self.agents.contains_key(&id) {
             bail!("agent ID collision, please retry");
@@ -2148,6 +2093,7 @@ impl<B: Backend> Engine<B> {
             launch: None,
             outcome: None,
             reason: None,
+            capacity_reason: false,
             throttle: Throttle::default(),
             stop_intent: None,
             pending_restart: None,
@@ -2438,7 +2384,7 @@ impl<B: Backend> Engine<B> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
-        if !valid_terminal || term.is_empty() || term.len() > 128 {
+        if !valid_terminal || term.is_empty() || term.len() > MAX_TERM_LEN {
             bail!("run attach from a valid terminal");
         }
         self.get(id)?.ownership.context("agent is not running")

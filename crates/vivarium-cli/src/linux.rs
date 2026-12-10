@@ -7,6 +7,7 @@ use vivarium_core::config::{AdmissionConfig, Config};
 use vivarium_core::gate::{BuildCgroup, BuildUsage};
 use vivarium_core::{AgentId, Metric, OwnershipRecord, Platform, PlatformError};
 use vivarium_daemon::{Backend, Client, Launch, Paths};
+use vivarium_sys::worktree::{CheckpointRegistration, RestoreOutcome, RestoreUpdate};
 use vivarium_sys::{worktree, LinuxPlatform};
 
 pub struct Linux(LinuxPlatform);
@@ -32,6 +33,63 @@ impl Backend for Linux {
         copy: &[String],
     ) -> Result<std::path::PathBuf> {
         Ok(worktree::create(repo, id, copy)?)
+    }
+
+    fn verify_worktree(
+        &self,
+        repo: &Path,
+        id: &AgentId,
+        path: &Path,
+        setup_required: bool,
+    ) -> Result<()> {
+        Ok(worktree::verify_persisted(repo, id, path, setup_required)?)
+    }
+
+    fn snapshot(
+        &self,
+        record: &OwnershipRecord,
+        copy: &[String],
+        registration: &dyn CheckpointRegistration,
+    ) -> Result<u64> {
+        Ok(worktree::snapshot_registered(
+            &record.worktree,
+            &record.agent,
+            copy,
+            registration,
+        )?)
+    }
+
+    fn restore(
+        &self,
+        worktree_path: &Path,
+        id: &AgentId,
+        cp: u64,
+        copy: &[String],
+        registration: &dyn CheckpointRegistration,
+        mut journal: impl FnMut(RestoreUpdate<'_>) -> Result<()>,
+    ) -> Result<RestoreOutcome> {
+        Ok(worktree::restore_registered(
+            worktree_path,
+            id,
+            cp,
+            copy,
+            registration,
+            |update| journal(update).map_err(|err| PlatformError::Other(err.to_string())),
+        )?)
+    }
+
+    fn exec_refusal(&self, pid: u32, program: &str) -> Option<&'static str> {
+        vivarium_sys::cgroup::standalone_refusal_code(pid, program)
+    }
+
+    fn exec_workload_ended(
+        &self,
+        root_pid: Option<u32>,
+        root_start_ticks: Option<u64>,
+        boot_id: Option<&str>,
+        cgroup: Option<&str>,
+    ) -> bool {
+        exec_ended_linux(root_pid, root_start_ticks, boot_id, cgroup)
     }
 
     fn launch(
@@ -122,6 +180,42 @@ impl Backend for Linux {
             .env("TERM", term);
         command
     }
+}
+
+/// Positive-evidence end check (F9/D7), Linux implementation:
+/// release only on genuinely empty/absent scope cgroup with the
+/// recorded pid gone/mismatched; unreadable populated evidence
+/// keeps holding. Lives here (cli boundary) so the daemon trait
+/// default can stay fail-closed without touching /proc itself.
+fn exec_ended_linux(
+    root_pid: Option<u32>,
+    root_start_ticks: Option<u64>,
+    boot_id: Option<&str>,
+    cgroup: Option<&str>,
+) -> bool {
+    use vivarium_sys::cgroup::PopulatedState;
+    let cgroup_ended = |group: Option<&str>| match group {
+        Some(group) => matches!(
+            vivarium_sys::cgroup::populated_state_of(group),
+            PopulatedState::Empty | PopulatedState::Absent
+        ),
+        None => true,
+    };
+    let Some(pid) = root_pid else {
+        return cgroup_ended(cgroup);
+    };
+    let boot_now = vivarium_sys::ownership::boot_id().unwrap_or_default();
+    if boot_id.is_some_and(|boot| boot != boot_now) {
+        return true;
+    }
+    let alive = vivarium_sys::procfs::evidence(pid)
+        .ok()
+        .flatten()
+        .is_some_and(|evidence| Some(evidence.process.start_ticks) == root_start_ticks);
+    if alive {
+        return false;
+    }
+    cgroup_ended(cgroup)
 }
 
 pub(crate) enum DoctorProbe {

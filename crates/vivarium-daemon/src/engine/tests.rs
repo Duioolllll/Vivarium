@@ -495,6 +495,106 @@ impl Backend for FakePlatform {
     }
 }
 
+/// Backend that implements only the required methods, so the
+/// trait defaults under test apply (F-2 fail-closed defaults).
+struct MinimalBackend(FakePlatform);
+
+impl Backend for MinimalBackend {
+    fn platform(&self) -> &dyn Platform {
+        &self.0
+    }
+    fn create_worktree(&self, repo: &Path, id: &AgentId, copy: &[String]) -> Result<PathBuf> {
+        self.0.create_worktree(repo, id, copy)
+    }
+    fn launch(
+        &self,
+        spec: &Launch<'_>,
+        persist: impl FnOnce(&OwnershipRecord) -> Result<()>,
+    ) -> Result<OwnershipRecord> {
+        self.0.launch(spec, persist)
+    }
+    fn verify(&self, record: &OwnershipRecord) -> Result<()> {
+        self.0.verify(record)
+    }
+    fn register(&self, record: &OwnershipRecord) -> Result<()> {
+        self.0.register(record)
+    }
+    fn exited(&self, record: &OwnershipRecord) -> Result<bool> {
+        self.0.exited(record)
+    }
+    fn attach(&self, record: &OwnershipRecord, term: &str) -> Command {
+        self.0.attach(record, term)
+    }
+}
+
+struct NoopRegistration;
+
+impl CheckpointRegistration for NoopRegistration {
+    fn prepare(&self, minimum: u64, _: &str) -> Result<u64, PlatformError> {
+        Ok(minimum)
+    }
+    fn complete(&self, _: u64) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn backend_defaults_fail_closed_without_linux_work() {
+    let backend = MinimalBackend(FakePlatform::default());
+    assert_eq!(
+        backend.exec_refusal(std::process::id(), "/bin/cat"),
+        Some("domain_metrics_unavailable")
+    );
+    assert!(!backend.exec_workload_ended(None, None, None, None));
+    let dir = TempDir::new().unwrap();
+    let err = backend
+        .verify_worktree(dir.path(), &AgentId("a1".into()), dir.path(), false)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("unavailable"), "{err}");
+    let record = record("a1", dir.path());
+    let err = backend
+        .snapshot(&record, &[], &NoopRegistration)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("unavailable"), "{err}");
+    let err = backend
+        .restore(
+            dir.path(),
+            &AgentId("a1".into()),
+            1,
+            &[],
+            &NoopRegistration,
+            |_| Ok(()),
+        )
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("unavailable"), "{err}");
+}
+
+#[test]
+fn exec_params_hash_matches_known_fnv_vector() {
+    // DB-persisted values must not change when the loop moved to
+    // vivarium_core::history::fnv1a64 (FNV-1a 64 of the formatted
+    // "codex:/repo:4242:268435456" params string).
+    assert_eq!(
+        exec_params_hash("codex", Path::new("/repo"), 4242, 268_435_456),
+        "f74fce3575584ffa"
+    );
+}
+
+#[test]
+fn capacity_reason_flag_tracks_reason_without_reparsing() {
+    let dir = TempDir::new().unwrap();
+    let mut agent = row(dir.path());
+    agent.set_reason(Some("reservation_exceeds_capacity (5 MiB)".into()));
+    assert!(agent.capacity_reason);
+    agent.set_reason(Some("queue_order".into()));
+    assert!(!agent.capacity_reason);
+    agent.set_reason(None);
+    assert!(!agent.capacity_reason);
+}
+
 fn request(
     engine: &mut Engine<FakePlatform>,
     method: &str,
@@ -582,6 +682,7 @@ pub(super) fn row(dir: &Path) -> Agent {
         launch: None,
         outcome: None,
         reason: None,
+        capacity_reason: false,
         throttle: Throttle::default(),
         stop_intent: None,
         pending_restart: None,

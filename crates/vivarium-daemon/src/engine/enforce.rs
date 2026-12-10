@@ -459,7 +459,7 @@ impl<B: Backend> Engine<B> {
                 if !decision.admitted() {
                     let agent = self.get(&decision.id)?;
                     if (decision.reason == Reason::ReservationExceedsCapacity
-                        || has_capacity_reason(&agent))
+                        || agent.capacity_reason)
                         && self.update_queue_reason(agent, decision.reason, &decision.memory)?
                     {
                         self.record_admission(
@@ -704,7 +704,7 @@ impl<B: Backend> Engine<B> {
                 let agent = self.agents.get(id)?;
                 let reason = if memory.exceeds_capacity(bytes) {
                     Reason::ReservationExceedsCapacity
-                } else if has_capacity_reason(agent) {
+                } else if agent.capacity_reason {
                     Reason::QueueOrder
                 } else {
                     return None;

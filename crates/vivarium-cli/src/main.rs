@@ -388,8 +388,7 @@ fn lifecycle_call<T: serde::de::DeserializeOwned>(
     method: &str,
     mut params: Value,
 ) -> Result<T> {
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes)
+    let mut bytes = vivarium_sys::random_bytes(16)
         .map_err(|_| anyhow::anyhow!("cannot generate a request ID"))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;

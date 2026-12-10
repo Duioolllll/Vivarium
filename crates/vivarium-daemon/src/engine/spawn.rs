@@ -595,9 +595,8 @@ impl<B: super::Backend> Engine<B> {
             supervisor_pid: ready.pid,
             supervisor_ticks: ready.ticks,
         };
-        write_json_file(&slot_dir.join(vivarium_sys::spawn::GO_FILE), &go).map_err(|err| {
+        write_json_file(&slot_dir.join(vivarium_sys::spawn::GO_FILE), &go).inspect_err(|_| {
             let _ = child.kill();
-            err
         })?;
         let (workload_pid, workload_ticks) = wait_started(&slot_dir);
         let worker = SpawnWorker {
@@ -1031,7 +1030,7 @@ impl<B: super::Backend> Engine<B> {
             && process_gone(worker.supervisor_pid, Some(worker.supervisor_ticks))
             && worker
                 .workload_pid
-                .is_none_or(|pid| process_gone(pid, worker.workload_ticks))
+                .map_or(true, |pid| process_gone(pid, worker.workload_ticks))
         {
             let _ = self
                 .store

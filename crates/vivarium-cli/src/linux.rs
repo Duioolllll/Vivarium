@@ -153,11 +153,9 @@ struct DaemonDoctor {
 
 fn local_admission_config() -> Result<AdmissionConfig> {
     let path = crate::init::save::config_path()?;
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(contents) => Some(contents),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
-    };
+    // Metadata-checked read: a FIFO/symlink config must refuse
+    // fast instead of blocking in read_to_string (onboarding test).
+    let contents = crate::init::save::read_optional(&path)?;
     Ok(Config::from_toml(contents.as_deref(), None)?.admission)
 }
 
@@ -167,7 +165,7 @@ fn local_slice_name() -> String {
     let Ok(path) = crate::init::save::config_path() else {
         return vivarium_core::config::DEFAULT_SLICE_NAME.to_owned();
     };
-    let contents = std::fs::read_to_string(&path).ok();
+    let contents = crate::init::save::read_optional(&path).ok().flatten();
     Config::from_toml(contents.as_deref(), None)
         .map(|config| config.slice)
         .unwrap_or_else(|_| vivarium_core::config::DEFAULT_SLICE_NAME.to_owned())

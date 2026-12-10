@@ -197,7 +197,7 @@ fn argv_bytes_round_trip() {
         "import os,sys\nfor a in sys.argv[1:]:\n b=os.fsencode(a); print(f'{len(b)}:{b.hex()}')\n",
     )
     .unwrap();
-    let weird = vec![0xffu8, 0xfe, b'$', 0x00 + b'a'];
+    let weird = vec![0xffu8, 0xfe, b'$', b'a'];
     slot.write_spec(&spec(
         vec![
             b"/usr/bin/python3".to_vec(),

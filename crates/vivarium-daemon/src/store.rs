@@ -1060,8 +1060,11 @@ impl Store {
         Ok(())
     }
 
+    /// (exit_code, signal, raw_status) as delivered by the supervisor.
+    pub(crate) type SpawnExit = (Option<i32>, Option<i32>, i32);
+
     /// The recorded exit for a DaemonSpawn worker, if delivered.
-    pub fn spawn_exit(&self, worker_id: &str) -> Result<Option<(Option<i32>, Option<i32>, i32)>> {
+    pub fn spawn_exit(&self, worker_id: &str) -> Result<Option<SpawnExit>> {
         let row = self
             .0
             .query_row(

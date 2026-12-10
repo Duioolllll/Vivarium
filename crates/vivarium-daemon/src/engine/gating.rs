@@ -490,6 +490,12 @@ impl<B: Backend> Engine<B> {
         match self.store.reservations_in_states(&states) {
             Ok(records) => {
                 for record in records {
+                    // F4: exec/spawn reservations are counted once via
+                    // the Admission ledger (recover/recover_spawns);
+                    // explicit holds here would double-count them.
+                    if record.id.starts_with("exec-") || record.id.starts_with("spawn-") {
+                        continue;
+                    }
                     let starting =
                         record.state == vivarium_core::runtime_model::ReservationState::Starting;
                     self.admission

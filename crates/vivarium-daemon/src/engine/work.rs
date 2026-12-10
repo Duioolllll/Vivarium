@@ -371,6 +371,7 @@ impl<B: Backend> Engine<B> {
                     method,
                     params,
                     deadline,
+                    peer_pid,
                     reply,
                     fds,
                 }) => {
@@ -379,7 +380,15 @@ impl<B: Backend> Engine<B> {
                     if Instant::now() >= deadline && !crate::rpc::required(&method) {
                         let _ = reply.send(Err(RpcError::timeout()));
                     } else {
-                        self.dispatch_before(client, &method, params, reply, Some(deadline), fds);
+                        self.dispatch_before(
+                            client,
+                            &method,
+                            params,
+                            reply,
+                            Some(deadline),
+                            peer_pid,
+                            fds,
+                        );
                     }
                 }
                 Ok(Message::Events { after, reply }) => {
@@ -418,7 +427,7 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn dispatch(&mut self, client: u64, method: &str, params: Value, reply: Responder) {
-        self.dispatch_before(client, method, params, reply, None, Vec::new());
+        self.dispatch_before(client, method, params, reply, None, None, Vec::new());
     }
 
     fn dispatch_before(
@@ -428,6 +437,7 @@ impl<B: Backend> Engine<B> {
         params: Value,
         reply: Responder,
         deadline: Option<Instant>,
+        peer_pid: Option<u32>,
         fds: Vec<std::os::fd::OwnedFd>,
     ) {
         // A workload can open its gate connection immediately after exec,
@@ -555,7 +565,7 @@ impl<B: Backend> Engine<B> {
                 }
             }
             _ => {
-                let _ = reply.send(self.handle_with_fds(client, method, params, fds));
+                let _ = reply.send(self.handle_with_fds(client, method, params, fds, peer_pid));
                 return;
             }
         };

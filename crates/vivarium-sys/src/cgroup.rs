@@ -236,34 +236,33 @@ pub fn populated_of(group: &str) -> Option<bool> {
     populated(&path).ok()
 }
 
-/// True when any ancestor of `group` (including `group` itself, excluding
-/// the cgroup root) carries a finite `memory.max` or `memory.high`.
-fn has_finite_ancestor(root: &Path, group: &str) -> bool {
-    let finite = |dir: &Path| {
-        ["memory.max", "memory.high"].iter().any(|name| {
-            fs::read_to_string(dir.join(name)).is_ok_and(|text| {
-                let text = text.trim();
-                text != "max" && text.parse::<u64>().is_ok()
-            })
-        })
+/// Fail-closed populated evidence (F9/D7): distinguish a genuinely
+/// empty/absent cgroup (positive end evidence) from unreadable
+/// evidence (must keep holding).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopulatedState {
+    Populated,
+    Empty,
+    Absent,
+    Unreadable,
+}
+
+pub fn populated_state_of(group: &str) -> PopulatedState {
+    let Some(path) = absolute(group) else {
+        return PopulatedState::Unreadable;
     };
-    let rel = group.strip_prefix('/').unwrap_or(group);
-    let mut path = root.to_path_buf();
-    if finite(&path.join(rel)) {
-        return true;
-    }
-    let mut current = Path::new(rel).to_path_buf();
-    while let Some(parent) = current.parent() {
-        if parent.as_os_str().is_empty() {
-            break;
+    populated_state_at(&path)
+}
+
+fn populated_state_at(path: &Path) -> PopulatedState {
+    match populated(path) {
+        Ok(true) => PopulatedState::Populated,
+        Ok(false) => PopulatedState::Empty,
+        Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            PopulatedState::Absent
         }
-        path = root.join(parent);
-        if finite(&path) {
-            return true;
-        }
-        current = parent.to_path_buf();
+        Err(_) => PopulatedState::Unreadable,
     }
-    false
 }
 
 /// Standalone placement probe for `vivarium exec` (ARCH §2.1 step 4,
@@ -272,20 +271,63 @@ fn has_finite_ancestor(root: &Path, group: &str) -> bool {
 /// cgroup v2 unified, Windows binary, systemd user manager present, and
 /// no finite ancestor limit the workload would escape by moving.
 pub fn standalone_refusal_code(pid: u32, program: &str) -> Option<&'static str> {
-    if !unified() {
+    // F10 fail-closed: unreadable evidence or limits refuse with
+    // domain_metrics_unavailable instead of failing open.
+    let group = match procfs::evidence(pid) {
+        Ok(Some(evidence)) => evidence.cgroup,
+        _ => None,
+    };
+    refusal_from_parts(
+        unified(),
+        is_windows_program(program),
+        systemd_user_present(),
+        group.as_deref(),
+        finite_ancestor_of(group.as_deref()),
+    )
+}
+
+fn finite_ancestor_of(group: Option<&str>) -> Result<bool, ()> {
+    let Some(group) = group else {
+        return Err(());
+    };
+    finite_ancestor_at(Path::new(MOUNT), group)
+}
+
+fn finite_ancestor_at(root: &Path, group: &str) -> Result<bool, ()> {
+    let rel = group.strip_prefix('/').unwrap_or(group);
+    let slice_path = root.join(rel);
+    match memory_limits(&slice_path, root) {
+        Ok(limits) => Ok(!limits.is_empty()),
+        Err(_) => Err(()),
+    }
+}
+
+/// Pure refusal decision (F10): unknown/unreadable placement facts
+/// refuse fail-closed instead of reading as "no refusal".
+fn refusal_from_parts(
+    unified: bool,
+    windows: bool,
+    systemd_user: bool,
+    group: Option<&str>,
+    finite_ancestor: Result<bool, ()>,
+) -> Option<&'static str> {
+    if !unified {
         return Some("cgroup_v1");
     }
-    if is_windows_program(program) {
+    if windows {
         return Some("windows_binary");
     }
-    if !systemd_user_present() {
+    if !systemd_user {
         return Some("no_systemd_user");
     }
-    let group = procfs::evidence(pid).ok()??.cgroup.unwrap_or_default();
-    if has_finite_ancestor(Path::new(MOUNT), &group) {
-        return Some("parent_limit_escape");
+    if group.is_none() {
+        return Some("domain_metrics_unavailable");
     }
-    None
+    match finite_ancestor {
+        Ok(true) => Some("parent_limit_escape"),
+        Ok(false) => None,
+        Err(()) => Some("domain_metrics_unavailable"),
+    }
 }
 
 fn systemd_user_present() -> bool {
@@ -834,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn finite_ancestor_walk_detects_limits_and_ignores_max() {
+    fn finite_ancestor_at_detects_limits_and_refuses_unreadable() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let user = root.join("user.slice");
@@ -843,28 +885,76 @@ mod tests {
         for dir in [&user, leaf.parent().unwrap(), &leaf] {
             fs::write(dir.join("memory.max"), "max").unwrap();
             fs::write(dir.join("memory.high"), "max").unwrap();
+            fs::write(dir.join("memory.current"), "0").unwrap();
         }
-        assert!(!has_finite_ancestor(
-            root,
-            "/user.slice/user-1000.slice/app.scope"
-        ));
+        assert_eq!(
+            finite_ancestor_at(root, "/user.slice/user-1000.slice/app.scope"),
+            Ok(false)
+        );
         fs::write(user.join("memory.max"), "1000").unwrap();
-        assert!(has_finite_ancestor(
-            root,
-            "/user.slice/user-1000.slice/app.scope"
-        ));
-        fs::write(user.join("memory.max"), "max").unwrap();
-        fs::write(leaf.join("memory.high"), "500").unwrap();
-        assert!(has_finite_ancestor(
-            root,
-            "/user.slice/user-1000.slice/app.scope"
-        ));
-        fs::write(leaf.join("memory.high"), "max").unwrap();
-        assert!(!has_finite_ancestor(
-            root,
-            "/user.slice/user-1000.slice/app.scope"
-        ));
-        assert!(!has_finite_ancestor(root, "/"));
+        assert_eq!(
+            finite_ancestor_at(root, "/user.slice/user-1000.slice/app.scope"),
+            Ok(true)
+        );
+        // Unreadable limit file: fail closed (Err), never "not finite".
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(user.join("memory.max"), "1000").unwrap();
+        fs::set_permissions(user.join("memory.max"), fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            finite_ancestor_at(root, "/user.slice/user-1000.slice/app.scope"),
+            Err(())
+        );
+        fs::set_permissions(user.join("memory.max"), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn refusal_from_parts_fails_closed_on_unknown_facts() {
+        let ok =
+            |finite| refusal_from_parts(true, false, true, Some("/user.slice/app.scope"), finite);
+        assert_eq!(ok(Ok(false)), None);
+        assert_eq!(ok(Ok(true)), Some("parent_limit_escape"));
+        assert_eq!(ok(Err(())), Some("domain_metrics_unavailable"));
+        // No cgroup evidence at all: never fail open.
+        assert_eq!(
+            refusal_from_parts(true, false, true, None, Err(())),
+            Some("domain_metrics_unavailable")
+        );
+        assert_eq!(
+            refusal_from_parts(false, false, true, Some("/x"), Ok(false)),
+            Some("cgroup_v1")
+        );
+        assert_eq!(
+            refusal_from_parts(true, true, true, Some("/x"), Ok(false)),
+            Some("windows_binary")
+        );
+        assert_eq!(
+            refusal_from_parts(true, false, false, Some("/x"), Ok(false)),
+            Some("no_systemd_user")
+        );
+    }
+
+    #[test]
+    fn populated_state_distinguishes_empty_absent_and_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = dir.path().join("g.scope");
+        fs::create_dir_all(&group).unwrap();
+        assert_eq!(populated_state_at(&group), PopulatedState::Absent);
+        fs::write(group.join("cgroup.events"), "populated 0\n").unwrap();
+        assert_eq!(populated_state_at(&group), PopulatedState::Empty);
+        fs::write(group.join("cgroup.events"), "populated 1\n").unwrap();
+        assert_eq!(populated_state_at(&group), PopulatedState::Populated);
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            group.join("cgroup.events"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        assert_eq!(populated_state_at(&group), PopulatedState::Unreadable);
+        fs::set_permissions(
+            group.join("cgroup.events"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
     }
 
     #[test]

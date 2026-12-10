@@ -190,6 +190,7 @@ pub(crate) enum Message {
         method: String,
         params: Value,
         deadline: Instant,
+        peer_pid: Option<u32>,
         reply: mpsc::Sender<Result<Reply, RpcError>>,
         /// SCM_RIGHTS descriptors attached to this request line
         /// (DaemonSpawn stdio fds, ARCH §2.4); empty for plain calls.
@@ -320,6 +321,7 @@ fn call(
     method: &str,
     params: Value,
     deadline: Instant,
+    peer_pid: Option<u32>,
     fds: Vec<std::os::fd::OwnedFd>,
 ) -> Result<Reply, RpcError> {
     let (reply, wait) = mpsc::channel();
@@ -335,6 +337,7 @@ fn call(
         method: method.to_owned(),
         params,
         deadline,
+        peer_pid,
         reply,
         fds,
     };
@@ -500,6 +503,8 @@ struct Session<'a> {
     slot: Slot,
     gate: GateState,
     timed_out: bool,
+    /// SO_PEERCRED pid of the connecting process (B2 identity binding).
+    peer_pid: Option<u32>,
     /// A DaemonSpawn worker is attached on this connection: it must
     /// not idle-expire (the daemon applies client-loss policy only
     /// on real disconnect).
@@ -565,7 +570,15 @@ impl Session<'_> {
                 .acquire()
                 .ok_or_else(|| overload(method))?;
         }
-        let reply = call(self.scheduler, self.id, method, params, deadline, fds);
+        let reply = call(
+            self.scheduler,
+            self.id,
+            method,
+            params,
+            deadline,
+            self.peer_pid,
+            fds,
+        );
         if matches!(method, "worker.start" | "worker.attach_client")
             && matches!(&reply, Ok(Reply::Value(_)) | Ok(Reply::ValueWithFds(_, _)))
         {
@@ -617,6 +630,7 @@ fn refuse(mut stream: UnixStream) {
 pub(crate) fn connection(stream: UnixStream, client: u64, scheduler: Scheduler) -> Result<()> {
     let limits = ConnectionLimits::default();
     let slot = limits.ordinary.acquire().unwrap();
+    let peer = peer_pid(&stream);
     serve_connection(
         stream,
         Session {
@@ -627,6 +641,7 @@ pub(crate) fn connection(stream: UnixStream, client: u64, scheduler: Scheduler) 
             gate: GateState::Idle,
             timed_out: false,
             attached: false,
+            peer_pid: peer,
         },
         Instant::now(),
     )
@@ -940,6 +955,7 @@ fn start_client(
                 gate: GateState::Idle,
                 timed_out: false,
                 attached: false,
+                peer_pid: peer_pid(&stream),
             };
             let _ = serve_connection(stream, session, admitted);
         })
@@ -949,6 +965,28 @@ fn start_client(
 impl Drop for Socket {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Peer pid from SO_PEERCRED (B2): `Some` only for a live,
+/// positive pid; `None` leaves binding to the uid check alone.
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: cred/len describe a writable ucred for getsockopt.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 && cred.pid > 0 {
+        Some(cred.pid as u32)
+    } else {
+        None
     }
 }
 
@@ -1409,6 +1447,7 @@ mod tests {
                 method: "run".into(),
                 params: json!({}),
                 deadline: Instant::now() + Duration::from_secs(2),
+                peer_pid: None,
                 reply,
                 fds: Vec::new(),
             })

@@ -383,6 +383,81 @@ fn random_reservation_id() -> Result<String, ReservationError> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// SHA-256 hex digest (compact FIPS 180-4 implementation used only
+/// for lease-token hashing; no new dependency).
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+        );
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    state.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+/// Hash a lease token for storage/comparison (M-9): the DB holds
+/// only this digest, never the plaintext token.
+pub(crate) fn hash_lease_token(token: &str) -> String {
+    sha256_hex(token.as_bytes())
+}
+
 pub(crate) struct Store(Connection);
 
 pub(crate) struct PendingRestore {
@@ -746,6 +821,25 @@ impl Store {
             tx.pragma_update(None, "user_version", 11)?;
             tx.commit()?;
         }
+        // M-9 legacy upgrade: rehash any plaintext lease tokens
+        // stored by older builds (our tokens are 32 hex chars;
+        // digests are 64). Idempotent: hashed rows are skipped.
+        {
+            let mut stmt = db.prepare(
+                "SELECT id, lease_token_hash FROM reservations
+                 WHERE lease_token_hash IS NOT NULL AND length(lease_token_hash) != 64",
+            )?;
+            let legacy: Vec<(String, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for (id, token) in legacy {
+                db.execute(
+                    "UPDATE reservations SET lease_token_hash = ?1 WHERE id = ?2",
+                    params![hash_lease_token(&token), id],
+                )?;
+            }
+        }
         Ok(Self(db))
     }
 
@@ -953,6 +1047,46 @@ impl Store {
             fields.push(row?);
         }
         Ok(fields)
+    }
+
+    /// InPlace ownership row for a workload identity (B3 dedup):
+    /// (root_pid, root_start_ticks, boot_id) must all match.
+    pub fn in_place_by_identity(
+        &self,
+        root_pid: u32,
+        root_start_ticks: u64,
+        boot_id: &str,
+    ) -> Result<Option<OwnershipFields>> {
+        let row = self
+            .0
+            .query_row(
+                "SELECT agent, generation, placement, launch, leg, owner_nonce,
+                        boot_id, cgroup_inode, host_cgroup, root_pid,
+                        root_start_ticks, cgroup
+                 FROM agent_ownership
+                 WHERE leg = 'in_place' AND root_pid = ?1
+                   AND root_start_ticks = ?2 AND boot_id = ?3
+                 ORDER BY generation DESC LIMIT 1",
+                params![i64::from(root_pid), root_start_ticks as i64, boot_id],
+                |row| {
+                    Ok(OwnershipFields {
+                        agent: AgentId(row.get(0)?),
+                        generation: row.get(1)?,
+                        placement: row.get(2)?,
+                        launch: row.get(3)?,
+                        leg: row.get(4)?,
+                        owner_nonce: row.get(5)?,
+                        boot_id: row.get(6)?,
+                        cgroup_inode: row.get(7)?,
+                        host_cgroup: row.get(8)?,
+                        root_pid: row.get(9)?,
+                        root_start_ticks: row.get(10)?,
+                        cgroup: row.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 
     /// Record the actual scope cgroup path + inode once daemon tracking
@@ -2044,7 +2178,7 @@ impl Store {
             generation: 1,
             state: ReservationState::Queued,
             reserved_bytes: new.reserved_bytes,
-            lease_token_hash: new.lease_token_hash.clone(),
+            lease_token_hash: new.lease_token_hash.as_ref().map(|t| hash_lease_token(t)),
             ttl_s,
             expires_at: None,
             idempotency_key: new.idempotency_key.clone(),
@@ -2195,7 +2329,8 @@ impl Store {
             .reservation(id)?
             .ok_or_else(|| ReservationError::NotFound(id.to_string()))?;
         if let Some(stored) = &current.lease_token_hash {
-            if lease_token_hash != Some(stored.as_str()) {
+            let presented = lease_token_hash.map(hash_lease_token);
+            if presented.as_deref() != Some(stored.as_str()) {
                 return Err(ReservationError::LeaseMismatch(id.to_string()));
             }
         }
@@ -3885,6 +4020,68 @@ mod tests {
             store.spawn_exit("spawn-b2c3d4").unwrap(),
             Some((Some(7), None, 7 << 8))
         );
+    }
+
+    #[test]
+    fn lease_tokens_are_stored_hashed_and_legacy_rows_rehashed() {
+        // M-9: only the SHA-256 digest is stored; claim compares
+        // digests; legacy plaintext rows are rehashed on open.
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            let mut record = new_reservation("hashed", 100);
+            record.lease_token_hash = Some("plain-token-123".into());
+            let created = store.create_reservation(record, 1000).unwrap();
+            assert_eq!(
+                created.lease_token_hash.as_deref(),
+                Some(hash_lease_token("plain-token-123").as_str())
+            );
+            assert_ne!(created.lease_token_hash.as_deref(), Some("plain-token-123"));
+            let fitted = store
+                .fit_reservation("hashed", Some(created.generation), 1001)
+                .unwrap();
+            assert!(store
+                .claim_reservation("hashed", Some("wrong"), Some(fitted.generation), 1002)
+                .is_err());
+            store
+                .claim_reservation(
+                    "hashed",
+                    Some("plain-token-123"),
+                    Some(fitted.generation),
+                    1003,
+                )
+                .unwrap();
+        }
+        // Legacy plaintext row inserted directly (pre-M-9 shape) is
+        // rehashed on reopen and still claims with the plaintext.
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute(
+                "INSERT INTO reservations (id, generation, state, reserved_bytes, lease_token_hash, ttl_s, expires_at, idempotency_key, params_hash, created_at, updated_at, diagnostic)
+                 VALUES ('legacy', 1, 'reserved', 100, 'legacy-token', 60, NULL, NULL, 'h', 1000, 1000, NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let legacy = store.reservation("legacy").unwrap().unwrap();
+        assert_eq!(
+            legacy.lease_token_hash.as_deref(),
+            Some(hash_lease_token("legacy-token").as_str())
+        );
+        store
+            .claim_reservation(
+                "legacy",
+                Some("legacy-token"),
+                Some(legacy.generation),
+                2000,
+            )
+            .unwrap();
     }
 
     #[test]

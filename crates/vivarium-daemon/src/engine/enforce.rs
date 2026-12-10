@@ -407,15 +407,29 @@ impl<B: Backend> Engine<B> {
             self.refresh_agent_admission_usage();
             let sample = self.admission_sample(host, memory_psi);
             while self.workers.lifecycle_available() {
-                let Some(decision) = self.admission.retry_next_eligible(sample.clone(), |id| {
-                    !self.flights.contains_key(id)
-                        && !self
-                            .spawns
-                            .values()
-                            .any(|w| w.pending.is_some() && &w.agent == id)
-                }) else {
+                let Some(decision) = self
+                    .admission
+                    .retry_next_eligible(sample.clone(), |id| !self.flights.contains_key(id))
+                else {
                     break;
                 };
+                // E2-R3: DaemonSpawn queue entries share this decide
+                // order. A pending spawn has no Agent row: when the
+                // head is a spawn, promotion happens in
+                // reconcile_spawns (recheck) — never apply_admission.
+                let is_pending_spawn = self
+                    .spawns
+                    .values()
+                    .any(|worker| worker.pending.is_some() && worker.agent == decision.id);
+                if is_pending_spawn {
+                    self.record_admission(
+                        "admission",
+                        Some(&decision.id),
+                        decision.reason.as_str(),
+                        &decision.memory,
+                    );
+                    break;
+                }
                 if !decision.admitted() {
                     let agent = self.get(&decision.id)?;
                     if (decision.reason == Reason::ReservationExceedsCapacity

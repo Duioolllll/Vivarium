@@ -147,7 +147,7 @@ fn session_sources_and_resume_argv_match_verified_forms() {
         SessionIdSource::StructuredOutputField("session_id".to_owned())
     );
     assert!(session.can_resume);
-    let program = "/home/kimdajungboom/.local/bin/claude";
+    let program = "/opt/cli/bin/claude";
     let plan = claude.resume(&resume_request(program)).unwrap();
     assert_eq!(plan.kind, RestartKind::SessionResume);
     assert_eq!(
@@ -174,7 +174,7 @@ fn session_sources_and_resume_argv_match_verified_forms() {
         SessionIdSource::StructuredOutputField("sessionId".to_owned())
     );
     assert!(session.can_resume);
-    let program = "/home/kimdajungboom/.local/opt/vivarium-ai-cli/copilot/node_modules/.bin/copilot";
+    let program = "/opt/cli/copilot/node_modules/.bin/copilot";
     let plan = copilot.resume(&resume_request(program)).unwrap();
     assert_eq!(plan.kind, RestartKind::SessionResume);
     assert_eq!(
@@ -198,7 +198,7 @@ fn session_sources_and_resume_argv_match_verified_forms() {
         SessionIdSource::StructuredOutputField("sessionID".to_owned())
     );
     assert!(session.can_resume);
-    let program = "/home/kimdajungboom/.opencode/bin/opencode";
+    let program = "/opt/cli/opencode/bin/opencode";
     let plan = opencode.resume(&resume_request(program)).unwrap();
     assert_eq!(plan.kind, RestartKind::SessionResume);
     assert_eq!(

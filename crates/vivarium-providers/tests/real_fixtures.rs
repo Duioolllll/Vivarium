@@ -5,16 +5,21 @@
 //! with the prompt "Reply with the single word OK" in an empty temp
 //! directory. Session/thread ids are redacted to `REDACTED_SESSION_ID`
 //! and long strings truncated by the capture-side scrubber; structure
-//! and event order are the real ones. These tests fail against the
-//! v0.1 stub adapters (translate() == None, session Unavailable) and
-//! pass once the adapters consume the verified headless shapes.
+//! and event order are the real ones. The translate() assertions fail
+//! against the v0.1 stub adapters (translate() == None) and pass once
+//! the adapters consume the verified headless shapes.
+//!
+//! Resume is deliberately NOT enabled in the adapters (see CR7 at
+//! `VERIFIED_RESUME_ARGV` below): the verified resume argv forms are
+//! recorded there as data, and the tests assert the adapters still
+//! report the default NotSupported resume.
 
 use std::path::PathBuf;
 
 use vivarium_core::runtime_model::IoMode;
 use vivarium_providers::{
     ClaudeAdapter, CodexAdapter, CopilotAdapter, Detection, EventSource, LaunchRequest,
-    OpencodeAdapter, ProviderAdapter, ProviderEvent, RestartKind, ResumeRequest,
+    OpencodeAdapter, ProviderAdapter, ProviderEvent, ResumeRequest, ResumeUnsupported,
     SessionIdSource,
 };
 
@@ -113,113 +118,68 @@ fn resume_request(program: &str) -> ResumeRequest {
     }
 }
 
+/// Verified headless resume argv forms (data only, recorded
+/// 2026-12-10/11 against the real CLIs; session continuity matched
+/// on resume for codex/claude/copilot, and to the provider error
+/// for opencode).
+///
+/// CR7: enabling SessionResume for codex/claude/copilot/opencode
+/// requires a daemon headless/W-4 mode decision. A terminal agent
+/// must never be resumed with a headless argv: engine/work.rs W-4
+/// `resume_outcome` would otherwise replace a v0.1 TERMINAL agent's
+/// argv with one of these one-shot forms. Until that decision,
+/// every adapter below must keep session() Unavailable and
+/// resume() at the default NotSupported.
+const VERIFIED_RESUME_ARGV: [(&str, &str); 4] = [
+    (
+        "codex",
+        "codex exec resume --json --skip-git-repo-check <thread_id> <prompt>",
+    ),
+    (
+        "claude",
+        "claude -p --resume <session_id> --output-format stream-json --verbose --permission-mode plan <prompt>",
+    ),
+    (
+        "copilot",
+        "copilot -p --resume=<sessionId> --output-format json --no-auto-update <prompt>",
+    ),
+    (
+        "opencode",
+        "opencode run --format json --standalone -s <sessionID> <prompt>",
+    ),
+];
+
 #[test]
-fn session_sources_and_resume_argv_match_verified_forms() {
-    // codex: exec resume --json --skip-git-repo-check <id> <prompt>
-    let codex = CodexAdapter::new();
-    let session = codex.session();
-    assert_eq!(
-        session.source,
-        SessionIdSource::StructuredOutputField("thread_id".to_owned())
-    );
-    assert!(session.can_resume);
-    let plan = codex.resume(&resume_request("/usr/bin/codex")).unwrap();
-    assert_eq!(plan.kind, RestartKind::SessionResume);
-    assert_eq!(
-        plan.plan.argv,
-        vec![
-            "/usr/bin/codex",
-            "exec",
-            "resume",
-            "--json",
-            "--skip-git-repo-check",
-            "test-session-1",
-            PROMPT
-        ]
-    );
-
-    // claude: -p --resume <id> --output-format stream-json --verbose
-    // --permission-mode plan <prompt>
-    let claude = ClaudeAdapter::new();
-    let session = claude.session();
-    assert_eq!(
-        session.source,
-        SessionIdSource::StructuredOutputField("session_id".to_owned())
-    );
-    assert!(session.can_resume);
-    let program = "/opt/cli/bin/claude";
-    let plan = claude.resume(&resume_request(program)).unwrap();
-    assert_eq!(plan.kind, RestartKind::SessionResume);
-    assert_eq!(
-        plan.plan.argv,
-        vec![
-            program,
-            "-p",
-            "--resume",
-            "test-session-1",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--permission-mode",
-            "plan",
-            PROMPT
-        ]
-    );
-
-    // copilot: -p --resume=<id> --output-format json --no-auto-update <prompt>
-    let copilot = CopilotAdapter::new();
-    let session = copilot.session();
-    assert_eq!(
-        session.source,
-        SessionIdSource::StructuredOutputField("sessionId".to_owned())
-    );
-    assert!(session.can_resume);
-    let program = "/opt/cli/copilot/node_modules/.bin/copilot";
-    let plan = copilot.resume(&resume_request(program)).unwrap();
-    assert_eq!(plan.kind, RestartKind::SessionResume);
-    assert_eq!(
-        plan.plan.argv,
-        vec![
-            program,
-            "-p",
-            "--resume=test-session-1",
-            "--output-format",
-            "json",
-            "--no-auto-update",
-            PROMPT
-        ]
-    );
-
-    // opencode: run --format json --standalone -s <id> <prompt>
-    let opencode = OpencodeAdapter::new();
-    let session = opencode.session();
-    assert_eq!(
-        session.source,
-        SessionIdSource::StructuredOutputField("sessionID".to_owned())
-    );
-    assert!(session.can_resume);
-    let program = "/opt/cli/opencode/bin/opencode";
-    let plan = opencode.resume(&resume_request(program)).unwrap();
-    assert_eq!(plan.kind, RestartKind::SessionResume);
-    assert_eq!(
-        plan.plan.argv,
-        vec![
-            program,
-            "run",
-            "--format",
-            "json",
-            "--standalone",
-            "-s",
-            "test-session-1",
-            PROMPT
-        ]
-    );
+fn adapters_keep_resume_not_supported_until_cr7() {
+    // The verified argv forms above stay DATA (not code) until CR7.
+    assert_eq!(VERIFIED_RESUME_ARGV.len(), 4);
+    for (provider, argv) in VERIFIED_RESUME_ARGV {
+        assert!(argv.starts_with(provider), "{argv}");
+    }
+    let adapters: [(&str, Box<dyn ProviderAdapter>, &str); 4] = [
+        ("codex", Box::new(CodexAdapter::new()), "codex"),
+        ("claude", Box::new(ClaudeAdapter::new()), "claude"),
+        ("copilot", Box::new(CopilotAdapter::new()), "copilot"),
+        ("opencode", Box::new(OpencodeAdapter::new()), "opencode"),
+    ];
+    for (name, adapter, program) in adapters {
+        let session = adapter.session();
+        assert_eq!(session.source, SessionIdSource::Unavailable, "{name}");
+        assert!(!session.can_resume, "{name}");
+        assert_eq!(
+            adapter.resume(&resume_request(program)),
+            Err(ResumeUnsupported::NotSupported(name.to_owned())),
+            "{name}: resume must stay NotSupported until CR7"
+        );
+    }
 }
 
 #[test]
 fn resume_rejects_unsafe_session_ids() {
+    // Until CR7 the default resume() refuses every id; this pins that
+    // flag-like/empty ids can never slip through if it is enabled.
     let adapter = CodexAdapter::new();
-    let mut request = resume_request("/usr/bin/codex");
+    let mut request = resume_request("codex");
     request.session_id = "-looks-like-a-flag".to_owned();
     assert!(
         adapter.resume(&request).is_err(),

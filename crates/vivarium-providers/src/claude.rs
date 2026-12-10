@@ -35,8 +35,7 @@ use std::time::Duration;
 use crate::probe::{self, DEFAULT_VERSION_TIMEOUT};
 use crate::{
     CapabilitySet, DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter,
-    ProviderError, ProviderEvent, RestartKind, ResumePlan, ResumeRequest, ResumeUnsupported,
-    SessionIdSource, SessionSupport, StopPlan, StopStep, validate_session_id,
+    ProviderError, ProviderEvent, SessionIdSource, SessionSupport, StopPlan, StopStep,
 };
 
 /// Grace before escalation, matching the daemon's `TERM_GRACE`
@@ -143,43 +142,16 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 
     fn session(&self) -> SessionSupport {
-        // Verified 2026-12-10 (claude 2.1.339, task V02-P2-CLICOMPAT):
+        // Verified headless shape exists (2026-12-10, claude 2.1.339):
         // every stream-json event carries `session_id`, and
-        // `-p --resume <id>` continued that same session.
+        // `-p --resume <id>` continued that same session. translate()
+        // consumes that shape, but session()/resume() stay disabled:
+        // enabling SessionResume is CR7 (daemon headless/W-4 decision)
+        // — a v0.1 TERMINAL agent must never be resumed headlessly.
         SessionSupport {
-            source: SessionIdSource::StructuredOutputField("session_id".to_owned()),
-            can_resume: true,
+            source: SessionIdSource::Unavailable,
+            can_resume: false,
         }
-    }
-
-    fn resume(&self, request: &ResumeRequest) -> Result<ResumePlan, ResumeUnsupported> {
-        validate_session_id(&request.session_id)?;
-        if request.detection.executable.is_none() {
-            return Err(ResumeUnsupported::ExecutableUnavailable(
-                self.id().to_owned(),
-            ));
-        }
-        let mut argv = vec![
-            request.launch.program.clone(),
-            "-p".to_owned(),
-            "--resume".to_owned(),
-            request.session_id.clone(),
-            "--output-format".to_owned(),
-            "stream-json".to_owned(),
-            "--verbose".to_owned(),
-            "--permission-mode".to_owned(),
-            "plan".to_owned(),
-        ];
-        argv.extend(request.launch.args.iter().cloned());
-        Ok(ResumePlan {
-            kind: RestartKind::SessionResume,
-            plan: LaunchPlan {
-                argv,
-                cwd: request.launch.cwd.clone(),
-                env_allowlist: Vec::new(),
-                mode: request.launch.mode,
-            },
-        })
     }
 
     fn translate(&self, source: EventSource, line: &[u8]) -> Option<ProviderEvent> {
@@ -364,11 +336,8 @@ mod tests {
     fn session_translate_stop_match_v01_nothing() {
         let adapter = ClaudeAdapter::new();
         let session = adapter.session();
-        assert_eq!(
-            session.source,
-            SessionIdSource::StructuredOutputField("session_id".to_owned())
-        );
-        assert!(session.can_resume);
+        assert_eq!(session.source, SessionIdSource::Unavailable);
+        assert!(!session.can_resume);
         assert_eq!(session.resume_argv("s1"), None);
         // Verified headless shape: stdout result maps to turn_completed;
         // every other source stays unmapped.

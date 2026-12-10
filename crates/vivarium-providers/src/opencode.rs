@@ -17,8 +17,7 @@ use std::time::Duration;
 use crate::probe::{self, DEFAULT_VERSION_TIMEOUT};
 use crate::{
     CapabilitySet, DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter,
-    ProviderError, ProviderEvent, RestartKind, ResumePlan, ResumeRequest, ResumeUnsupported,
-    SessionIdSource, SessionSupport, StopPlan, StopStep, validate_session_id,
+    ProviderError, ProviderEvent, SessionIdSource, SessionSupport, StopPlan, StopStep,
 };
 
 /// Grace before escalation, matching the daemon's `TERM_GRACE`
@@ -107,43 +106,19 @@ impl ProviderAdapter for OpencodeAdapter {
     }
 
     fn session(&self) -> SessionSupport {
-        // Verified 2026-12-10 (opencode 2.3.2, task V02-P2-CLICOMPAT):
+        // Verified headless shape exists (2026-12-10, opencode 2.3.2):
         // `run --format json --standalone` events carry top-level
         // `sessionID`, and `-s <id>` continued that same session (to
         // the expected provider.free-limit error: no authenticated
         // provider is connected on this host, so no turn completes).
+        // translate() consumes that shape, but session()/resume() stay
+        // disabled: enabling SessionResume is CR7 (daemon headless/W-4
+        // decision) — a v0.1 TERMINAL agent must never be resumed
+        // with a headless argv.
         SessionSupport {
-            source: SessionIdSource::StructuredOutputField("sessionID".to_owned()),
-            can_resume: true,
+            source: SessionIdSource::Unavailable,
+            can_resume: false,
         }
-    }
-
-    fn resume(&self, request: &ResumeRequest) -> Result<ResumePlan, ResumeUnsupported> {
-        validate_session_id(&request.session_id)?;
-        if request.detection.executable.is_none() {
-            return Err(ResumeUnsupported::ExecutableUnavailable(
-                self.id().to_owned(),
-            ));
-        }
-        let mut argv = vec![
-            request.launch.program.clone(),
-            "run".to_owned(),
-            "--format".to_owned(),
-            "json".to_owned(),
-            "--standalone".to_owned(),
-            "-s".to_owned(),
-            request.session_id.clone(),
-        ];
-        argv.extend(request.launch.args.iter().cloned());
-        Ok(ResumePlan {
-            kind: RestartKind::SessionResume,
-            plan: LaunchPlan {
-                argv,
-                cwd: request.launch.cwd.clone(),
-                env_allowlist: Vec::new(),
-                mode: request.launch.mode,
-            },
-        })
     }
 
     fn translate(&self, source: EventSource, line: &[u8]) -> Option<ProviderEvent> {
@@ -318,11 +293,8 @@ mod tests {
         // platform sequence with TERM_GRACE (engine.rs:45).
         let adapter = OpencodeAdapter::new();
         let session = adapter.session();
-        assert_eq!(
-            session.source,
-            SessionIdSource::StructuredOutputField("sessionID".to_owned())
-        );
-        assert!(session.can_resume);
+        assert_eq!(session.source, SessionIdSource::Unavailable);
+        assert!(!session.can_resume);
         assert_eq!(session.resume_argv("s1"), None);
         for source in [
             EventSource::Stdout,

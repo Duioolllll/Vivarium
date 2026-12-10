@@ -44,6 +44,8 @@ v0.1 공개 인터페이스를 golden fixture로 고정한다. 이후 변경이 
 | 날짜 | 변경 | 근거/마이그레이션 |
 |---|---|---|
 | 2026-12-10 | 없음 (최초 고정, `feat/v0.2` @ `9b8f226`에서 통과) | — |
+| 2026-12-10 | **오류 문구 앞에 접두어가 붙음.** v0.1 `cgroup was replaced at {path}` → v0.2 `placement_changed:inode: cgroup was replaced at {path}` (`crates/vivarium-sys/src/cgroup.rs`, Placement 병합 `36b4d2d`). 종료 코드와 RPC 코드는 같음 | 원래 문구는 접두어 뒤에 그대로 남는다. 따라서 부분 문자열로 비교하는 도구는 영향이 없고, 문구 전체가 같아야 하는 비교만 깨진다. D84 fixture는 오류 코드만 고정하므로 이 변경을 잡지 못했다 (리뷰 `p2-compat-lifecycle`). 오류 문구 fixture 보강은 후속 작업 |
+| 2026-12-10 | **다운그레이드(v0.2 → v0.1): 지원 여부 미정. 현재 동작만 기록.** v0.1 바이너리는 v0.2 DB(`user_version=10`)를 오류 없이 연다. 다만 v0.2 전용 상태를 조용히 버리거나 무시한다: `pending_restart`, slot의 v0.2 필드, exec 예약 추적, `agent_ownership` 갱신. v0.2 전용 설정 키(`slice`, `admission.on_capacity_lost`, `scheduler.aging_s`)가 있는 설정 파일은 v0.1이 거부한다 (`deny_unknown_fields`) | 지원할지, "미지원"으로 명시할지는 사용자 결정 대기. 결정 전까지 다운그레이드는 권장하지 않는다 |
 
 ## `vivarium exec` 지원 상태와 systemd 버전 (D95, D96)
 

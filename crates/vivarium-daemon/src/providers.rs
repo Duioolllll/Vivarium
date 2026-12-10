@@ -24,9 +24,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use vivarium_core::runtime_model::IoMode;
 use vivarium_providers::{
-    adapter as registry_adapter, validate_session_id, Capability, CapabilityKey, CapabilitySet,
-    DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter, ProviderError,
+    adapter as registry_adapter, validate_session_id, Detection, LaunchRequest, ProviderAdapter,
     ProviderEvent, RestartKind, ResumePlan, ResumeRequest, ResumeUnsupported, SessionIdSource,
+};
+#[cfg(test)]
+use vivarium_providers::{
+    Capability, CapabilityKey, CapabilitySet, DetectEnv, EventSource, LaunchPlan, ProviderError,
 };
 
 /// Select the adapter for a configured agent name (D50: selection by id,
@@ -34,7 +37,6 @@ use vivarium_providers::{
 /// adapter ids fall back to the `generic` adapter, matching the
 /// inference rule of ARCHITECTURE §6 (unknown name -> `generic`).
 #[cfg(test)]
-#[allow(dead_code)] // engine wiring lands with the launch path
 pub fn adapter_for(provider: &str) -> Box<dyn ProviderAdapter> {
     if provider == MockAdapter::ID {
         return Box::new(MockAdapter);
@@ -44,7 +46,6 @@ pub fn adapter_for(provider: &str) -> Box<dyn ProviderAdapter> {
 }
 
 #[cfg(not(test))]
-#[allow(dead_code)] // engine wiring lands with the launch path
 pub fn adapter_for(provider: &str) -> Box<dyn ProviderAdapter> {
     registry_adapter(provider)
         .unwrap_or_else(|| registry_adapter("generic").expect("generic adapter is registered"))
@@ -118,6 +119,8 @@ pub(crate) enum RestartPolicy {
     /// user `resume` both use this, preserving v0.1 behaviour).
     AllowProcessRerun,
     /// Refuse to restart without a verified session resume.
+    #[allow(dead_code)]
+    // constructed by tests/future exec policy; engine uses AllowProcessRerun
     RequireSessionResume,
 }
 

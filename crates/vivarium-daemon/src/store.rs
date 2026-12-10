@@ -900,6 +900,7 @@ impl Store {
     }
 
     /// The provider session id recorded for one launch, if any.
+    #[allow(dead_code)] // read by tests; written by the launch worker
     pub fn session_id_for_launch(&self, seq: i64) -> Result<Option<String>> {
         let id = self
             .0
@@ -939,6 +940,7 @@ impl Store {
     }
 
     /// The restart decision that started launch `seq`, if recorded.
+    #[allow(dead_code)] // read by tests; written by the launch worker
     pub fn restart_for_launch(&self, seq: i64) -> Result<Option<RestartRecord>> {
         let row = self
             .0

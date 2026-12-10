@@ -125,7 +125,7 @@ impl<B: Backend> Engine<B> {
                             provider,
                             sample,
                         } => {
-                            let config = load_config(&paths.config, Some(&repo))?;
+                            let config = load_config(&paths.config, Some(repo))?;
                             if let Some(provider) = config.agents.get(provider) {
                                 let signature = CommandSignature::new(
                                     repo.clone(),
@@ -133,7 +133,7 @@ impl<B: Backend> Engine<B> {
                                 );
                                 Store::connect(&database)?.sample_once(
                                     &signature_string(&signature)?,
-                                    &sample,
+                                    sample,
                                     &task_record.sample_id,
                                 )?;
                             }

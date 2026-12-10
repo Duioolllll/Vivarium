@@ -17,13 +17,18 @@
 //!   `/sys/fs/cgroup` + `/proc` + systemctl, or a fake tree in a temp
 //!   dir) and builds a [`PlacementPlan`].
 //!
-//! Config gaps (reported, not implemented): there is no global config
-//! key `placement.allow_parent_limit_escape` and none named
-//! `placement.delegated_roots` in `vivarium-core`'s config today, so the
-//! real Linux entry point passes `allow_parent_limit_escape = false`
-//! and no delegated roots regardless of the `PlacementContext` fields
-//! reserved for them. The pure/source layers accept both inputs so the
-//! wiring is one line once the keys exist.
+//! Both policy inputs are trusted-global-config keys in
+//! `vivarium-core` (`placement.allow_parent_limit_escape` and
+//! `placement.delegated_roots`, D61/D63): the Linux entry point
+//! forwards them from the `PlacementContext`, and a repository config
+//! cannot set either. `allow_parent_limit_escape = true` permits
+//! Standalone under a finite ancestor; the selection marks this
+//! (`Selection::parent_limit_escape_allowed`) so the caller records
+//! an event (ARCHITECTURE §2.1 step 4). A delegated root recognizes the
+//! nearest unit ancestor (the Nested host) at or below that cgroup
+//! path, next to systemd `Delegate=yes`; every other §2.6 check
+//! (sole process, threaded/unreadable type, controllers, owner)
+//! still applies.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -218,9 +223,8 @@ pub struct ProbeFacts {
     pub sole_process: bool,
     pub foreign_owner: bool,
     pub windows_binary: bool,
-    /// `placement.allow_parent_limit_escape` equivalent. The real Linux
-    /// entry point always passes `false` (no such config key exists);
-    /// see the module docs.
+    /// `placement.allow_parent_limit_escape` (D61) from the trusted
+    /// global config, forwarded by the Linux entry point.
     pub allow_parent_limit_escape: bool,
 }
 
@@ -381,6 +385,10 @@ pub struct Selection {
     /// choice itself is unaffected; the launch kind is recorded here for
     /// the later exec wiring).
     pub forced_in_place_exec: bool,
+    /// Step 4 / D61: Standalone under a finite ancestor, permitted only
+    /// by `placement.allow_parent_limit_escape`. The caller records an
+    /// event for this; the probe is read-only.
+    pub parent_limit_escape_allowed: bool,
 }
 
 /// Pure §2.1 selection (steps 1–6), including SP-5's scope rule: a caller
@@ -391,12 +399,14 @@ pub struct Selection {
 pub fn select_placement(
     requested: Option<PlacementKind>,
     tracks_pid: bool,
-    // Facts are already folded into `evaluation` (codes + host shape);
-    // the parameter keeps call sites explicit about the §2.1 inputs.
-    _facts: &ProbeFacts,
+    facts: &ProbeFacts,
     evaluation: &ProbeEvaluation,
 ) -> Result<Selection, Vec<PlacementDiagnostic>> {
     let forced_in_place_exec = tracks_pid;
+    // Step 4 event marker: only a Standalone selection under a finite
+    // ancestor with the policy flag set counts as an escape.
+    let parent_limit_escape_allowed =
+        facts.allow_parent_limit_escape && !facts.finite_ancestors().is_empty();
     // Step 1: a fixed placement runs only that strategy's probe.
     match requested {
         Some(PlacementKind::Adopt) => {
@@ -404,6 +414,7 @@ pub fn select_placement(
             return Ok(Selection {
                 kind: PlacementKind::Adopt,
                 forced_in_place_exec: false,
+                parent_limit_escape_allowed: false,
             });
         }
         Some(PlacementKind::Nested) => {
@@ -411,6 +422,7 @@ pub fn select_placement(
                 Ok(Selection {
                     kind: PlacementKind::Nested,
                     forced_in_place_exec,
+                    parent_limit_escape_allowed: false,
                 })
             } else {
                 Err(evaluation.nested_codes.clone())
@@ -421,6 +433,7 @@ pub fn select_placement(
                 Ok(Selection {
                     kind: PlacementKind::Standalone,
                     forced_in_place_exec,
+                    parent_limit_escape_allowed,
                 })
             } else {
                 Err(evaluation.standalone_codes.clone())
@@ -442,6 +455,7 @@ pub fn select_placement(
         return Ok(Selection {
             kind: PlacementKind::Nested,
             forced_in_place_exec,
+            parent_limit_escape_allowed: false,
         });
     }
     if evaluation.host_is_scope {
@@ -454,6 +468,7 @@ pub fn select_placement(
         return Ok(Selection {
             kind: PlacementKind::Standalone,
             forced_in_place_exec,
+            parent_limit_escape_allowed,
         });
     }
     Err(evaluation.standalone_codes.clone())
@@ -603,9 +618,13 @@ fn path_is_ancestor_or_same(ancestor: &Path, path: &Path) -> bool {
 }
 
 /// Read [`ProbeFacts`] for `pid` from `source`. `delegated_roots` are
-/// roots (absolute cgroup paths, or relative to the cgroup root) whose
-/// subtree counts as delegated next to systemd `Delegate=yes` (D63).
-/// Fails with `cgroup_v1` when the target's cgroup cannot be read.
+/// roots whose subtree counts as delegated next to systemd
+/// `Delegate=yes` (D63): the nearest unit ancestor (the host) must be
+/// at or below a root. Config entries are absolute cgroup paths
+/// (relative to the cgroup root, as in `/proc/<pid>/cgroup`); a
+/// filesystem-absolute path already under the cgroup root (the SP-5
+/// prototype form) is also accepted. Fails with `cgroup_v1` when the
+/// target's cgroup cannot be read.
 pub fn read_facts(
     source: &ProbeSource,
     pid: u32,
@@ -694,14 +713,15 @@ pub fn read_facts(
                     .map(|unit| source.unit_query(unit))
                     .unwrap_or_default();
                 let root_delegated = delegated_roots.iter().any(|root| {
-                    let root_abs = if root.is_absolute() {
-                        root.clone()
-                    } else {
-                        source
-                            .cgroup_root
-                            .join(root.strip_prefix("/").unwrap_or(root))
-                    };
+                    // Absolute cgroup path: resolve under the cgroup
+                    // root. Relative paths are already root-relative.
+                    let root_abs = source
+                        .cgroup_root
+                        .join(root.strip_prefix("/").unwrap_or(root));
                     path_is_ancestor_or_same(&root_abs, &host_abs)
+                        // SP-5 prototype form: a filesystem-absolute
+                        // path under the cgroup root.
+                        || path_is_ancestor_or_same(root, &host_abs)
                 });
                 let mut procs = subtree_procs(&host_abs);
                 if source.probe_pid != pid {
@@ -858,11 +878,20 @@ mod tests {
             codes(&facts, Some(PlacementKind::Standalone)),
             vec!["parent_limit_escape"]
         );
-        // The pure function's policy flag (real wiring passes false: the
-        // config key does not exist yet).
+        // The policy flag (`placement.allow_parent_limit_escape`, D61)
+        // permits Standalone and marks the selection so the caller
+        // records an event.
         facts.allow_parent_limit_escape = true;
         let sel = select(&facts, Some(PlacementKind::Standalone), false).unwrap();
         assert_eq!(sel.kind, PlacementKind::Standalone);
+        assert!(sel.parent_limit_escape_allowed);
+        // Without a finite ancestor there is no escape to mark, even
+        // with the flag set.
+        let mut facts = base_facts();
+        facts.allow_parent_limit_escape = true;
+        let sel = select(&facts, Some(PlacementKind::Standalone), false).unwrap();
+        assert_eq!(sel.kind, PlacementKind::Standalone);
+        assert!(!sel.parent_limit_escape_allowed);
     }
 
     #[test]
@@ -1289,23 +1318,61 @@ mod tests {
         assert_eq!(probe(&tree, None).unwrap_err(), vec!["not_delegated"]);
     }
 
-    #[test]
-    fn fake_tree_delegated_roots_input() {
-        // The source layer accepts explicit delegated roots; the real
-        // Linux entry point passes none (no config key exists yet).
-        let procs = format!("{PID}\n");
-        let tree = fake_tree(&scope_nodes(&procs), scope_tree(false), MOUNTINFO_V2, false);
-        let host_abs = tree.source.cgroup_root.join(SCOPE.trim_start_matches('/'));
-        let plan = probe_with_source(
+    /// Probe `tree` as Nested with the given delegated roots (the
+    /// values forwarded from `placement.delegated_roots`).
+    fn probe_nested_with_roots(
+        tree: &FakeTree,
+        roots: &[PathBuf],
+    ) -> Result<PlacementPlan, Vec<String>> {
+        probe_with_source(
             &tree.source,
             PID,
             Some(PlacementKind::Nested),
             false,
             false,
-            std::slice::from_ref(&host_abs),
+            roots,
         )
-        .unwrap();
+        .map_err(|ds| ds.iter().map(|d| d.code.clone()).collect())
+    }
+
+    #[test]
+    fn fake_tree_delegated_roots_input() {
+        // A config-style absolute cgroup path at the host (SCOPE)
+        // recognizes delegation even though systemd says no (D63);
+        // an ancestor root recognizes the host below it as well.
+        let procs = format!("{PID}\n");
+        for root in [SCOPE, "/user.slice/user-1000.slice"] {
+            let tree = fake_tree(&scope_nodes(&procs), scope_tree(false), MOUNTINFO_V2, false);
+            let plan = probe_nested_with_roots(&tree, &[PathBuf::from(root)]).unwrap();
+            assert_eq!(plan.kind, PlacementKind::Nested, "root {root}");
+        }
+        // The SP-5 prototype form (filesystem-absolute under the
+        // cgroup root) is still accepted.
+        let tree = fake_tree(&scope_nodes(&procs), scope_tree(false), MOUNTINFO_V2, false);
+        let host_abs = tree.source.cgroup_root.join(SCOPE.trim_start_matches('/'));
+        let plan = probe_nested_with_roots(&tree, std::slice::from_ref(&host_abs)).unwrap();
         assert_eq!(plan.kind, PlacementKind::Nested);
+        // A non-matching root still refuses with `not_delegated`.
+        let tree = fake_tree(&scope_nodes(&procs), scope_tree(false), MOUNTINFO_V2, false);
+        assert_eq!(
+            probe_nested_with_roots(&tree, &[PathBuf::from("/vvtest.slice/other.scope")])
+                .unwrap_err(),
+            vec!["not_delegated"]
+        );
+    }
+
+    #[test]
+    fn fake_tree_delegated_root_does_not_bypass_unreadable_type() {
+        // Fail-closed (691b13a): an unreadable `cgroup.type` refuses
+        // Nested even when the host path is a delegated root.
+        let procs = format!("{PID}\n");
+        let tree = fake_tree(&scope_nodes(&procs), scope_tree(false), MOUNTINFO_V2, false);
+        let host_abs = tree.source.cgroup_root.join(SCOPE.trim_start_matches('/'));
+        fs::remove_file(host_abs.join("cgroup.type")).unwrap();
+        assert_eq!(
+            probe_nested_with_roots(&tree, &[PathBuf::from(SCOPE)]).unwrap_err(),
+            vec!["domain_metrics_unavailable"]
+        );
     }
 
     #[test]
@@ -1411,10 +1478,26 @@ mod tests {
             Some(DomainId(service_rel.to_owned()))
         );
 
-        // The pure allow flag flips the same tree to Standalone.
+        // Selection-level event marker (§2.1 step 4): set only when a
+        // finite ancestor is escaped under the allow flag.
+        let marker = |tree: &FakeTree, allow: bool| {
+            let facts = read_facts(&tree.source, PID, &[], allow).unwrap();
+            let evaluation = evaluate_probe(&facts);
+            select_placement(None, false, &facts, &evaluation)
+                .map(|selection| selection.parent_limit_escape_allowed)
+                .unwrap_or(false)
+        };
+        assert!(!marker(&tree, false));
+        assert!(!marker(&tree, true));
+
+        // The allow flag (`placement.allow_parent_limit_escape`, D61)
+        // flips the same finite tree to Standalone and marks the
+        // selection so the caller records an event.
         let tree = mk(true);
         let plan = probe_with_source(&tree.source, PID, None, false, true, &[]).unwrap();
         assert_eq!(plan.kind, PlacementKind::Standalone);
+        assert!(marker(&tree, true));
+        assert!(!marker(&tree, false));
     }
 
     #[test]

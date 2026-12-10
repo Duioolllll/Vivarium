@@ -51,6 +51,13 @@ pub fn adapter_for(provider: &str) -> Box<dyn ProviderAdapter> {
         .unwrap_or_else(|| registry_adapter("generic").expect("generic adapter is registered"))
 }
 
+/// Canonical adapter id for a configured agent name, for callers that
+/// need only the resolved id (exec admission records it). Name-based
+/// selection stays inside this module (D50).
+pub(crate) fn adapter_id_for(provider: &str) -> String {
+    adapter_for(provider).id().to_string()
+}
+
 /// Work-file recovery status of a restart (W-3), decided by the caller
 /// from the checkpoint taken at eviction. Kept separate from
 /// [`RestartKind`]: neither implies the other.

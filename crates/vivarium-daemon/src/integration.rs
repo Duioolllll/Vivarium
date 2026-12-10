@@ -66,13 +66,37 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
 }
 
 fn optional_text(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(contents) => Ok(Some(contents)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    // O_NONBLOCK so opening a FIFO cannot block daemon start forever;
+    // the regular-file check below then rejects it promptly. Symlinks
+    // are followed (v0.1 read_to_string followed them; only the
+    // repository config refuses a final symlink, see optional_repo_text).
+    let file = match File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            Err(error).with_context(|| format!("failed to read config ({})", path.display()))
+            return Err(error)
+                .with_context(|| format!("failed to read config ({})", path.display()))
         }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to read config ({})", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
     }
+    let mut contents = String::new();
+    (&file)
+        .take(REPO_CONFIG_MAX_BYTES + 1)
+        .read_to_string(&mut contents)
+        .with_context(|| format!("failed to read config ({})", path.display()))?;
+    if contents.len() as u64 > REPO_CONFIG_MAX_BYTES {
+        bail!("{} exceeds the 1 MiB size limit", path.display());
+    }
+    Ok(Some(contents))
 }
 
 /// Matches `vivarium config`, which reads the repository file without following
@@ -477,6 +501,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn fifo_global_config_fails_promptly() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("vivarium.toml");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let started = Instant::now();
+        let error = configured_slice(&fifo).unwrap_err().to_string();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "FIFO global config must fail promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn symlinked_global_config_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.toml");
+        fs::write(&target, "slice = \"vvtest-linked.slice\"\n").unwrap();
+        let link = dir.path().join("vivarium.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(configured_slice(&link).unwrap(), "vvtest-linked.slice");
+    }
 
     #[test]
     fn fingerprint_rejects_a_replaced_executable() {

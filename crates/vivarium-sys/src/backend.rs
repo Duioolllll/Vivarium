@@ -16,8 +16,11 @@ pub mod adapter;
 pub mod fake;
 
 pub mod placement;
+mod linux_launch;
+mod linux_placement;
 mod linux_processes;
 mod linux_resources;
+mod linux_terminal;
 mod types;
 
 use linux_processes::identity_of;
@@ -39,10 +42,17 @@ pub use types::{
 };
 
 
+#[cfg(test)]
 use vivarium_core::{Metric, PlatformError};
 
 #[cfg(test)]
 use crate::cgroup;
+#[cfg(test)]
+use crate::other;
+#[cfg(test)]
+use std::fs;
+#[cfg(test)]
+use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 #[cfg(test)]
@@ -56,350 +66,9 @@ use crate::platform::LinuxBackend;
 // The v0.1 agent/record control paths (launch_agent, terminate, ...)
 // stay on LinuxPlatform itself and are reached by the core adapter.
 
-use std::fs;
-use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::Command;
 
-use vivarium_core::Limits;
 
-use crate::{io_error, other, ownership, tmux, unavailable};
 
-impl PlacementProber for LinuxBackend {
-    fn probe(&self, ctx: &PlacementContext) -> Result<PlacementPlan, Vec<Diagnostic>> {
-        // SP-5 port (§2.1 selection + §2.6 checks + §2.12 fingerprint),
-        // read-only. Both policy inputs come from the caller-loaded
-        // trusted global config (`placement.allow_parent_limit_escape`,
-        // `placement.delegated_roots`; D61/D63) via the context.
-        let mut plan = placement::probe_with_source(
-            &placement::ProbeSource::real(),
-            ctx.pid,
-            ctx.requested,
-            ctx.tracks_pid,
-            ctx.allow_parent_limit_escape,
-            &ctx.delegated_roots,
-        )?;
-        plan.accepts_vivarium_kill = ctx.accepts_vivarium_kill;
-        plan.accepts_scope_termination = ctx.accepts_scope_termination;
-        plan.probe_pid = ctx.pid;
-        plan.probe_requested = ctx.requested;
-        plan.probe_tracks_pid = ctx.tracks_pid;
-        plan.probe_allow_parent_limit_escape = ctx.allow_parent_limit_escape;
-        plan.probe_delegated_roots = ctx.delegated_roots.clone();
-        Ok(plan)
-    }
-
-    fn prepare(
-        &self,
-        plan: &PlacementPlan,
-        limits: &DomainLimits,
-    ) -> Result<PreparedPlacement, Vec<Diagnostic>> {
-        let diag = |code: &str| {
-            vec![Diagnostic {
-                code: code.to_owned(),
-            }]
-        };
-        // §2.11/D77: a Nested leaf may carry memory.max only with the
-        // harness's full termination consent, whatever its OOMPolicy
-        // (the previous stop-risk-only gate let OOMPolicy=continue or
-        // unset slip through without consent).
-        if plan.kind == PlacementKind::Nested && limits.memory_max_bytes.is_some() {
-            let caps = vivarium_core::runtime_model::HarnessCapabilities {
-                accepts_vivarium_kill: plan.accepts_vivarium_kill,
-                accepts_scope_termination: plan.accepts_scope_termination,
-                ..vivarium_core::runtime_model::HarnessCapabilities::default()
-            };
-            if let Err(diagnostic) = caps.check_nested_memory_max() {
-                let code = diagnostic.code().to_owned();
-                return Err(diag(&code));
-            }
-        }
-        // Adopt is observe-only (§2.1): prepare must never write
-        // limits onto an already-running adopted workload's domain.
-        if plan.kind == PlacementKind::Adopt {
-            return Err(diag("adopt_prepare_refused"));
-        }
-        if plan.kind == PlacementKind::Nested {
-            // Nested prepare (creating `<host>/vivarium/workload` inside
-            // a harness cgroup) is a later daemon-wiring task; this
-            // stage ships the read-only probe only, so no product code
-            // writes to a real cgroup here yet.
-            return Err(diag("nested_prepare_not_implemented"));
-        }
-        // §2.12/D80: re-probe and diff the fingerprint before writing
-        // anything; a changed ancestor limit (or chain) since probe
-        // time refuses placement_changed:<field> instead of silently
-        // applying limits under a stale plan.
-        if let Some(fingerprint) = &plan.fingerprint {
-            let now = placement::fingerprint_now(
-                &placement::ProbeSource::real(),
-                plan.probe_pid,
-                &plan.probe_delegated_roots,
-                plan.probe_allow_parent_limit_escape,
-            )?;
-            if let Some(field) = fingerprint.diff(&now).first() {
-                return Err(diag(&format!("placement_changed:{}", field.as_str())));
-            }
-        }
-        let domain = plan
-            .accounting_domain
-            .clone()
-            .or_else(|| plan.control_boundary.clone())
-            .ok_or_else(|| diag("no_domain"))?;
-        // Pin-verify the domain even for default limits: a stale plan
-        // naming a nonexistent/replaced domain must not return Ok.
-        {
-            let abs = domain_abs(&domain).map_err(|_| diag("invalid_domain"))?;
-            let dir = pinned_domain(&abs).map_err(|err| {
-                if is_placement_changed(&err) {
-                    diag("placement_changed:inode")
-                } else {
-                    diag("invalid_domain")
-                }
-            })?;
-            dir.verify_unchanged(&abs).map_err(|err| {
-                if is_placement_changed(&err) {
-                    diag("placement_changed:inode")
-                } else {
-                    diag("invalid_domain")
-                }
-            })?;
-        }
-        if *limits != DomainLimits::default() {
-            // Write + read-back on the dirfd-pinned domain (D80): a
-            // directory replaced after the open refuses with
-            // `placement_changed:inode` instead of writing limits into
-            // the replacement.
-            let abs = domain_abs(&domain).map_err(|_| diag("invalid_domain"))?;
-            let dir = pinned_domain(&abs).map_err(|err| {
-                if is_placement_changed(&err) {
-                    diag("placement_changed:inode")
-                } else {
-                    diag("invalid_domain")
-                }
-            })?;
-            apply_limits_pinned(&dir, &abs, limits).map_err(|err| {
-                if is_placement_changed(&err) {
-                    diag("placement_changed:inode")
-                } else {
-                    vec![Diagnostic {
-                        code: format!("apply_limits_failed:{err}"),
-                    }]
-                }
-            })?;
-        }
-        Ok(PreparedPlacement {
-            control_boundary: plan
-                .control_boundary
-                .clone()
-                .unwrap_or_else(|| domain.clone()),
-            domain,
-        })
-    }
-}
-
-impl TerminalBackend for LinuxBackend {
-    fn create_session(
-        &self,
-        req: &CreateTerminalRequest,
-    ) -> Result<TerminalSessionId, PlatformError> {
-        // v0.1 terminal creation is inseparable from launch: the pane,
-        // its scope and the GO file (cwd/argv) are created together by
-        // launch_agent_with_registration, which has no env parameter.
-        // Refuse env outright instead of silently dropping it.
-        if !req.env.is_empty() {
-            return Err(unavailable(
-                "terminal session env is not supported by this backend",
-            ));
-        }
-        let record = self.launch_agent_with_registration(
-            &req.agent,
-            &req.cwd,
-            &req.command,
-            None,
-            &Limits::default(),
-            |_| Ok(()),
-        )?;
-        Ok(TerminalSessionId(record.tmux_session))
-    }
-
-    fn capture(&self, session: &TerminalSessionId, lines: usize) -> Result<String, PlatformError> {
-        let (dir, slot) = self.find_slot_by_session(&session.0)?;
-        let output = tmux::capture(&dir, &slot.pane_id, lines.max(1))?;
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    }
-
-    fn session_identity(
-        &self,
-        session: &TerminalSessionId,
-    ) -> Result<Option<ProcessIdentity>, PlatformError> {
-        let (_, slot) = self.find_slot_by_session(&session.0)?;
-        identity_of(slot.record.root_pid)
-    }
-
-    fn session_alive(&self, session: &TerminalSessionId) -> bool {
-        self.find_slot_by_session(&session.0)
-            .is_ok_and(|(_, slot)| ownership::root_live(&slot.record).unwrap_or(false))
-    }
-
-    fn destroy_session(&self, session: &TerminalSessionId) -> Result<(), PlatformError> {
-        let (dir, slot) = self.find_slot_by_session(&session.0)?;
-        let mut command = tmux::command(&dir);
-        command.args(["kill-session", "-t", &session.0]);
-        let _ = crate::run_bounded(&mut command, crate::TMUX_TIMEOUT);
-        let _ = slot;
-        Ok(())
-    }
-}
-
-impl LaunchBackend for LinuxBackend {
-    fn spawn(&self, req: &SpawnRequest) -> Result<LaunchedWorkload, PlatformError> {
-        match req.kind {
-            LaunchKind::Terminal => {
-                if !req.env.is_empty() {
-                    return Err(unavailable(
-                        "terminal session env is not supported by this backend",
-                    ));
-                }
-                let record = self.launch_agent_with_registration(
-                    &req.agent,
-                    &req.cwd,
-                    &req.command,
-                    None,
-                    &Limits::default(),
-                    |_| Ok(()),
-                )?;
-                let identity = identity_of(record.root_pid)?
-                    .ok_or_else(|| other("terminal workload exited during spawn"))?;
-                Ok(LaunchedWorkload {
-                    identity,
-                    domain: DomainId(record.cgroup.clone()),
-                })
-            }
-            LaunchKind::DaemonSpawn => {
-                if !req.owner_nonce_hex.is_empty() {
-                    return Err(unavailable(
-                        "daemon spawn does not accept an owner nonce",
-                    ));
-                }
-                if req.command.first().is_some_and(String::is_empty) || req.command.is_empty() {
-                    return Err(other("empty workload command"));
-                }
-                let abs = domain_abs(&req.domain)?;
-                let dir = pinned_domain(&abs)?;
-                dir.verify_unchanged(&abs)?;
-                let procs = dir.path().join("cgroup.procs");
-                let mut command = Command::new(&req.command[0]);
-                command
-                    .args(&req.command[1..])
-                    .current_dir(&req.cwd)
-                    .envs(req.env.iter().map(|(k, v)| (k, v)));
-                // SAFETY: the closure writes only this child's own pid
-                // (written by the kernel as "0" for the fork child of
-                // the spawning thread) to the pre-opened cgroup.procs
-                // fd; it calls only async-signal-safe write(2).
-                let procs_file = fs::OpenOptions::new()
-                    .write(true)
-                    .open(&procs)
-                    .map_err(|e| io_error(&procs, e))?;
-                unsafe {
-                    use std::os::fd::AsRawFd;
-                    command.pre_exec(move || {
-                        if libc::write(procs_file.as_raw_fd(), b"0".as_ptr().cast(), 1) == 1 {
-                            Ok(())
-                        } else {
-                            Err(std::io::Error::last_os_error())
-                        }
-                    });
-                }
-                let mut child = command
-                    .spawn()
-                    .map_err(|e| io_error(Path::new(&req.command[0]), e))?;
-                let identity = match identity_of(child.id()) {
-                    Ok(Some(identity)) => identity,
-                    Ok(None) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(other("spawned workload exited immediately"));
-                    }
-                    Err(err) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(err);
-                    }
-                };
-                Ok(LaunchedWorkload {
-                    identity,
-                    domain: req.domain.clone(),
-                })
-            }
-            LaunchKind::InPlaceExec => {
-                Err(unavailable("in-place exec is exec_in_place, not spawn"))
-            }
-            LaunchKind::None => Err(unavailable("launch kind none spawns nothing")),
-        }
-    }
-
-    fn exec_in_place(&self, req: &SpawnRequest) -> Result<(), PlatformError> {
-        if req.kind != LaunchKind::InPlaceExec {
-            return Err(other(format!(
-                "exec_in_place requires InPlaceExec kind, got {:?}",
-                req.kind
-            )));
-        }
-        if req.command.is_empty() {
-            return Err(other("empty workload command"));
-        }
-        let abs = domain_abs(&req.domain)?;
-        let dir = pinned_domain(&abs)?;
-        dir.verify_unchanged(&abs)?;
-        let procs = dir.path().join("cgroup.procs");
-        fs::write(&procs, format!("{}", std::process::id())).map_err(|e| io_error(&procs, e))?;
-        let mut command = Command::new(&req.command[0]);
-        command
-            .args(&req.command[1..])
-            .current_dir(&req.cwd)
-            .envs(req.env.iter().map(|(k, v)| (k, v)));
-        let err = command.exec();
-        Err(io_error(Path::new(&req.command[0]), err))
-    }
-
-    fn exited(&self, workload: &LaunchedWorkload) -> Result<bool, PlatformError> {
-        if let Ok((_, slot)) = self.find_slot_by_root_pid(workload.identity.pid) {
-            return self.agent_exited(&slot.record);
-        }
-        Ok(identity_of(workload.identity.pid)?.map_or(true, |current| {
-            current.start_token != workload.identity.start_token
-        }))
-    }
-
-    fn exit_code(&self, workload: &LaunchedWorkload) -> Metric<i32> {
-        match self.find_slot_by_root_pid(workload.identity.pid) {
-            Ok((_, slot)) => self
-                .agent_exit_code(&slot.record)
-                .unwrap_or(Metric::Unavailable),
-            Err(_) => Metric::Unavailable,
-        }
-    }
-}
-
-impl PlatformBackend for LinuxBackend {
-    fn resources(&self) -> &dyn ResourceDomainBackend {
-        self
-    }
-    fn processes(&self) -> &dyn ProcessCatalog {
-        self
-    }
-    fn placement(&self) -> &dyn PlacementProber {
-        self
-    }
-    fn terminal(&self) -> &dyn TerminalBackend {
-        self
-    }
-    fn launch(&self) -> &dyn LaunchBackend {
-        self
-    }
-}
 
 #[cfg(test)]
 mod contract_tests {

@@ -490,6 +490,12 @@ impl<B: Backend> Engine<B> {
         match self.store.reservations_in_states(&states) {
             Ok(records) => {
                 for record in records {
+                    // F4: exec/spawn reservations are counted once via
+                    // the Admission ledger (recover/recover_spawns);
+                    // explicit holds here would double-count them.
+                    if record.id.starts_with("exec-") || record.id.starts_with("spawn-") {
+                        continue;
+                    }
                     let starting =
                         record.state == vivarium_core::runtime_model::ReservationState::Starting;
                     self.admission
@@ -571,6 +577,13 @@ impl<B: Backend> Engine<B> {
         if !waiting.is_empty() {
             let sample = self.admission_memory();
             let memory = self.admission.check_memory(&sample, None);
+            // F11/D98: never apply the capacity policy on an
+            // unavailable sample (budget 0 would reject/flap every
+            // waiter on a transient read failure). Re-evaluated
+            // automatically once measurement recovers.
+            if memory.a_bound == vivarium_core::admission::MemoryBound::Unavailable {
+                return;
+            }
             let policy = self.admission.on_capacity_lost();
             for record in &waiting {
                 let diagnostic = format!(

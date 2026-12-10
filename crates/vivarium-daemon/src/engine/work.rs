@@ -90,6 +90,13 @@ pub(super) enum Completion {
     History,
     HistorySaved(HistoryRecord, Result<()>),
     ShimCleanup,
+    ExecPrepare {
+        peer_pid: Option<u32>,
+        request: Box<ExecPrepare>,
+        reply: Responder,
+        deadline: Option<Instant>,
+        prepared: Result<Box<PreparedExec>, RpcError>,
+    },
 }
 
 #[derive(Clone)]
@@ -371,6 +378,7 @@ impl<B: Backend> Engine<B> {
                     method,
                     params,
                     deadline,
+                    peer_pid,
                     reply,
                     fds,
                 }) => {
@@ -379,7 +387,15 @@ impl<B: Backend> Engine<B> {
                     if Instant::now() >= deadline && !crate::rpc::required(&method) {
                         let _ = reply.send(Err(RpcError::timeout()));
                     } else {
-                        self.dispatch_before(client, &method, params, reply, Some(deadline), fds);
+                        self.dispatch_before(
+                            client,
+                            &method,
+                            params,
+                            reply,
+                            Some(deadline),
+                            peer_pid,
+                            fds,
+                        );
                     }
                 }
                 Ok(Message::Events { after, reply }) => {
@@ -418,9 +434,10 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn dispatch(&mut self, client: u64, method: &str, params: Value, reply: Responder) {
-        self.dispatch_before(client, method, params, reply, None, Vec::new());
+        self.dispatch_before(client, method, params, reply, None, None, Vec::new());
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_before(
         &mut self,
         client: u64,
@@ -428,6 +445,7 @@ impl<B: Backend> Engine<B> {
         params: Value,
         reply: Responder,
         deadline: Option<Instant>,
+        peer_pid: Option<u32>,
         fds: Vec<std::os::fd::OwnedFd>,
     ) {
         // A workload can open its gate connection immediately after exec,
@@ -554,8 +572,35 @@ impl<B: Backend> Engine<B> {
                     Ok(())
                 }
             }
+            "exec.prepare" => parse(params).and_then(|request: ExecPrepare| {
+                // B5: probe/config/sample/evidence I/O runs on the
+                // Lifecycle lane; claim+record stay on the scheduler.
+                let backend = self.backend.clone();
+                let config_path = self.paths.config.clone();
+                let reply = reply.clone();
+                self.workers
+                    .submit(
+                        Box::new(move |_| {
+                            let result = (|| {
+                                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                                    return Err(RpcError::timeout());
+                                }
+                                prepare_exec(&*backend, &config_path, &request)
+                            })();
+                            Completion::ExecPrepare {
+                                peer_pid,
+                                request: Box::new(request),
+                                reply,
+                                deadline,
+                                prepared: result.map(Box::new),
+                            }
+                        }),
+                        Lane::Lifecycle,
+                    )
+                    .map_err(public_error)
+            }),
             _ => {
-                let _ = reply.send(self.handle_with_fds(client, method, params, fds));
+                let _ = reply.send(self.handle_with_fds(client, method, params, fds, peer_pid));
                 return;
             }
         };
@@ -868,6 +913,29 @@ impl<B: Backend> Engine<B> {
                 }
             },
             Completion::ShimCleanup => self.shims_cleanup_active = false,
+            Completion::ExecPrepare {
+                peer_pid,
+                request,
+                reply,
+                deadline,
+                prepared,
+            } => {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    let _ = reply.send(Err(RpcError::timeout()));
+                    return;
+                }
+                match prepared {
+                    Ok(prepared) => {
+                        let _ = reply.send(
+                            self.exec_prepare_finish(peer_pid, *request, *prepared)
+                                .map(Reply::Value),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
             Completion::Run(run, reply, deadline, result) => {
                 if let Some(agent) = self.agent_for_run(&run) {
                     let _ = reply.send(Ok(Reply::Value(json!(self.view(agent)))));

@@ -202,9 +202,16 @@ impl<B: super::Backend> Engine<B> {
         client: u64,
         params: Value,
         fds: Vec<OwnedFd>,
+        peer_pid: Option<u32>,
     ) -> Result<Reply, RpcError> {
         let request: WorkerStart =
             serde_json::from_value(params).map_err(|_| RpcError::invalid())?;
+        // B2: bind the asserted pid to the socket peer when known.
+        if let Some(peer) = peer_pid {
+            if peer != request.pid {
+                return Err(RpcError::invalid());
+            }
+        }
         if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128 {
             return Err(RpcError::invalid());
         }
@@ -350,7 +357,7 @@ impl<B: super::Backend> Engine<B> {
             let pending = PendingSpawn {
                 request,
                 argv_hex,
-                slice_name: early_config.slice.clone(),
+                slice_name: self.startup_slice.clone(),
                 stdin_fd,
                 stdout_fd,
                 stderr_fd,
@@ -405,7 +412,7 @@ impl<B: super::Backend> Engine<B> {
             lease_token.clone(),
             &request,
             &argv_hex,
-            &early_config.slice,
+            &self.startup_slice,
             stdin_fd,
             stdout_fd,
             stderr_fd,
@@ -663,7 +670,9 @@ impl<B: super::Backend> Engine<B> {
             .reservation(worker_id)
             .map_err(super::reservation_rpc)?
             .ok_or_else(|| RpcError::domain("unknown worker"))?;
-        if record.lease_token_hash.as_deref() != Some(lease) {
+        if record.lease_token_hash.as_deref()
+            != Some(crate::store::hash_lease_token(lease).as_str())
+        {
             return Err(lease_error());
         }
         let agent = worker_id
@@ -851,19 +860,21 @@ impl<B: super::Backend> Engine<B> {
         // fds died with the old daemon: fail them terminally so
         // status answers instead of hanging forever.
         let now = chrono::Utc::now().timestamp();
-        if let Ok(rows) = self
+        // E2-R1: prune terminal spawn/exec data past retention.
+        self.store.prune_terminal_exec_data(now)?;
+        // E2-R2: DB errors propagate — recovery fails visibly
+        // instead of silently dropping queued spawns.
+        let rows = self
             .store
-            .reservations_in_states(&[vivarium_core::runtime_model::ReservationState::Queued])
-        {
-            for record in rows {
-                if record.id.starts_with("spawn-") {
-                    let _ = self.store.fail_reservation(
-                        &record.id,
-                        Some(record.generation),
-                        now,
-                        Some("daemon restarted before spawn admission".into()),
-                    );
-                }
+            .reservations_in_states(&[vivarium_core::runtime_model::ReservationState::Queued])?;
+        for record in rows {
+            if record.id.starts_with("spawn-") {
+                self.store.fail_reservation(
+                    &record.id,
+                    Some(record.generation),
+                    now,
+                    Some("daemon restarted before spawn admission".into()),
+                )?;
             }
         }
         Ok(())
@@ -883,12 +894,14 @@ impl<B: super::Backend> Engine<B> {
                 if let Some(worker) = self.spawns.remove(&worker_id) {
                     self.admission.cancel(&worker.agent);
                     let now = chrono::Utc::now().timestamp();
-                    let _ = self.store.fail_reservation(
+                    if let Err(err) = self.store.fail_reservation(
                         &worker_id,
                         Some(worker.generation),
                         now,
                         Some("client disconnected while queued".into()),
-                    );
+                    ) {
+                        eprintln!("vivarium: cannot fail queued spawn {worker_id}: {err}");
+                    }
                 }
                 return;
             }
@@ -988,10 +1001,14 @@ impl<B: super::Backend> Engine<B> {
         if worker.pending.is_some() {
             let pending = worker.pending.take().expect("pending checked");
             let sample = self.sample_admission_memory();
-            let admitted = self
-                .admission
-                .recheck(&worker.agent.clone(), sample)
-                .is_some_and(|decision| decision.admitted());
+            // E2-R3: one queue order — if the tick retry admitted
+            // this job first (ticket consumed, ledger inserted),
+            // promote directly; otherwise recheck through decide.
+            let admitted = self.admission.queue_position(&worker.agent).is_none()
+                || self
+                    .admission
+                    .recheck(&worker.agent.clone(), sample)
+                    .is_some_and(|decision| decision.admitted());
             if admitted {
                 return self.promote_pending(worker, pending);
             }
@@ -1094,7 +1111,7 @@ impl<B: super::Backend> Engine<B> {
             }
         }
         if current.state.is_terminal() {
-            self.admission.release_external(worker_id);
+            // Ledger entry released by the caller via finish().
         }
     }
 

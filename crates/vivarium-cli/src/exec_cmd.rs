@@ -101,28 +101,56 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
     } else {
         "stdio"
     };
-    let prepared: Value = match client.call(
-        "exec.prepare",
-        json!({
+    // Admission queue (F3): re-send exec.prepare with the SAME
+    // idempotency key (and the lease token once issued) until the
+    // reservation is claimed or refused; the daemon promotes on
+    // replay through the same decide path as `run`.
+    let idempotency_key = random_hex(16)?;
+    let mut lease_token: Option<String> = None;
+    let mut ever_ok = false;
+    let prepared: Value = loop {
+        let mut params = json!({
             "agent": agent,
             "worktree": worktree,
             "pid": std::process::id(),
             "program": command[0].to_string_lossy(),
             "io_mode": io_mode,
-            "idempotency_key": random_hex(16)?,
-        }),
-    ) {
-        Ok(value) => value,
-        Err(error) => {
-            if let Some(rpc) = error.downcast_ref::<RpcError>() {
-                // -32015 placement, -32013 capacity, -32016 overlap:
-                // daemon messages already read "<code>: <detail>".
-                if matches!(rpc.code, -32013 | -32015 | -32016) {
-                    eprintln!("vivarium: refused: {}", rpc.message);
-                    return Ok(CLI_REFUSAL_EXIT_CODE);
+            "idempotency_key": idempotency_key,
+        });
+        if let Some(token) = &lease_token {
+            params["lease_token"] = json!(token);
+        }
+        match client.call::<Value>("exec.prepare", params) {
+            Ok(value) => {
+                ever_ok = true;
+                if let Some(token) = value["lease_token"].as_str() {
+                    lease_token = Some(token.to_owned());
+                }
+                if value["state"].as_str() == Some("queued") {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    continue;
+                }
+                break value;
+            }
+            Err(error) => {
+                if let Some(rpc) = error.downcast_ref::<RpcError>() {
+                    // -32015 placement, -32013 capacity, -32016 overlap:
+                    // daemon messages already read "<code>: <detail>".
+                    if matches!(rpc.code, -32013 | -32015 | -32016) {
+                        eprintln!("vivarium: refused: {}", rpc.message);
+                        return Ok(CLI_REFUSAL_EXIT_CODE);
+                    }
+                }
+                if !ever_ok {
+                    return Err(error);
+                }
+                // Daemon restart mid-wait: reconnect and keep the
+                // same idempotency key + lease token.
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if let Ok(reconnected) = Client::connect(&paths.socket) {
+                    client = reconnected;
                 }
             }
-            return Err(error);
         }
     };
     let text = |field: &str| -> Result<String> {

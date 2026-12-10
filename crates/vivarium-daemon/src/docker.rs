@@ -867,13 +867,17 @@ fn probe_cgroup(root: &Path, id: &str) -> CgroupProbe {
 // `docker rm`), so presence alone is not evidence that it still runs
 // anything. Only `populated 1` in `cgroup.events` is; an unreadable or
 // unpopulated file counts as not populated.
-fn cgroup_populated(path: &Path) -> bool {
-    fs::read_to_string(path.join("cgroup.events")).is_ok_and(|events| {
-        events.lines().any(|line| {
-            let mut fields = line.split_whitespace();
-            fields.next() == Some("populated") && fields.next() == Some("1")
-        })
-    })
+/// `Some(true)` populated, `Some(false)` readable-but-empty,
+/// `None` unreadable (F9: unreadable evidence keeps holding, D7).
+fn cgroup_populated(path: &Path) -> Option<bool> {
+    let events = fs::read_to_string(path.join("cgroup.events")).ok()?;
+    for line in events.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("populated") {
+            return Some(fields.next() == Some("1"));
+        }
+    }
+    Some(false)
 }
 
 fn released_expired(released_at: Option<i64>, now: i64) -> bool {
@@ -1423,7 +1427,12 @@ impl Tracker {
                                     candidates.push(evidence.path.clone());
                                 }
                             }
-                            let live = candidates.into_iter().find(|path| cgroup_populated(path));
+                            // F9: unreadable events on an existing
+                            // cgroup keep the reservation (only a
+                            // readable empty cgroup releases it).
+                            let live = candidates
+                                .into_iter()
+                                .find(|path| cgroup_populated(path) != Some(false));
                             if let Some(path) = live {
                                 let usage: Option<u64> =
                                     fs::read_to_string(path.join("memory.current"))
@@ -3395,6 +3404,29 @@ esac
         fixture.empty_inventory(Some(fixture.socket_b.clone()));
         assert!(reservations(&mut fixture.admission).is_empty());
         assert!(fixture.store.docker_reservations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_from_successful_inventory_keeps_row_while_cgroup_events_unreadable() {
+        // F9: unreadable cgroup.events is not end evidence — the
+        // reservation keeps holding (only readable-empty releases).
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = observed_fixture(
+            "1",
+            |_| Endpoint {
+                flags: vec!["--context=fixture".into()],
+                env: BTreeMap::new(),
+            },
+            |socket| Some(socket.canonicalize().unwrap()),
+        );
+        let events = fixture.group.join("cgroup.events");
+        std::fs::set_permissions(&events, std::fs::Permissions::from_mode(0o000)).unwrap();
+        fixture.empty_inventory(Some(fixture.socket_b.clone()));
+        assert!(
+            reservations(&mut fixture.admission).contains_key(&fixture.id),
+            "unreadable populated evidence must keep the reservation"
+        );
+        std::fs::set_permissions(&events, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
     #[test]

@@ -777,16 +777,17 @@ impl ProcessCatalog for LinuxBackend {
                 id.pid
             )));
         }
-        // SAFETY: pid was just re-verified against start_token/boot_id
-        // above; kill targets only that pid with a fixed signal number.
-        if unsafe { libc::kill(id.pid as libc::pid_t, signal_of(sig)) } != 0 {
-            return Err(other(format!(
-                "kill({}) failed: {}",
-                id.pid,
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(())
+        // B7: signal through a pidfd pinned to the verified process
+        // (no check-then-kill race on a reused pid number).
+        let evidence = procfs::evidence(id.pid)
+            .map_err(|e| other(format!("cannot verify process {}: {e}", id.pid)))?
+            .ok_or_else(|| {
+                other(format!(
+                    "process {} identity mismatch; not signalling",
+                    id.pid
+                ))
+            })?;
+        crate::ownership::signal(&evidence, signal_of(sig))
     }
 }
 
@@ -1332,8 +1333,8 @@ mod contract_tests {
         // refuses domains whose path has no slice component, so parent on
         // the slice's real ControlGroup (systemd inserts the dash-prefix
         // parent slices, so `<manager>/<leaf>` alone is not the cgroup path).
-        let slice_group = slice_control_group(&slice)
-            .expect("test slice ControlGroup (systemd --user required)");
+        let slice_group =
+            slice_control_group(&slice).expect("test slice ControlGroup (systemd --user required)");
         let parent = DomainId(slice_group);
         let id = backend
             .resources()

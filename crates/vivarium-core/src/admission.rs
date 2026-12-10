@@ -16,8 +16,8 @@ use crate::HostMemory;
 mod sample;
 
 pub use sample::{
-    AdmissionBounds, AdmissionDomainSnapshot, AdmissionSample, AvailableMemory,
-    CgroupMemoryLimit, MemoryBound, MemoryControl, TotalMemory,
+    AdmissionBounds, AdmissionDomainSnapshot, AdmissionSample, AvailableMemory, CgroupMemoryLimit,
+    MemoryBound, MemoryControl, TotalMemory,
 };
 
 impl AdmissionConfig {

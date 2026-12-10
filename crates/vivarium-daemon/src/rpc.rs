@@ -22,11 +22,11 @@ use vivarium_core::Event;
 mod client;
 mod framing;
 
-pub use client::Client;
 #[cfg(test)]
 use client::client_response_timeout;
+pub use client::Client;
 
-use framing::{LineReader, write_line, write_line_with_fds};
+use framing::{write_line, write_line_with_fds, LineReader};
 
 const MAX_LINE: u64 = 128 * 1024;
 const MAX_ORDINARY_CLIENTS: usize = 32;
@@ -225,7 +225,6 @@ pub(crate) enum Message {
     },
     Disconnect(u64),
 }
-
 
 fn result(id: Value, value: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":value})
@@ -913,7 +912,6 @@ fn peer_pid(stream: &UnixStream) -> Option<u32> {
 fn same_user(stream: &UnixStream) -> bool {
     vivarium_sys::peer_uid(stream).is_some_and(|uid| uid == vivarium_sys::current_uid())
 }
-
 
 #[cfg(test)]
 mod tests {

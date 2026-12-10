@@ -4244,12 +4244,11 @@ struct PathGuard {
 
 impl PathGuard {
     fn prepend(dir: &Path) -> Self {
+        // Isolate PATH to the shim dir + system bins: inheriting the
+        // host PATH makes install_shims scan slow drvfs mounts
+        // (R3 launch exceeded the 1 s completion budget).
         let saved = std::env::var_os("PATH");
-        let old = saved
-            .as_ref()
-            .map(|v| v.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        std::env::set_var("PATH", format!("{}:{old}", dir.display()));
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", dir.display()));
         Self { saved }
     }
 }

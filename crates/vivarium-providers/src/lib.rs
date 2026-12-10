@@ -830,7 +830,7 @@ mod tests {
                 program: "agent".into(),
                 args: Vec::new(),
                 cwd: PathBuf::from("/tmp"),
-                mode: IoMode::Terminal,
+                mode: IoMode::Tty,
                 session_id: None,
             },
             session_id: "abc".into(),

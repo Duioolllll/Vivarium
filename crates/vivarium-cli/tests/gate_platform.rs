@@ -10,9 +10,94 @@ use tempfile::{tempdir, TempDir};
 use vivarium_daemon::Client;
 use vivarium_sys::{cgroup, procfs};
 
+/// Test slice `MemoryMax` (512 MiB); see vivarium-sys tests/platform.rs.
+const TEST_SLICE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+fn unique_suffix() -> String {
+    let salt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    format!("{}-{salt:x}", std::process::id())
+}
+
+fn slice_control_group(name: &str) -> Option<String> {
+    let output = Command::new("systemctl")
+        .args(["--user", "show", "-p", "ControlGroup", "--value", name])
+        .output()
+        .ok()?;
+    let group = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!group.is_empty()).then_some(group)
+}
+
+/// Create the test's transient `vvtest-*` slice (D78/D93): no unit
+/// file, no `systemctl --user daemon-reload`.
+fn start_test_slice(name: &str) {
+    let output = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            name,
+            "fail",
+            "2",
+            "MemoryMax",
+            "t",
+            &TEST_SLICE_MAX_BYTES.to_string(),
+            "MemorySwapMax",
+            "t",
+            "0",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "transient slice {name} not started: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    until(Duration::from_secs(5), || slice_control_group(name));
+}
+
+fn stop_test_slice(name: &str) {
+    if let Some(group) = slice_control_group(name) {
+        if let Ok(peak) = fs::read_to_string(
+            Path::new(cgroup::MOUNT)
+                .join(group.trim_start_matches('/'))
+                .join("memory.peak"),
+        ) {
+            println!(
+                "VVTEST_SLICE_PEAK slice={name} peak_bytes={} max_bytes={TEST_SLICE_MAX_BYTES}",
+                peak.trim()
+            );
+        }
+    }
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", name])
+        .output();
+}
+
+/// Removes a named test container on drop, including on panic.
+struct DockerGuard(String);
+
+impl Drop for DockerGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &self.0])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+    }
+}
+
 struct DaemonFixture {
     directory: TempDir,
     child: Option<Child>,
+    slice: String,
 }
 
 impl DaemonFixture {
@@ -24,13 +109,29 @@ impl DaemonFixture {
                 symlink(systemd, directory.path().join("systemd")).unwrap();
             }
         }
+        // Private global config (D93): the slice name comes from this
+        // trusted-global key only, never from a repository config/env.
+        // `_`, not `-`, inside the unique part: systemd treats every `-` in a
+        // slice name as a parent level, so a dashed suffix left one empty
+        // per-run parent slice (`vvtest-p2-<pid>.slice`) active per run.
+        let slice = format!("vvtest-p2gate-{}.slice", unique_suffix().replace('-', "_"));
+        start_test_slice(&slice);
         let config_dir = directory.path().join("config/vivarium");
         fs::create_dir_all(&config_dir).unwrap();
-        fs::write(config_dir.join("vivarium.toml"), config).unwrap();
+        fs::write(
+            config_dir.join("vivarium.toml"),
+            format!("slice = \"{slice}\"\n{config}"),
+        )
+        .unwrap();
         Self {
             directory,
             child: None,
+            slice,
         }
+    }
+
+    fn slice_name(&self) -> &str {
+        &self.slice
     }
 
     fn root(&self) -> &Path {
@@ -79,6 +180,7 @@ impl DaemonFixture {
 impl Drop for DaemonFixture {
     fn drop(&mut self) {
         self.stop();
+        stop_test_slice(&self.slice);
     }
 }
 
@@ -113,6 +215,8 @@ fn detached_docker_run_reserves_by_id_through_daemon_restart() {
         .unwrap_or_else(|_| "redis:7.4.11-alpine".into());
     let mut fixture = DaemonFixture::new("[external.docker]\nreserve_mb=64\n");
     fixture.start();
+    let container = format!("vvtest-p2dock-{}", unique_suffix());
+    let _cleanup = DockerGuard(container.clone());
     let output = fixture
         .cli()
         .args([
@@ -126,6 +230,10 @@ fn detached_docker_run_reserves_by_id_through_daemon_restart() {
             "--rm",
             "--pull=never",
             "--network=none",
+            "--name",
+            &container,
+            "--label",
+            "vvtest.p2realtest=1",
             "--entrypoint=/bin/sh",
             &image,
             "-c",
@@ -186,6 +294,7 @@ fn detached_compose_run_is_discovered_by_project() {
             .trim_start_matches('.')
             .to_ascii_lowercase()
     );
+    let _cleanup = DockerGuard(format!("{project}-fixture-1"));
     fixture.start();
     let output = fixture
         .cli()
@@ -273,7 +382,8 @@ os._exit(23)
     fs::write(
         fixture.root().join("config/vivarium/vivarium.toml"),
         format!(
-            "[gate.build]\ntokens=1\n[agents.codex]\ncmd={}\n",
+            "slice = \"{}\"\n[gate.build]\ntokens=1\n[agents.codex]\ncmd={}\n",
+            fixture.slice_name(),
             json!(launcher)
         ),
     )

@@ -77,6 +77,32 @@ fn direct_exec(command: &[OsString]) -> Result<i32> {
     Err(cmd.exec().into())
 }
 
+/// Structured refusal mapping (D96): prefer `error.data.code` when
+/// present, fall back to the message text (v0.1-compatible output).
+fn refusal_exit(error: &anyhow::Error) -> Option<i32> {
+    let rpc = error.downcast_ref::<RpcError>()?;
+    use vivarium_core::runtime_model::RpcErrorCode;
+    if !matches!(
+        rpc.code,
+        code if code == RpcErrorCode::Capacity.code()
+            || code == RpcErrorCode::PlacementRefused.code()
+            || code == RpcErrorCode::AccountingOverlap.code()
+    ) {
+        return None;
+    }
+    match rpc.data.as_ref().and_then(|data| data["code"].as_str()) {
+        Some(code) => {
+            let detail = rpc
+                .message
+                .strip_prefix(&format!("{code}: "))
+                .unwrap_or(&rpc.message);
+            eprintln!("vivarium: refused: {code}: {detail}");
+        }
+        None => eprintln!("vivarium: refused: {}", rpc.message),
+    }
+    Some(CLI_REFUSAL_EXIT_CODE)
+}
+
 pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i32> {
     if is_probe(&command) {
         // No admission, no daemon contact (works while the daemon is down).
@@ -127,13 +153,8 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
                 break value;
             }
             Err(error) => {
-                if let Some(rpc) = error.downcast_ref::<RpcError>() {
-                    // -32015 placement, -32013 capacity, -32016 overlap:
-                    // daemon messages already read "<code>: <detail>".
-                    if matches!(rpc.code, -32013 | -32015 | -32016) {
-                        eprintln!("vivarium: refused: {}", rpc.message);
-                        return Ok(CLI_REFUSAL_EXIT_CODE);
-                    }
+                if let Some(code) = refusal_exit(&error) {
+                    return Ok(code);
                 }
                 if !ever_ok {
                     return Err(error);

@@ -192,13 +192,27 @@ fn exit_with(value: &Value) -> i32 {
 }
 
 fn refusal(error: &anyhow::Error) -> Option<i32> {
-    if let Some(rpc) = error.downcast_ref::<RpcError>() {
-        if matches!(rpc.code, -32013 | -32015 | -32016) {
-            eprintln!("vivarium: refused: {}", rpc.message);
-            return Some(CLI_REFUSAL_EXIT_CODE);
-        }
+    let rpc = error.downcast_ref::<RpcError>()?;
+    use vivarium_core::runtime_model::RpcErrorCode;
+    if !matches!(
+        rpc.code,
+        code if code == RpcErrorCode::Capacity.code()
+            || code == RpcErrorCode::PlacementRefused.code()
+            || code == RpcErrorCode::AccountingOverlap.code()
+    ) {
+        return None;
     }
-    None
+    match rpc.data.as_ref().and_then(|data| data["code"].as_str()) {
+        Some(code) => {
+            let detail = rpc
+                .message
+                .strip_prefix(&format!("{code}: "))
+                .unwrap_or(&rpc.message);
+            eprintln!("vivarium: refused: {code}: {detail}");
+        }
+        None => eprintln!("vivarium: refused: {}", rpc.message),
+    }
+    Some(CLI_REFUSAL_EXIT_CODE)
 }
 
 pub fn run(agent: String, mode: &str, command: Vec<OsString>) -> Result<i32> {

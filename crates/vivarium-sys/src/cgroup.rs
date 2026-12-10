@@ -54,14 +54,66 @@ pub fn absolute(group: &str) -> Option<PathBuf> {
     Some(Path::new(MOUNT).join(path.strip_prefix("/").ok()?))
 }
 
-/// Build the user-manager scope cgroup path for `unit` under `slice`
-/// (single-component names only; anything with separators or `.`/`..`
-/// components is refused so the result can never escape the slice).
-pub fn agent_scope_path(slice: &str, unit: &str) -> Option<String> {
-    agent_scope_path_for_uid(crate::current_uid(), slice, unit)
+/// Cgroup path of `slice` relative to the user manager, following
+/// systemd slice nesting: `a-b-c.slice` lives at
+/// `a.slice/a-b.slice/a-b-c.slice` under the manager. This is the
+/// single mapping every slice join must use; a flat `join(slice)`
+/// silently misses dashed slices. `None` for names
+/// [`vivarium_core::config::valid_slice_name`] refuses.
+pub fn slice_rel_path(slice: &str) -> Option<PathBuf> {
+    if !vivarium_core::config::valid_slice_name(slice) {
+        return None;
+    }
+    let stem = slice.strip_suffix(".slice")?;
+    let mut path = PathBuf::new();
+    let mut prefix = String::new();
+    for part in stem.split('-') {
+        if part.is_empty() {
+            return None;
+        }
+        if !prefix.is_empty() {
+            prefix.push('-');
+        }
+        prefix.push_str(part);
+        path.push(format!("{prefix}.slice"));
+    }
+    Some(path)
 }
 
-fn agent_scope_path_for_uid(uid: u32, slice: &str, unit: &str) -> Option<String> {
+/// `manager` group joined with the nested slice path (see
+/// [`slice_rel_path`]); the one way to locate a slice cgroup.
+pub fn slice_under(manager: &Path, slice: &str) -> Option<PathBuf> {
+    Some(manager.join(slice_rel_path(slice)?))
+}
+
+/// The systemd user-manager cgroup group of this process, truncated
+/// from `/proc/self/cgroup` at the `user@{uid}.service` component
+/// (the same manager group `doctor::detect_with_group` reports).
+pub fn user_manager_group() -> Option<String> {
+    let text = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let line = text.lines().find(|line| line.starts_with("0::"))?;
+    let marker = format!("user@{}.service", crate::current_uid());
+    let mut group = String::new();
+    for component in line[3..].split('/').filter(|part| !part.is_empty()) {
+        group.push('/');
+        group.push_str(component);
+        if component == marker {
+            return Some(group);
+        }
+    }
+    None
+}
+
+/// Build the exec/spawn scope cgroup path for `unit` under `slice`:
+/// user-manager group (from this process's cgroup) + nested slice
+/// path + unit. `None` when the manager group is unavailable or a
+/// name is invalid, so callers never record a guessed path.
+pub fn agent_scope_path(slice: &str, unit: &str) -> Option<String> {
+    let manager = user_manager_group()?;
+    agent_scope_path_in(&manager, slice, unit)
+}
+
+fn agent_scope_path_in(manager: &str, slice: &str, unit: &str) -> Option<String> {
     fn component(name: &str) -> bool {
         !name.is_empty()
             && name != "."
@@ -72,10 +124,19 @@ fn agent_scope_path_for_uid(uid: u32, slice: &str, unit: &str) -> Option<String>
                 Some(Component::Normal(_))
             )
     }
-    if !component(slice) || !component(unit) {
+    if !component(unit) {
         return None;
     }
-    Some(format!("/user.slice/user-{uid}.slice/{slice}/{unit}"))
+    // Validate the manager group shape before composing (absolute,
+    // Normal components only) via the same rule as `absolute`.
+    absolute(manager)?;
+    let rel = slice_rel_path(slice)?;
+    Some(format!(
+        "{}/{}/{}",
+        manager.trim_end_matches('/'),
+        rel.display(),
+        unit
+    ))
 }
 
 pub(crate) fn relative(path: &Path) -> Result<String, PlatformError> {
@@ -115,7 +176,17 @@ pub(crate) fn admission_memory_limits(
     slice: &str,
 ) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
     let manager = manager.ok_or_else(|| unavailable("Vivarium cgroup hierarchy"))?;
-    memory_limits(&manager.join(slice), Path::new(MOUNT))
+    admission_memory_limits_at(manager, slice, Path::new(MOUNT))
+}
+
+fn admission_memory_limits_at(
+    manager: &Path,
+    slice: &str,
+    root: &Path,
+) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
+    let slice_path = slice_under(manager, slice)
+        .ok_or_else(|| other(format!("invalid slice name {slice:?}")))?;
+    memory_limits(&slice_path, root)
 }
 
 fn memory_limits(slice: &Path, root: &Path) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
@@ -799,22 +870,93 @@ mod tests {
     }
 
     #[test]
-    fn agent_scope_path_builds_validated_user_scope_paths() {
+    fn slice_rel_path_applies_systemd_nesting() {
         assert_eq!(
-            agent_scope_path_for_uid(1000, "vivarium.slice", "agent-a1.scope").as_deref(),
-            Some("/user.slice/user-1000.slice/vivarium.slice/agent-a1.scope")
+            slice_rel_path("vivarium.slice").unwrap(),
+            Path::new("vivarium.slice")
         );
         assert_eq!(
-            agent_scope_path_for_uid(1000, "../evil.slice", "a.scope"),
+            slice_rel_path("vvtest-e2e-123.slice").unwrap(),
+            Path::new("vvtest.slice")
+                .join("vvtest-e2e.slice")
+                .join("vvtest-e2e-123.slice")
+        );
+        assert_eq!(
+            slice_under(Path::new("/mgr"), "a-b-c.slice").unwrap(),
+            Path::new("/mgr/a.slice/a-b.slice/a-b-c.slice")
+        );
+        assert_eq!(
+            slice_rel_path("vvtest-.probe.slice").unwrap(),
+            Path::new("vvtest.slice").join("vvtest-.probe.slice")
+        );
+        assert_eq!(slice_rel_path("vvtest--x.slice"), None);
+        assert_eq!(slice_rel_path("vvtest-.slice"), None);
+        assert_eq!(slice_rel_path("../evil.slice"), None);
+    }
+
+    #[test]
+    fn agent_scope_path_uses_manager_group_and_nesting() {
+        let manager = "/user.slice/user-1000.slice/user@1000.service";
+        assert_eq!(
+            agent_scope_path_in(manager, "vvtest-e2e-123.slice", "agent-a1.scope").as_deref(),
+            Some(
+                "/user.slice/user-1000.slice/user@1000.service/vvtest.slice/vvtest-e2e.slice/vvtest-e2e-123.slice/agent-a1.scope"
+            )
+        );
+        assert_eq!(
+            agent_scope_path_in(manager, "vivarium.slice", "agent-a1.scope").as_deref(),
+            Some("/user.slice/user-1000.slice/user@1000.service/vivarium.slice/agent-a1.scope")
+        );
+        assert_eq!(
+            agent_scope_path_in(manager, "../evil.slice", "a.scope"),
             None
         );
         assert_eq!(
-            agent_scope_path_for_uid(1000, "vivarium.slice", "../evil.scope"),
+            agent_scope_path_in(manager, "vivarium.slice", "../evil.scope"),
             None
         );
-        assert_eq!(agent_scope_path_for_uid(1000, "a/b.slice", "a.scope"), None);
-        assert_eq!(agent_scope_path_for_uid(1000, "", "a.scope"), None);
-        assert_eq!(agent_scope_path_for_uid(1000, "vivarium.slice", ""), None);
+        assert_eq!(agent_scope_path_in(manager, "a/b.slice", "a.scope"), None);
+        assert_eq!(agent_scope_path_in(manager, "vivarium.slice", ""), None);
+        assert_eq!(
+            agent_scope_path_in("relative/path", "vivarium.slice", "a.scope"),
+            None
+        );
+    }
+
+    #[test]
+    fn admission_limits_find_dashed_slice_on_fake_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manager = root
+            .join("user.slice")
+            .join("user-1000.slice")
+            .join("user@1000.service");
+        let leaf = slice_under(&manager, "vvtest-e2e-1.slice").unwrap();
+        for path in [&manager, &leaf] {
+            fs::create_dir_all(path).unwrap();
+        }
+        // Intermediate nested parents exist on a real hierarchy.
+        fs::create_dir_all(manager.join("vvtest.slice").join("vvtest-e2e.slice")).unwrap();
+        for path in [
+            manager.clone(),
+            manager.join("vvtest.slice"),
+            manager.join("vvtest.slice").join("vvtest-e2e.slice"),
+        ] {
+            fs::write(path.join("memory.max"), "max").unwrap();
+            fs::write(path.join("memory.high"), "max").unwrap();
+            fs::write(path.join("memory.current"), "0").unwrap();
+        }
+        fs::write(leaf.join("memory.max"), "536870912").unwrap();
+        fs::write(leaf.join("memory.high"), "max").unwrap();
+        fs::write(leaf.join("memory.current"), "1024").unwrap();
+        let limits = admission_memory_limits_at(&manager, "vvtest-e2e-1.slice", root).unwrap();
+        let slice_limit = limits
+            .iter()
+            .find(|limit| limit.path == leaf && limit.control == MemoryControl::Max)
+            .expect("dashed slice memory.max is found via the nested path");
+        assert_eq!(slice_limit.remaining_bytes(), 536_870_912 - 1024);
+        // Flat join would have missed the slice entirely (the bypass).
+        assert!(manager.join("vvtest-e2e-1.slice") != leaf);
     }
 
     #[test]

@@ -20,17 +20,27 @@ pub const DEFAULT_SLICE_NAME: &str = "vivarium.slice";
 /// A slice setting is exactly one systemd slice unit name: a non-empty
 /// stem of `[A-Za-z0-9_.:-]` not starting with `.`/`-`, ending in
 /// `.slice`. Paths, `..` and empty stems are refused so the value can
-/// never escape the user manager's slice hierarchy.
+/// never escape the user manager's slice hierarchy. Following
+/// systemd's `slice_name_is_valid`, `-` separates nested slice
+/// components and every component must be non-empty (so `--` and a
+/// trailing `-` before `.slice` are refused). Checked against
+/// systemd 259 transient-slice acceptance: `--` and trailing `-`
+/// are rejected by systemd; dot-leading components are accepted
+/// there and here (the pre-existing `..` refusal above is kept).
 pub fn valid_slice_name(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".slice") else {
         return false;
     };
-    !stem.is_empty()
-        && !stem.starts_with(['.', '-'])
-        && !stem.contains("..")
-        && stem
+    if stem.is_empty()
+        || stem.starts_with(['.', '-'])
+        || stem.contains("..")
+        || !stem
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return false;
+    }
+    stem.split('-').all(|part| !part.is_empty())
 }
 
 /// Maximum number of `placement.delegated_roots` entries (D63).
@@ -1260,6 +1270,9 @@ mod tests {
                 .slice,
             "vvtest-p2.slice"
         );
+        assert!(valid_slice_name("vvtest-e2e-123.slice"));
+        assert!(valid_slice_name("vvtest_e2e_123.slice"));
+        assert!(valid_slice_name("vvtest-.probe.slice"));
         for invalid in [
             "slice = ''",
             "slice = 'slice'",
@@ -1268,6 +1281,9 @@ mod tests {
             "slice = 'a/b.slice'",
             "slice = '../x.slice'",
             "slice = 'a..b.slice'",
+            "slice = 'vvtest--x.slice'",
+            "slice = 'vvtest-.slice'",
+            "slice = 'vvtest-x-.slice'",
         ] {
             assert!(Config::from_toml(Some(invalid), None).is_err(), "{invalid}");
             assert!(Config::from_toml(None, Some(invalid)).is_err(), "{invalid}");

@@ -32,6 +32,7 @@ use vivarium_core::{AgentId, OwnershipRecord, Priority};
 use vivarium_daemon::{RpcError, GATE_TEMPFAIL};
 
 const FIXTURE_FILES: &[&str] = &[
+    "agent_view_fields.txt",
     "cli_subcommands.txt",
     "cli_flags.txt",
     "cli_values.txt",
@@ -41,6 +42,7 @@ const FIXTURE_FILES: &[&str] = &[
     "doctor_checks.txt",
     "doctor_format.txt",
     "env_vars.txt",
+    "error_texts.txt",
     "exit_codes.txt",
     "names.txt",
     "ownership_record_json.txt",
@@ -1102,6 +1104,8 @@ CREATE UNIQUE INDEX restore_pending ON restore_operations (agent) WHERE NOT comp
 CREATE TABLE restore_snapshots (agent TEXT NOT NULL, request_id TEXT NOT NULL, target INTEGER NOT NULL, saved INTEGER NOT NULL, PRIMARY KEY (agent, request_id));
 CREATE TABLE pending_history (launch_seq INTEGER PRIMARY KEY, sample TEXT NOT NULL);
 INSERT INTO history (signature, peak_bytes, cpu_usec) VALUES ('existing', 600, 95);
+INSERT INTO agents (id, record) VALUES ('old-agent', '{\"id\":\"old-agent\",\"provider\":\"codex\",\"repo\":\"/repo\",\"state\":\"Done\",\"priority\":\"interactive\",\"estimate\":100,\"memory_max\":200}');
+INSERT INTO events (json) VALUES ('{\"ts\":\"2026-01-01T00:00:00Z\",\"agent\":\"old-agent\",\"type\":\"running\"}');
 PRAGMA user_version = 6;
 ";
 
@@ -1205,6 +1209,24 @@ fn sqlite_v6_database_migrates_forward() {
         }
         thread::sleep(Duration::from_millis(50));
     }
+    // The seeded v0.1 agent must load and list before we stop the daemon.
+    if started {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        writeln!(
+            stream,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ls\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(
+            line.contains("old-agent"),
+            "seeded v0.1 agent missing from ls: {line}"
+        );
+    }
     // Always stop the daemon we started, whatever happened above.
     // SAFETY: SIGTERM to our own just-spawned child pid.
     unsafe {
@@ -1233,9 +1255,12 @@ fn sqlite_v6_database_migrates_forward() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert!(
-        version >= expected_version,
-        "user_version {version} below v0.1 schema {expected_version}"
+    // Exact pin (not >=): migration must land on this version, no more,
+    // no less. When A-6 takes the schema to 12, update this pin in the
+    // same change that adds the migration.
+    assert_eq!(
+        version, 11,
+        "user_version must be exactly 11 after migrating the v0.1 (v{expected_version}) fixture"
     );
     for (table, columns) in sqlite_columns(&fixture) {
         let mut stmt = conn
@@ -1280,6 +1305,26 @@ fn sqlite_v6_database_migrates_forward() {
         )
         .unwrap();
     assert_eq!(peak, 600, "pre-migration row must survive");
+    // The seeded v0.1 agent and event rows survive byte-for-byte.
+    let agent_record: String = conn
+        .query_row(
+            "SELECT record FROM agents WHERE id = 'old-agent'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        agent_record,
+        r#"{"id":"old-agent","provider":"codex","repo":"/repo","state":"Done","priority":"interactive","estimate":100,"memory_max":200}"#,
+        "seeded v0.1 agent record changed by migration"
+    );
+    let event_json: String = conn
+        .query_row("SELECT json FROM events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        event_json, r#"{"ts":"2026-01-01T00:00:00Z","agent":"old-agent","type":"running"}"#,
+        "seeded v0.1 event changed by migration"
+    );
 }
 
 #[test]
@@ -1356,4 +1401,235 @@ fn runtime_doctor_parses_daemon_doctor_response() {
         stdout.contains("agent a3f2             delegated control degraded"),
         "degraded agent line changed:\n{stdout}"
     );
+}
+
+/// One full AgentView wire sample (every current field present).
+fn agent_view_sample() -> Value {
+    json!({
+        "id": "a3f2",
+        "agent": "codex",
+        "state": "Done",
+        "priority": "interactive",
+        "memory_reserve_bytes": 0,
+        "memory_max_bytes": 0,
+        "cpu_weight": null,
+        "cpu_max": null,
+        "resource_sources": {},
+        "memory_mb": 12,
+        "memory_peak_mb": 40,
+        "cpu_percent": 1.5,
+        "processes": 3,
+        "pressure": null,
+        "outcome": "clean",
+        "reason": null,
+        "gate_position": null,
+        "lingering_build_count": 0,
+        "lingering_build_memory_mb": null
+    })
+}
+
+#[test]
+fn error_texts_unchanged() {
+    // Source pins for the exact v0.1 user-visible error texts. The
+    // placement_changed fixture line pins the CURRENT text on purpose:
+    // v0.1 read `cgroup was replaced at {path}` (main cgroup.rs:164) and
+    // v0.2 prepends `placement_changed:inode: ` — an intended, recorded
+    // change (COMPATIBILITY.md), with the v0.1 substring preserved.
+    let sources = product_sources();
+    for item in fixture_set("error_texts.txt") {
+        assert!(
+            sources.contains(&item),
+            "error text {item:?} gone from product sources"
+        );
+    }
+    assert!(
+        sources.contains("cgroup was replaced at {}"),
+        "v0.1 placement_changed substring lost"
+    );
+    // Runtime pin: the exact init usage-error line on stderr.
+    let env = private_env();
+    let output = env
+        .command()
+        .args(["init", "--non-interactive"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "vivarium: non-interactive init requires --policy conservative, balanced, or performance"
+        ),
+        "init usage error text changed:\n{stderr}"
+    );
+}
+
+#[test]
+fn agent_view_json_fields_unchanged() {
+    // Serialize a fully-populated AgentView and pin the exact key set:
+    // removing or renaming a field must fail here (additions are caught
+    // too — update the fixture via COMPATIBILITY.md when intended).
+    let view: vivarium_daemon::AgentView = serde_json::from_value(agent_view_sample()).unwrap();
+    let encoded = serde_json::to_value(&view).unwrap();
+    let keys: BTreeSet<String> = encoded.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, fixture_set("agent_view_fields.txt"));
+}
+
+#[test]
+fn runtime_ls_human_rendering_unchanged() {
+    // Golden pin of the human `ls` header and first row shape.
+    let env = private_env();
+    let listener = UnixListener::bind(env.socket_path()).unwrap();
+    let server = serve_once(
+        listener,
+        |request| json!({"jsonrpc":"2.0","id":request["id"],"result":[agent_view_sample()]}),
+    );
+    let output = env.command().args(["ls"]).output().unwrap();
+    server.join().unwrap().expect("ls never reached the socket");
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "ls output shape changed:\n{stdout}");
+    assert_eq!(
+        lines[0],
+        "ID            AGENT         STATE         PRIORITY      OUTCOME       REASON"
+    );
+    assert_eq!(
+        lines[1],
+        "a3f2          codex         Done          Interactive   clean         —"
+    );
+}
+
+fn start_private_daemon(env: &PrivateEnv) -> (std::process::Child, bool) {
+    let mut child = env
+        .command()
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let socket = env.socket_path();
+    let mut started = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        if let Ok(mut stream) = UnixStream::connect(&socket) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            if writeln!(
+                stream,
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"doctor\",\"params\":{{}}}}"
+            )
+            .is_ok()
+            {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && line.contains("\"result\"") {
+                    started = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    (child, started)
+}
+
+fn stop_private_daemon(child: &mut std::process::Child) {
+    // SAFETY: SIGTERM to our own just-spawned child pid.
+    unsafe {
+        let _ = libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            _ if Instant::now() >= deadline => {
+                let _ = child.kill();
+                break;
+            }
+            _ => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    let _ = child.wait();
+}
+
+#[test]
+fn backup_restore_v6_state_survives_upgrade() {
+    // Backup/restore procedure, exercised end to end on the v6 fixture:
+    // copy the DB + global config BEFORE the upgrade, lose the live
+    // copies, restore the backups, then start the current daemon —
+    // it must migrate the restored v6 state forward intact and serve.
+    let env = private_env();
+    let names = names_map();
+    let db_dir = env.state.join(&names["state_dir_name"]);
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let db_path = db_dir.join(&names["agent_state_file"]);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(V6_DDL).unwrap();
+    }
+    let config_dir = env.config.join("vivarium");
+    fs::create_dir_all(&config_dir).unwrap();
+    let config_path = config_dir.join("vivarium.toml");
+    let config_text = "[gate.build]\ntokens = 2\n";
+    fs::write(&config_path, config_text).unwrap();
+
+    // 1. Back up DB + config.
+    let backup_dir = env.cwd.join("backup");
+    fs::create_dir_all(&backup_dir).unwrap();
+    let backup_db = backup_dir.join("vivarium.sqlite3");
+    let backup_config = backup_dir.join("vivarium.toml");
+    fs::copy(&db_path, &backup_db).unwrap();
+    fs::copy(&config_path, &backup_config).unwrap();
+
+    // 2. Lose the live copies (bad upgrade / wiped state), then restore.
+    fs::remove_file(&db_path).unwrap();
+    fs::remove_file(&config_path).unwrap();
+    fs::copy(&backup_db, &db_path).unwrap();
+    fs::copy(&backup_config, &config_path).unwrap();
+
+    // 3. Current daemon migrates the restored v6 state and serves.
+    let (mut child, started) = start_private_daemon(&env);
+    stop_private_daemon(&mut child);
+    assert!(started, "daemon never answered on restored v6 state");
+
+    // 4. Restored state migrated intact: exact version, rows unchanged,
+    //    config bytes unchanged and still parseable as global config.
+    let conn = Connection::open(&db_path).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 11, "restored v6 DB must migrate to exactly 11");
+    let agent_record: String = conn
+        .query_row(
+            "SELECT record FROM agents WHERE id = 'old-agent'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        agent_record,
+        r#"{"id":"old-agent","provider":"codex","repo":"/repo","state":"Done","priority":"interactive","estimate":100,"memory_max":200}"#
+    );
+    let event_json: String = conn
+        .query_row("SELECT json FROM events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        event_json,
+        r#"{"ts":"2026-01-01T00:00:00Z","agent":"old-agent","type":"running"}"#
+    );
+    let peak: i64 = conn
+        .query_row(
+            "SELECT peak_bytes FROM history WHERE signature = 'existing'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(peak, 600);
+    let restored_config = fs::read_to_string(&config_path).unwrap();
+    assert_eq!(restored_config, config_text);
+    Config::from_toml(Some(&restored_config), None).unwrap();
 }

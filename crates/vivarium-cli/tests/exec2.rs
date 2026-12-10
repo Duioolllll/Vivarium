@@ -4,6 +4,7 @@
 //! supervisor (`vivarium --vivarium-supervise`) exactly the way the
 //! daemon does (ready/GO handshake, inherited stdio or PTY slave
 //! + master on fd 3). No systemd/cgroups here; real-cgroup e2e is
+//!
 //! BLOCKED in this environment (see task report).
 
 use std::collections::HashMap;
@@ -144,7 +145,7 @@ impl LineReader {
             }
             self.buffer.extend_from_slice(&chunk[..n]);
             // Fds ride the first chunk of a line; attach them now.
-            if self.buffer.iter().any(|b| *b == b'\n') {
+            if self.buffer.contains(&b'\n') {
                 let line: Vec<u8> = self
                     .buffer
                     .drain(..=self.buffer.iter().position(|b| *b == b'\n').unwrap())
@@ -596,7 +597,7 @@ fn exec2_daemon_absent_exits_75() {
     if let Some(handle) = fx.daemon.handle.take() {
         let _ = handle.join();
     }
-    std::mem::forget(std::mem::replace(&mut fx.daemon.handle, None));
+    drop(fx.daemon.handle.take());
     let output = fx.command("stdio", &["/bin/cat"]).output().unwrap();
     assert_eq!(output.status.code(), Some(75));
     assert_eq!(

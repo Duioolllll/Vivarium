@@ -172,6 +172,10 @@ pub struct AncestorFacts {
     pub inode: u64,
     pub owner_uid: u32,
     pub cgroup_type: String,
+    /// False when a non-root node's `cgroup.type` could not be read (the
+    /// root has no such file, so it is always readable-as-empty). An
+    /// unreadable type is never taken as "not threaded".
+    pub cgroup_type_readable: bool,
     pub controllers: Vec<String>,
     pub memory_max: LimitReading,
     pub memory_high: LimitReading,
@@ -180,6 +184,14 @@ pub struct AncestorFacts {
 impl AncestorFacts {
     /// Effective finite limit: the smaller finite of `memory.max` /
     /// `memory.high`, with its control file name (SP-5 `finite` list).
+    /// True when a non-root node's `memory.max` or `memory.high` could
+    /// not be read: its limit is unknown, never taken as "no limit".
+    fn limit_unknown(&self) -> bool {
+        self.path_rel != "/"
+            && (matches!(self.memory_max, LimitReading::Unavailable { .. })
+                || matches!(self.memory_high, LimitReading::Unavailable { .. }))
+    }
+
     fn finite_limit(&self) -> Option<(&'static str, u64)> {
         let candidates = [
             ("memory.max", self.memory_max.finite()),
@@ -263,6 +275,17 @@ pub fn evaluate_probe(facts: &ProbeFacts) -> ProbeEvaluation {
     if host_type_threaded || caller_type_threaded {
         nested_codes.push(PlacementDiagnostic::ThreadedCgroup);
     }
+    // Fail closed (§2.11): an unreadable caller/host `cgroup.type` or an
+    // unreadable ancestor limit leaves Nested unverified.
+    let type_unknown = facts
+        .ancestors
+        .first()
+        .is_some_and(|a| !a.cgroup_type_readable)
+        || host.is_some_and(|h| !h.cgroup_type_readable);
+    let limits_unknown = facts.ancestors.iter().any(AncestorFacts::limit_unknown);
+    if type_unknown || limits_unknown {
+        nested_codes.push(PlacementDiagnostic::DomainMetricsUnavailable);
+    }
     if !facts.delegated {
         nested_codes.push(PlacementDiagnostic::NotDelegated);
     }
@@ -291,6 +314,11 @@ pub fn evaluate_probe(facts: &ProbeFacts) -> ProbeEvaluation {
     }
     if !facts.finite_ancestors().is_empty() && !facts.allow_parent_limit_escape {
         standalone_codes.push(PlacementDiagnostic::ParentLimitEscape);
+    }
+    // Fail closed: an unreadable ancestor limit could hide a finite limit
+    // that Standalone would escape (D61), so the escape check is unverified.
+    if limits_unknown {
+        standalone_codes.push(PlacementDiagnostic::DomainMetricsUnavailable);
     }
     if !facts.systemd_user_available {
         standalone_codes.push(PlacementDiagnostic::NoSystemdUser);
@@ -614,6 +642,14 @@ pub fn read_facts(
             source.cgroup_root.join(current.trim_start_matches('/'))
         };
         let name = current.rsplit('/').next().unwrap_or("");
+        let cgroup_type = if current == "/" {
+            (String::new(), true)
+        } else {
+            match fs::read_to_string(abs.join("cgroup.type")) {
+                Ok(text) => (text.trim().to_owned(), true),
+                Err(_) => (String::new(), false),
+            }
+        };
         let (inode, owner_uid) = fs::metadata(&abs)
             .map(|m| (m.ino(), m.uid()))
             .unwrap_or((0, 0));
@@ -622,7 +658,8 @@ pub fn read_facts(
             path_rel: current.clone(),
             inode,
             owner_uid,
-            cgroup_type: read_text(&abs, "cgroup.type"),
+            cgroup_type: cgroup_type.0,
+            cgroup_type_readable: cgroup_type.1,
             controllers: read_text(&abs, "cgroup.controllers")
                 .split_whitespace()
                 .map(str::to_owned)
@@ -737,6 +774,7 @@ mod tests {
             inode: 100,
             owner_uid: 1000,
             cgroup_type: "domain".to_owned(),
+            cgroup_type_readable: true,
             controllers: vec!["cpu".into(), "memory".into(), "pids".into()],
             memory_max: max,
             memory_high: high,
@@ -919,6 +957,51 @@ mod tests {
         // Even with an otherwise Standalone-eligible shape (host not a
         // scope would matter), threaded refuses with the Nested codes.
         assert_eq!(codes(&facts, None), vec!["threaded_cgroup"]);
+    }
+
+    #[test]
+    fn unreadable_cgroup_type_refuses_nested() {
+        let mut facts = base_facts();
+        facts.ancestors[0].cgroup_type_readable = false;
+        let eval = evaluate_probe(&facts);
+        assert!(eval
+            .nested_codes
+            .contains(&PlacementDiagnostic::DomainMetricsUnavailable));
+        assert!(!eval
+            .standalone_codes
+            .contains(&PlacementDiagnostic::DomainMetricsUnavailable));
+    }
+
+    #[test]
+    fn unreadable_ancestor_limit_refuses_both_strategies() {
+        let mut facts = base_facts();
+        facts.ancestors[0].memory_max = LimitReading::Unavailable {
+            reason: "memory.max unreadable: test".to_owned(),
+        };
+        let eval = evaluate_probe(&facts);
+        assert!(eval
+            .nested_codes
+            .contains(&PlacementDiagnostic::DomainMetricsUnavailable));
+        assert!(eval
+            .standalone_codes
+            .contains(&PlacementDiagnostic::DomainMetricsUnavailable));
+    }
+
+    #[test]
+    fn root_without_type_or_limit_files_is_not_unknown() {
+        let mut facts = base_facts();
+        let root = facts.ancestors.last_mut().unwrap();
+        assert_eq!(root.path_rel, "/");
+        root.memory_max = LimitReading::Unavailable {
+            reason: "memory.max unreadable: root".to_owned(),
+        };
+        let eval = evaluate_probe(&facts);
+        assert!(!eval
+            .nested_codes
+            .contains(&PlacementDiagnostic::DomainMetricsUnavailable));
+        assert!(!eval
+            .standalone_codes
+            .contains(&PlacementDiagnostic::DomainMetricsUnavailable));
     }
 
     #[test]

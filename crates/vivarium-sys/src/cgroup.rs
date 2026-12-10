@@ -260,6 +260,7 @@ fn is_windows_program(program: &str) -> bool {
     let path = Path::new(program);
     let mut components = path.components();
     if matches!(components.next(), Some(Component::RootDir))
+        && matches!(components.next(), Some(Component::Normal(mnt)) if mnt == "mnt")
         && matches!(components.next(), Some(Component::Normal(drive)) if drive.len() == 1)
         && matches!(components.next(), Some(Component::Normal(_)))
     {

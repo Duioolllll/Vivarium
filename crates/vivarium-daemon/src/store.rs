@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use vivarium_core::admission::Reason;
 use vivarium_core::config::{AgentConfig, ResourceSources};
 use vivarium_core::gate::{BuildCgroup, GateKey};
-use vivarium_core::history::{BinaryIdentity, BoundSample, SampleOutcome};
+use vivarium_core::history::{BinaryIdentity, SampleOutcome};
 use vivarium_core::runtime_model::ReservationState;
 #[cfg(test)]
 use vivarium_core::config::CapacityLostPolicy;
@@ -18,11 +18,14 @@ use vivarium_core::runtime_model::{ReservationEvent, reservation_transition};
 use vivarium_core::{
     AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, PlatformError, Priority,
 };
+#[cfg(test)]
 use vivarium_providers::{RestartKind, ResumeUnsupported};
 use vivarium_sys::worktree::{CheckpointRegistration, RestoreOutcome, RestorePlan, RestoreUpdate};
 
 use crate::docker::Reservation;
-use crate::providers::{restart_kind_from_name, restart_kind_name, PendingRestart, WorkFileStatus};
+use crate::providers::PendingRestart;
+#[cfg(test)]
+use crate::providers::WorkFileStatus;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Agent {
@@ -114,26 +117,6 @@ pub(crate) struct AgentLaunch {
     pub start_events: Option<MemoryEvents>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub(crate) struct FinishedSample {
-    pub outcome: SampleOutcome,
-    pub peak: Option<u64>,
-    pub cpu: Option<u64>,
-    pub limit: Option<u64>,
-    pub finished_at: i64,
-}
-
-impl FinishedSample {
-    pub fn sample_id(launch: i64) -> String {
-        format!("launch:{launch}")
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct Throttle {
-    pub memory_high: bool,
-    pub cpu_freeze: bool,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StopIntent {
@@ -150,44 +133,6 @@ impl StopIntent {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Sample {
-    pub peak_bytes: u64,
-    pub cpu_usec: u64,
-    #[serde(default)]
-    pub memory_source: UsageSource,
-    #[serde(default)]
-    pub cpu_source: UsageSource,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum UsageSource {
-    #[default]
-    Unknown,
-    Cgroup,
-    Wait4,
-}
-
-impl UsageSource {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Unknown => "unknown",
-            Self::Cgroup => "cgroup",
-            Self::Wait4 => "wait4",
-        }
-    }
-}
-
-impl From<String> for UsageSource {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "cgroup" => Self::Cgroup,
-            "wait4" => Self::Wait4,
-            _ => Self::Unknown,
-        }
-    }
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Build {
@@ -221,23 +166,16 @@ const RESTORE_RECEIPTS: usize = 1024;
 
 
 
-/// One persisted W-4 restart decision (migration 10), keyed by the
-/// launch sequence it started.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RestartRecord {
-    pub agent: AgentId,
-    pub kind: RestartKind,
-    pub diagnostic: Option<ResumeUnsupported>,
-    pub work_file_status: WorkFileStatus,
-    pub resumed_session_id: Option<String>,
-}
-
 
 pub(crate) struct Store(Connection);
 
 mod ownership;
 mod reservations;
+mod restarts;
+mod samples;
 mod schema;
+
+pub(crate) use samples::{FinishedSample, Sample, Throttle, UsageSource};
 
 pub(crate) use ownership::OwnershipFields;
 
@@ -389,126 +327,6 @@ impl Store {
     }
 
 
-    /// Record the provider session id for one launch (`seq` is the
-    /// `agent_launches` sequence of that run). Re-recording the same
-    /// launch replaces the id.
-    pub fn record_session_id(&self, seq: i64, agent: &AgentId, session_id: &str) -> Result<()> {
-        self.0.execute(
-            "INSERT OR REPLACE INTO provider_session_ids (seq, agent, session_id)
-             VALUES (?1, ?2, ?3)",
-            params![seq, agent.0, session_id],
-        )?;
-        Ok(())
-    }
-
-    /// The most recently recorded provider session id for an agent.
-    pub fn latest_session_id(&self, agent: &AgentId) -> Result<Option<String>> {
-        let id = self
-            .0
-            .query_row(
-                "SELECT session_id FROM provider_session_ids
-                 WHERE agent = ?1 ORDER BY seq DESC LIMIT 1",
-                [&agent.0],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        Ok(id)
-    }
-
-    /// The provider session id recorded for one launch, if any.
-    #[allow(dead_code)] // read by tests; written by the launch worker
-    pub fn session_id_for_launch(&self, seq: i64) -> Result<Option<String>> {
-        let id = self
-            .0
-            .query_row(
-                "SELECT session_id FROM provider_session_ids WHERE seq = ?1",
-                [seq],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        Ok(id)
-    }
-
-    /// Persist the restart decision that started launch `seq`.
-    pub fn record_restart(
-        &self,
-        seq: i64,
-        agent: &AgentId,
-        kind: RestartKind,
-        diagnostic: Option<&ResumeUnsupported>,
-        work_files: WorkFileStatus,
-        resumed_session_id: Option<&str>,
-    ) -> Result<()> {
-        self.0.execute(
-            "INSERT OR REPLACE INTO agent_restarts
-                 (seq, agent, kind, diagnostic_json, work_file_status, resumed_session_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                seq,
-                agent.0,
-                restart_kind_name(kind),
-                diagnostic.map(serde_json::to_string).transpose()?,
-                work_files.as_str(),
-                resumed_session_id,
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// The restart decision that started launch `seq`, if recorded.
-    #[allow(dead_code)] // read by tests; written by the launch worker
-    pub fn restart_for_launch(&self, seq: i64) -> Result<Option<RestartRecord>> {
-        let row = self
-            .0
-            .query_row(
-                "SELECT agent, kind, diagnostic_json, work_file_status, resumed_session_id
-                 FROM agent_restarts WHERE seq = ?1",
-                [seq],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                    ))
-                },
-            )
-            .optional()?;
-        row.map(|(agent, kind, diagnostic, work_files, resumed)| {
-            let kind = restart_kind_from_name(&kind)
-                .ok_or_else(|| anyhow::anyhow!("unknown restart kind in store: {kind}"))?;
-            let work_file_status = WorkFileStatus::from_name(&work_files).ok_or_else(|| {
-                anyhow::anyhow!("unknown work-file status in store: {work_files}")
-            })?;
-            let diagnostic = diagnostic
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?;
-            Ok(RestartRecord {
-                agent: AgentId(agent),
-                kind,
-                diagnostic,
-                work_file_status,
-                resumed_session_id: resumed,
-            })
-        })
-        .transpose()
-    }
-
-    /// Clear the pending-restart context once the launch worker has
-    /// consumed it. Guarded on `Starting`, like the other launch
-    /// receipt updates: anything else means the context was already
-    /// handled or superseded.
-    pub fn clear_pending_restart(&self, id: &AgentId) -> Result<()> {
-        let count = self.0.execute(
-            "UPDATE agents SET record = json_set(record, '$.pending_restart', json('null'))
-             WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
-            [&id.0],
-        )?;
-        anyhow::ensure!(count == 1, "agent is no longer starting");
-        Ok(())
-    }
 
     fn write_launch(
         db: &Connection,
@@ -743,68 +561,6 @@ impl Store {
         Ok(history_error)
     }
 
-    pub fn pending_history(&self, limit: usize) -> Result<Vec<i64>> {
-        let mut statement = self
-            .0
-            .prepare("SELECT launch_seq FROM pending_history ORDER BY launch_seq LIMIT ?1")?;
-        let launches = statement.query_map([limit], |row| row.get(0))?;
-        Ok(launches.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn retry_finished_sample(&mut self, launch: i64) -> Result<()> {
-        // Take the write lock before reading so a concurrent replay can finish
-        // first without leaving this transaction with a stale read snapshot.
-        let tx = self
-            .0
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        Self::drain_finished_sample(&tx, launch)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    fn drain_finished_sample(db: &Connection, launch: i64) -> Result<()> {
-        let pending: Option<String> = db
-            .query_row(
-                "SELECT sample FROM pending_history WHERE launch_seq = ?1",
-                [launch],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(pending) = pending {
-            Self::insert_finished_sample(db, launch, &serde_json::from_str(&pending)?)?;
-            db.execute(
-                "DELETE FROM pending_history WHERE launch_seq = ?1",
-                [launch],
-            )?;
-        }
-        Ok(())
-    }
-
-    fn insert_finished_sample(
-        db: &Connection,
-        launch: i64,
-        sample: &FinishedSample,
-    ) -> rusqlite::Result<()> {
-        db.execute(
-            "INSERT INTO history (signature, peak_bytes, cpu_usec, memory_source, cpu_source,
-                outcome, launch_seq, memory_limit, finished_at, sample_id)
-             SELECT signature, ?2, ?3, ?4, ?5, ?6, seq, ?7, ?8, ?9 FROM agent_launches WHERE seq = ?1
-             ON CONFLICT (sample_id) WHERE sample_id IS NOT NULL DO NOTHING",
-            params![
-                launch,
-                sample.peak.unwrap_or(0),
-                sample.cpu.unwrap_or(0),
-                if sample.peak.is_some() { "cgroup" } else { "unknown" },
-                if sample.cpu.is_some() { "cgroup" } else { "unknown" },
-                sample.outcome.as_str(),
-                sample.limit.map(|n| n.to_string()),
-                sample.finished_at,
-                FinishedSample::sample_id(launch),
-            ],
-        )?;
-        Ok(())
-    }
-
     fn insert_event(tx: &Transaction<'_>, event: &Event) -> Result<()> {
         tx.execute(
             "INSERT INTO events (json) VALUES (?1)",
@@ -826,114 +582,6 @@ impl Store {
         .collect()
     }
 
-    pub fn sample(&self, signature: &str, sample: &Sample) -> Result<()> {
-        Self::insert_sample(&self.0, signature, sample)
-    }
-
-    pub fn sample_once(&self, signature: &str, sample: &Sample, sample_id: &str) -> Result<()> {
-        self.0.execute(
-            "INSERT OR IGNORE INTO history
-             (signature, peak_bytes, cpu_usec, memory_source, cpu_source, sample_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                signature,
-                sample.peak_bytes,
-                sample.cpu_usec,
-                sample.memory_source.as_str(),
-                sample.cpu_source.as_str(),
-                sample_id,
-            ],
-        )?;
-        Ok(())
-    }
-
-    fn insert_sample(db: &Connection, signature: &str, sample: &Sample) -> Result<()> {
-        db.execute(
-            "INSERT INTO history (signature, peak_bytes, cpu_usec, memory_source, cpu_source)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                signature,
-                sample.peak_bytes,
-                sample.cpu_usec,
-                sample.memory_source.as_str(),
-                sample.cpu_source.as_str()
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn samples(&self, signature: &str) -> Result<Vec<Sample>> {
-        let mut statement = self.0.prepare(
-            "SELECT peak_bytes, cpu_usec, memory_source, cpu_source FROM history
-             WHERE signature = ?1 ORDER BY seq DESC LIMIT 100",
-        )?;
-        let rows = statement.query_map([signature], |row| {
-            Ok(Sample {
-                peak_bytes: row.get(0)?,
-                cpu_usec: row.get(1)?,
-                memory_source: row.get::<_, String>(2)?.into(),
-                cpu_source: row.get::<_, String>(3)?.into(),
-            })
-        })?;
-        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
-    }
-
-    pub fn agent_peaks(&self, signature: &str, legacy: &str) -> Result<Vec<u64>> {
-        let mut statement = self.0.prepare(
-            "SELECT peak_bytes FROM history
-             WHERE signature IN (?1, ?2) AND outcome IN ('clean', 'unknown')
-               AND (launch_seq IS NULL OR memory_source != 'unknown')
-             ORDER BY seq DESC LIMIT 100",
-        )?;
-        let rows = statement.query_map([signature, legacy], |row| row.get(0))?;
-        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
-    }
-
-    pub fn bound_samples(
-        &self,
-        signature: &str,
-        binary: &BinaryIdentity,
-        ttl_runs: u64,
-    ) -> Result<Vec<BoundSample>> {
-        let mut statement = self.0.prepare(
-            "WITH recent AS (
-                 SELECT seq, manual_max, row_number() OVER (ORDER BY seq DESC) - 1 AS later
-                 FROM agent_launches WHERE signature = ?1 AND binary = ?2
-                 ORDER BY seq DESC LIMIT ?3
-             )
-             SELECT h.outcome, h.peak_bytes, h.memory_source, h.memory_limit,
-                    recent.manual_max, h.finished_at, recent.later
-             FROM history h JOIN recent ON h.launch_seq = recent.seq
-             WHERE h.signature = ?1 ORDER BY recent.seq",
-        )?;
-        let field = |row: &rusqlite::Row<'_>, index| -> rusqlite::Result<Option<u64>> {
-            Ok(row
-                .get::<_, Option<String>>(index)?
-                .and_then(|s| s.parse().ok()))
-        };
-        let rows = statement.query_map(
-            params![
-                signature,
-                serde_json::to_string(binary)?,
-                i64::try_from(ttl_runs).unwrap_or(i64::MAX)
-            ],
-            |row| {
-                Ok(BoundSample {
-                    outcome: SampleOutcome::from_str_or_unknown(&row.get::<_, String>(0)?),
-                    peak: if row.get::<_, String>(2)? == "unknown" {
-                        None
-                    } else {
-                        Some(row.get(1)?)
-                    },
-                    memory_limit: field(row, 3)?,
-                    manual_max: field(row, 4)?,
-                    finished_at: row.get(5)?,
-                    later_launches: row.get(6)?,
-                })
-            },
-        )?;
-        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
-    }
 
     pub fn journal_restore(
         &self,

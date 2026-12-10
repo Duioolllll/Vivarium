@@ -196,6 +196,9 @@ impl LinuxBackend {
     }
 }
 
+/// Random nonzero slot generation. The daemon usually overwrites it with
+/// the persisted launch generation through the handoff file (see
+/// `launch_agent_with_registration`); direct sys launches keep this value.
 pub(super) fn mint_generation() -> Result<u64, PlatformError> {
     let hex = random_hex()?;
     let value = u64::from_str_radix(&hex[..16], 16).unwrap_or(1);

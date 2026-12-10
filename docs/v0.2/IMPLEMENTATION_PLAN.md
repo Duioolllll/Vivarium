@@ -64,6 +64,9 @@
 - `vivarium exec` (Stdio fd 전달), Pty 모드, `vivarium run --mode stdio|pty`
 - 클라이언트 재연결, 시그널 전달, 종료 코드·시그널 재현, 데몬 부재 시 75
 - Placement 인터페이스와 세 전략 (D44, PL-1~PL-8), INV-6 레그 4종, adopt 재검증
+  - [x] probe + §2.1 선택 + dirfd/inode 고정 (v02/p2-placement, 2026-12-10). 읽을 수 없는 `cgroup.type`·조상 한도는 fail-closed 거절
+  - [ ] 후속(명세 범위 유지): 전역 설정 키 `placement.allow_parent_limit_escape`, `placement.delegated_roots` (현재 없음 → probe는 false/없음으로 동작)
+  - [ ] 후속: Nested `prepare` (현재 `nested_prepare_not_implemented`로 거절)과 위 검증 행렬
 - **Placement 검증 행렬** (실제 cgroup, 테스트용 scope·slice만 사용):
   - 우회 방지(PL-2): 상한 있는 slice 아래 호출자 → Standalone 거절 78 `parent_limit_escape`; Nested 워크로드가 조상 한도에서 OOM, 조상 밖으로 나가지 않음
   - 중복 집계(PL-3): 트리 도메인 × 예약 조합 단위 행렬 + 중첩 slice 실측에서 A·R·U 합이 cgroup 실측과 일치, `accounting_overlap` 거절

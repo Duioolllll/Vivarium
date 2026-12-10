@@ -3,6 +3,8 @@
 원본 로그와 스크립트는 저장소 밖 `.vivarium/evidence/<dir>/`에 있다 (커밋하지 않음). 이 문서는 결론과 경로만 남긴다.
 분류: **K** = 커널·systemd 거동 실측 (Vivarium 코드 없이), **P** = Vivarium 정책·구현 검증, **T** = 도구·환경 검증, **C** = 경쟁 비교. K 통과를 P 통과로 쓰지 않는다.
 
+**빌드 등급 (D92):** 이 표의 cargo 테스트 결과는 모두 **공유 target 등급**이다(공유 `CARGO_TARGET_DIR` + touch 규칙, 작업 트리 간 산출물 섞임을 완화할 뿐 증명하지 않음). Release Gate 판정에는 쓰지 않는다. 최종 판정은 아래 "Release Gate 격리 빌드" 절에만 기록한다(새 target 디렉터리, 검증 대상 commit ↔ 실행 바이너리 sha256 일치 확인, 전체 테스트). 9b8f226의 432개 결과는 무효로 유지한다.
+
 | ID | 분류 | 날짜 | 내용 | 결과 | 경로 |
 |---|---|---|---|---|---|
 | SP-3 | K | 2026-12-10 | 위임 scope 안 Nested: 컨트롤러 활성화, leaf 한도, 부모 한도 우선, leaf kill, 하네스 속성 변경 뒤 유지, 하네스 stop 시 정리 | PASS | `v0.2-sp3/` |
@@ -29,4 +31,8 @@
 | P2-contract | T | 2026-12-10 | D91 resume 계약 변경 + adapter registry (`v02/contract-resume`), memgate touch form, `--locked`, 공유 target (D92: 출처 증명 아님). 첫 실행은 테스트의 `IoMode::Terminal` 오타로 컴파일 실패 → e4eb097 수정 | PASS: clippy `-D warnings`, test 530 / 0 / 19 무시 | `v0.2-p2-contract/verify-e4eb097.log`, `verify-0c7e47b.log` |
 | D82 3구간 | P | 2026-12-10 | v0.1 `bf0d6a3` / pre `1ee1829` / post `ee61410`(추상화 후), bench 전용 slice 패치만 다름. 사용자 지시로 추가 rep 중단: pre n=2(r3 noisy), post r3 의심, r4 중단(ABORTED) | **INCOMPLETE**: CPU·RSS·PSS 중앙값 +10% 이내; launch p95 post−pre +29.9 ms(+13.0%), post−v0.1 +12.7 ms(+5.1%) → 제안 허용치 +5 ms 초과 ⚑, 확정 회귀 아님, 별도 단독 구간 재측정 필요 | `v0.2-p1-perf/RESULTS.md` Addendum 2, `results-full.jsonl` |
 | W-4 | T | 2026-12-10 | 축출 재진입·resume 재시작 판정(SessionResume / ProcessRerun, 작업 파일 상태 별도), migration 10, daemon `providers.rs` 단일 연결 모듈. 실제 adapter 9종 argv = v0.1 (테스트), mock-agent e2e: 세션 재개 turn 1→2, NotSupported 재실행 시 진단 기록·세션 파일 유지. PM 수정: 기록 실패를 best-effort로 (e98d69c). 공유 target (D92: 출처 증명 아님), mock-agent 바이너리 경로 탐색 | PASS: clippy `--locked` 통과, test 541 / 0 / 19 무시 | `v02-p2-w4/summary.txt`, `v02-p2-w4/pm-verify-merge.log` |
-| P2-placement | T·L | 2026-12-10 | D80 dirfd+inode 고정(쓰기·kill·삭제·생성·prepare·procs 이동, 교체 시 `placement_changed:inode`) + Linux PlacementProber(SP-5 이식, 제품 코드 쓰기 없음, systemctl 5 s 제한) + §2.1 순수 선택. 실 cgroup SP-5 회귀 1회(`vvtest-*`, 300 MiB slice): shell·(a)~(f) Python 판정과 일치. 편차: memgate `--mib 40 --usage-cgroup`(brief 공식이 memgate 규칙과 불일치, impl-common 수정). 공유 target (D92) | PASS: 병합본 clippy(전체·fake-backend) 통과, workspace 578 / 0 / 20 무시, fake-backend sys 100 / 0 / 9 | `v0.2-p2-placement/SUMMARY.md`, `pm-verify-merge.log`, `run_memgate2.out`, `cases/` |
+| P2-placement | P | 2026-12-10 | D80 dirfd+inode 고정(쓰기·kill·삭제·생성·prepare·procs 이동, 교체 시 `placement_changed:inode`) + Linux PlacementProber(SP-5 이식, 제품 코드 쓰기 없음, systemctl 5 s 제한) + §2.1 순수 선택. 실 cgroup SP-5 회귀 1회(`vvtest-*`, 300 MiB slice): shell·(a)~(f) Python 판정과 일치. 편차(유지): memgate 예약 40 MiB vs slice 상한 300 MiB, 실제 사용량은 측정하지 않음 — 상한이 있다는 것만으로 호스트 안전이 보장되지 않는다. 이후 실 cgroup 실행은 실측 peak 기반 예약(첫 실행은 상한 전체 예약 후 peak 기록, impl-common). PM 후속 수정 691b13a (clippy 통과, sys test 201 / 0 / 18 무시, 일반·fake-backend 합계): `cgroup.type`·조상 한도를 못 읽으면 `domain_metrics_unavailable`로 거절(fail-closed). 공유 target (D92) | PASS: 병합본 clippy(전체·fake-backend) 통과, workspace 578 / 0 / 20 무시, fake-backend sys 100 / 0 / 9 | `v0.2-p2-placement/SUMMARY.md`, `pm-verify-merge.log`, `run_memgate2.out`, `cases/` |
+
+## Release Gate 격리 빌드
+
+아직 없음. 실행 시 기록: 검증 대상 commit, 새 target 경로, 빌드 명령, 실행 바이너리 sha256 ↔ commit 일치 확인, 전체 테스트 결과, 디스크 부족 시 BLOCKED.

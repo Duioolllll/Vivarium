@@ -13,6 +13,52 @@ pub const REPO_PATH: &str = ".vivarium/vivarium.toml";
 pub const MB: u64 = 1_000_000;
 pub const MIN_MEMORY_MAX_MB: u64 = 64;
 pub const MIN_CPU_MAX_CORES: f64 = 0.05;
+/// Default Vivarium slice unit name (D93). The trusted global config may
+/// replace it (`slice = "vvtest-x.slice"`); a repository config may not.
+pub const DEFAULT_SLICE_NAME: &str = "vivarium.slice";
+
+/// A slice setting is exactly one systemd slice unit name: a non-empty
+/// stem of `[A-Za-z0-9_.:-]` not starting with `.`/`-`, ending in
+/// `.slice`. Paths, `..` and empty stems are refused so the value can
+/// never escape the user manager's slice hierarchy.
+pub fn valid_slice_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".slice") else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.starts_with(['.', '-'])
+        && !stem.contains("..")
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Maximum number of `placement.delegated_roots` entries (D63).
+pub const MAX_DELEGATED_ROOTS: usize = 32;
+
+/// A delegated root is one absolute cgroup path strictly under `/`
+/// (D63): normalized, with no empty, `.` or `..` components. The
+/// cgroup root itself (`/`) is refused, as are duplicates and lists
+/// longer than [`MAX_DELEGATED_ROOTS`]; see `PlacementConfig`
+/// validation in `Config::validate`.
+pub fn valid_delegated_root(path: &str) -> bool {
+    if !path.starts_with('/') || path == "/" {
+        return false;
+    }
+    // The leading `/` makes the first split segment empty; every
+    // later segment must be a plain component (this rejects `//`,
+    // a trailing slash, `.` and `..`, i.e. non-normalized forms).
+    path.split('/')
+        .skip(1)
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn valid_delegated_roots(roots: &[String]) -> bool {
+    roots.len() <= MAX_DELEGATED_ROOTS && roots.iter().all(|root| valid_delegated_root(root)) && {
+        let mut seen = BTreeSet::new();
+        roots.iter().all(|root| seen.insert(root.as_str()))
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -60,6 +106,10 @@ pub struct Config {
     pub worktree: WorktreeConfig,
     /// Let the daemon stop a workload without a checkpoint under critical memory pressure.
     pub allow_eviction_without_checkpoint: bool,
+    /// Vivarium slice unit name (D93), trusted-global-config only.
+    pub slice: String,
+    /// Placement policy (D61/D63), trusted-global-config only.
+    pub placement: PlacementConfig,
 }
 
 impl Default for Config {
@@ -87,8 +137,26 @@ impl Default for Config {
             )]),
             worktree: WorktreeConfig::default(),
             allow_eviction_without_checkpoint: false,
+            slice: DEFAULT_SLICE_NAME.to_owned(),
+            placement: PlacementConfig::default(),
         }
     }
+}
+
+/// Placement policy keys (ARCHITECTURE §2.1 step 4 / §2.6, D61/D63).
+/// Both keys are trusted-global-config only: a repository config
+/// setting either is refused with `ConfigError::GlobalOnly`, and
+/// `Config::apply_repo` never copies them from the repo overlay.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlacementConfig {
+    /// Permit Standalone placement under a finite ancestor limit
+    /// (D61). Default `false` refuses with `parent_limit_escape`.
+    pub allow_parent_limit_escape: bool,
+    /// Absolute cgroup paths (strictly under `/`, normalized,
+    /// deduplicated, at most [`MAX_DELEGATED_ROOTS`] entries)
+    /// recognized as delegated outside systemd (D63). Default empty.
+    pub delegated_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -724,10 +792,14 @@ impl Config {
                     .all(|agent| !agent.cmd.trim().is_empty()),
                 "agents.*.cmd",
             ),
+            (valid_slice_name(&self.slice), "slice"),
         ] {
             if !valid {
                 return Err(ConfigError::Invalid(key));
             }
+        }
+        if !valid_delegated_roots(&self.placement.delegated_roots) {
+            return Err(ConfigError::Invalid("placement.delegated_roots"));
         }
         for (name, agent) in &self.agents {
             if let Some(cpu_max) = &agent.cpu_max {
@@ -817,7 +889,9 @@ fn validate_repo_keys<'a>(
             | "scheduler"
             | "pressure"
             | "history"
-            | "allow_eviction_without_checkpoint"]
+            | "allow_eviction_without_checkpoint"
+            | "slice"
+            | "placement"]
             | ["agents", _, "cmd" | "hooks" | "priority" | "cpu_weight"]
             | ["gate", "build", "tokens" | "timeout_policy" | "fail_open"] => {
                 let mut value = value;
@@ -1157,6 +1231,132 @@ mod tests {
         "gate.build.timeout_policy = 'retryable'",
         "gate.build.timeout_policy"
     );
+    rejects_global_only!(rejects_repo_slice, "slice = 'vvtest-evil.slice'", "slice");
+    rejects_global_only!(
+        rejects_repo_allow_parent_limit_escape,
+        "placement.allow_parent_limit_escape = true",
+        "placement.allow_parent_limit_escape"
+    );
+    rejects_global_only!(
+        rejects_repo_delegated_roots,
+        "placement.delegated_roots = ['/user.slice/user-1000.slice/session.scope']",
+        "placement.delegated_roots"
+    );
+
+    #[test]
+    fn slice_name_defaults_and_global_override_validate() {
+        assert_eq!(
+            Config::from_toml(None, None).unwrap().slice,
+            DEFAULT_SLICE_NAME
+        );
+        let config = Config::from_toml(Some("slice = 'vvtest-p2.slice'"), None).unwrap();
+        assert_eq!(config.slice, "vvtest-p2.slice");
+        // A repo value is refused (above macro) and can never win over
+        // the global one even if key validation were bypassed: the
+        // merged overlay's slice is not applied by `apply_repo`.
+        assert_eq!(
+            Config::from_toml(Some("slice = 'vvtest-p2.slice'"), Some(""))
+                .unwrap()
+                .slice,
+            "vvtest-p2.slice"
+        );
+        for invalid in [
+            "slice = ''",
+            "slice = 'slice'",
+            "slice = '.slice'",
+            "slice = '-x.slice'",
+            "slice = 'a/b.slice'",
+            "slice = '../x.slice'",
+            "slice = 'a..b.slice'",
+        ] {
+            assert!(Config::from_toml(Some(invalid), None).is_err(), "{invalid}");
+            assert!(Config::from_toml(None, Some(invalid)).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn placement_keys_default_global_set_and_roots_validate() {
+        let default = Config::from_toml(None, None).unwrap();
+        assert!(!default.placement.allow_parent_limit_escape);
+        assert!(default.placement.delegated_roots.is_empty());
+
+        let global = "[placement]\nallow_parent_limit_escape = true\n\
+                      delegated_roots = ['/user.slice/user-1000.slice/session.scope', '/vvtest.slice']";
+        let config = Config::from_toml(Some(global), None).unwrap();
+        assert!(config.placement.allow_parent_limit_escape);
+        assert_eq!(
+            config.placement.delegated_roots,
+            [
+                "/user.slice/user-1000.slice/session.scope".to_owned(),
+                "/vvtest.slice".to_owned()
+            ]
+        );
+        // Neither key is applied from the repo overlay (repo values are
+        // refused by the macro tests above; the global values survive
+        // an empty repo layer).
+        let config = Config::from_toml(Some(global), Some("")).unwrap();
+        assert!(config.placement.allow_parent_limit_escape);
+        assert_eq!(config.placement.delegated_roots.len(), 2);
+        // Serialized form round-trips through the global layer.
+        let serialized = toml::to_string(&config).unwrap();
+        assert_eq!(Config::from_toml(Some(&serialized), None).unwrap(), config);
+
+        for invalid in [
+            // Relative, the cgroup root itself, and empty.
+            "placement.delegated_roots = ['user.slice']",
+            "placement.delegated_roots = ['/']",
+            "placement.delegated_roots = ['']",
+            // Non-normalized: `..`, `.`, empty components, trailing slash.
+            "placement.delegated_roots = ['/a/../b']",
+            "placement.delegated_roots = ['/../b']",
+            "placement.delegated_roots = ['/a/./b']",
+            "placement.delegated_roots = ['/a//b']",
+            "placement.delegated_roots = ['//a/b']",
+            "placement.delegated_roots = ['/a/b/']",
+            // Duplicated entry.
+            "placement.delegated_roots = ['/a/b', '/a/b']",
+        ] {
+            let error = Config::from_toml(Some(invalid), None).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid placement.delegated_roots",
+                "{invalid}"
+            );
+        }
+        // More than MAX_DELEGATED_ROOTS entries.
+        let too_many = (0..=MAX_DELEGATED_ROOTS)
+            .map(|index| format!("'/r{index}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let input = format!("placement.delegated_roots = [{too_many}]");
+        assert_eq!(
+            Config::from_toml(Some(&input), None)
+                .unwrap_err()
+                .to_string(),
+            "invalid placement.delegated_roots"
+        );
+        // Exactly the maximum is accepted.
+        let at_max = (0..MAX_DELEGATED_ROOTS)
+            .map(|index| format!("'/r{index}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let input = format!("placement.delegated_roots = [{at_max}]");
+        assert_eq!(
+            Config::from_toml(Some(&input), None)
+                .unwrap()
+                .placement
+                .delegated_roots
+                .len(),
+            MAX_DELEGATED_ROOTS
+        );
+        // A non-boolean escape flag and unknown placement keys fail.
+        for invalid in [
+            "placement.allow_parent_limit_escape = 'yes'",
+            "placement.delegated_root = ['/a']",
+        ] {
+            assert!(Config::from_toml(Some(invalid), None).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn rejects_unknown_fields_in_both_layers() {

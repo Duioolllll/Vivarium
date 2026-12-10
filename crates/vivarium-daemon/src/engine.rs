@@ -505,6 +505,7 @@ fn exec_prepare_reply(
     adapter: &str,
     io_mode: String,
     cgroup: String,
+    slice: &str,
 ) -> Value {
     let agent = AgentId(agent_id.to_string());
     json!({
@@ -515,7 +516,7 @@ fn exec_prepare_reply(
         "owner_nonce": owner_nonce,
         "lease_token": lease_token,
         "unit": vivarium_sys::tmux::unit(&agent),
-        "slice": vivarium_sys::cgroup::VIVARIUM_SLICE,
+        "slice": slice,
         "cgroup": cgroup,
         "adapter": adapter,
         "io_mode": io_mode,
@@ -977,6 +978,7 @@ impl<B: Backend> Engine<B> {
                     &adapter,
                     request.io_mode.clone(),
                     fields.cgroup.clone().unwrap_or_default(),
+                    &config.slice,
                 ));
             }
             let fitted = self
@@ -1014,7 +1016,7 @@ impl<B: Backend> Engine<B> {
         let cgroup = format!(
             "/user.slice/user-{}.slice/{}/{unit}",
             vivarium_sys::current_uid(),
-            vivarium_sys::cgroup::VIVARIUM_SLICE
+            config.slice
         );
         if let Err(err) = self.store.record_in_place_ownership(
             &agent,
@@ -1044,7 +1046,8 @@ impl<B: Backend> Engine<B> {
             lease_token,
             &adapter,
             request.io_mode.clone(),
-            cgroup,
+            cgroup.clone(),
+            &config.slice,
         ))
     }
 

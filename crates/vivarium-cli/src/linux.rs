@@ -12,9 +12,9 @@ use vivarium_sys::{worktree, LinuxPlatform};
 pub struct Linux(LinuxPlatform);
 
 impl Linux {
-    pub fn new(runtime: &Path) -> Result<Self> {
+    pub fn new(runtime: &Path, slice: &str) -> Result<Self> {
         Ok(Self(
-            LinuxPlatform::new(runtime.join("p"))
+            LinuxPlatform::new_with_slice(runtime.join("p"), slice)
                 .context("cannot initialize the Linux platform")?,
         ))
     }
@@ -161,14 +161,51 @@ fn local_admission_config() -> Result<AdmissionConfig> {
     Ok(Config::from_toml(contents.as_deref(), None)?.admission)
 }
 
+/// Configured slice name from the trusted global config (D93); any
+/// unreadable/invalid config falls back to the default for doctor.
+fn local_slice_name() -> String {
+    let Ok(path) = crate::init::save::config_path() else {
+        return vivarium_core::config::DEFAULT_SLICE_NAME.to_owned();
+    };
+    let contents = read_regular_config(&path);
+    Config::from_toml(contents.as_deref(), None)
+        .map(|config| config.slice)
+        .unwrap_or_else(|_| vivarium_core::config::DEFAULT_SLICE_NAME.to_owned())
+}
+
+/// Read the global config for the doctor's slice name without blocking:
+/// open non-blocking and without following a final symlink, and accept
+/// only a regular file of at most 1 MiB. Anything else (missing, FIFO,
+/// symlink, oversized, unreadable) yields `None`, so the doctor uses the
+/// default and `init`/`config` report the file themselves.
+fn read_regular_config(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let info = file.metadata().ok()?;
+    if !info.is_file() || info.len() > MAX_BYTES {
+        return None;
+    }
+    let mut contents = String::new();
+    file.take(MAX_BYTES + 1).read_to_string(&mut contents).ok()?;
+    (contents.len() as u64 <= MAX_BYTES).then_some(contents)
+}
+
 pub(crate) fn doctor_report(probe: DoctorProbe) -> DoctorReport {
     use vivarium_sys::{run_bounded, GIT_METADATA_TIMEOUT, TMUX_TIMEOUT};
 
     let standard = matches!(probe, DoctorProbe::Standard);
+    let slice = local_slice_name();
     let (caps, admission_memory) = if standard {
-        vivarium_sys::doctor::report()
+        vivarium_sys::doctor::report_with_slice(&slice)
     } else {
-        vivarium_sys::doctor::report_with_timeout(PROBE_TIMEOUT)
+        vivarium_sys::doctor::report_with_timeout_and_slice(PROBE_TIMEOUT, &slice)
     };
     let git_timeout = if standard {
         GIT_METADATA_TIMEOUT

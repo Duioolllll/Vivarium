@@ -227,12 +227,12 @@ pub struct PlacementContext {
     /// Harness capability (§2.9/§2.1 step 2): the harness tracks the
     /// provider PID, so the launch must be InPlaceExec.
     pub tracks_pid: bool,
-    /// Reserved for the (not yet existing) global config key
-    /// `placement.allow_parent_limit_escape`. The Linux prober passes
-    /// `false` today; see `backend::placement` module docs.
+    /// From the trusted global config key
+    /// `placement.allow_parent_limit_escape` (D61, default `false`).
     pub allow_parent_limit_escape: bool,
-    /// Reserved for the (not yet existing) global config key
-    /// `placement.delegated_roots`. The Linux prober passes none today.
+    /// From the trusted global config key
+    /// `placement.delegated_roots` (D63, default empty): absolute
+    /// cgroup paths recognized as delegated outside systemd.
     pub delegated_roots: Vec<PathBuf>,
 }
 
@@ -466,12 +466,9 @@ fn kill_tree_pinned(dir: &cgroup::Dir, abs: &Path) -> Result<KillOutcome, Platfo
     Ok(KillOutcome { descendants_left })
 }
 
-fn remove_domain_pinned(dir: &cgroup::Dir, abs: &Path) -> Result<(), PlatformError> {
+fn remove_domain_pinned(dir: &cgroup::Dir, abs: &Path, slice: &str) -> Result<(), PlatformError> {
     dir.verify_unchanged(abs)?;
-    if !abs
-        .components()
-        .any(|c| c.as_os_str() == cgroup::VIVARIUM_SLICE)
-    {
+    if !abs.components().any(|c| c.as_os_str() == slice) {
         return Err(unavailable("remove_domain refused for unmanaged domain"));
     }
     if cgroup::populated(&dir.path()).unwrap_or(false) {
@@ -654,17 +651,17 @@ impl ResourceDomainBackend for LinuxBackend {
         &self,
         _domains: &[DomainId],
     ) -> Result<Vec<AdmissionDomainSnapshot>, PlatformError> {
-        let mut snapshots: Vec<AdmissionDomainSnapshot> =
-            cgroup::admission_memory_limits(self.manager_group_path().as_deref())?
-                .iter()
-                .map(|limit| {
-                    AdmissionDomainSnapshot::from(
-                        &vivarium_core::admission::AdmissionDomainSnapshot::from_cgroup_limit(
-                            limit,
-                        ),
-                    )
-                })
-                .collect();
+        let mut snapshots: Vec<AdmissionDomainSnapshot> = cgroup::admission_memory_limits(
+            self.manager_group_path().as_deref(),
+            self.slice_name(),
+        )?
+        .iter()
+        .map(|limit| {
+            AdmissionDomainSnapshot::from(
+                &vivarium_core::admission::AdmissionDomainSnapshot::from_cgroup_limit(limit),
+            )
+        })
+        .collect();
         let host = procfs::host_memory()?;
         snapshots.push(AdmissionDomainSnapshot {
             domain: DomainId("/".to_owned()),
@@ -722,7 +719,7 @@ impl ResourceDomainBackend for LinuxBackend {
     fn remove_domain(&self, domain: &DomainId) -> Result<(), PlatformError> {
         let abs = domain_abs(domain)?;
         let dir = pinned_domain(&abs)?;
-        remove_domain_pinned(&dir, &abs)
+        remove_domain_pinned(&dir, &abs, self.slice_name())
     }
 
     fn manager_domain(&self) -> Result<Option<DomainId>, PlatformError> {
@@ -796,19 +793,16 @@ impl ProcessCatalog for LinuxBackend {
 impl PlacementProber for LinuxBackend {
     fn probe(&self, ctx: &PlacementContext) -> Result<PlacementPlan, Vec<Diagnostic>> {
         // SP-5 port (§2.1 selection + §2.6 checks + §2.12 fingerprint),
-        // read-only. The global config keys
-        // `placement.allow_parent_limit_escape` and
-        // `placement.delegated_roots` do not exist yet, so both policy
-        // inputs are `false`/empty here regardless of the reserved
-        // `PlacementContext` fields (reported gap; see
-        // `backend::placement`).
+        // read-only. Both policy inputs come from the caller-loaded
+        // trusted global config (`placement.allow_parent_limit_escape`,
+        // `placement.delegated_roots`; D61/D63) via the context.
         placement::probe_with_source(
             &placement::ProbeSource::real(),
             ctx.pid,
             ctx.requested,
             ctx.tracks_pid,
-            false,
-            &[],
+            ctx.allow_parent_limit_escape,
+            &ctx.delegated_roots,
         )
     }
 
@@ -1338,7 +1332,7 @@ mod contract_tests {
             let abs = fake_domain(dir.path());
             let pinned = pinned_domain(&abs).unwrap();
             replace_domain(&abs);
-            assert_placement_changed(&remove_domain_pinned(&pinned, &abs));
+            assert_placement_changed(&remove_domain_pinned(&pinned, &abs, cgroup::VIVARIUM_SLICE));
             assert!(abs.is_dir(), "replacement directory must survive");
         }
 
@@ -1354,7 +1348,7 @@ mod contract_tests {
                 .join("agent-a.scope");
             fs::create_dir_all(&abs).unwrap();
             let pinned = pinned_domain(&abs).unwrap();
-            remove_domain_pinned(&pinned, &abs).unwrap();
+            remove_domain_pinned(&pinned, &abs, cgroup::VIVARIUM_SLICE).unwrap();
             assert!(!abs.exists());
         }
 

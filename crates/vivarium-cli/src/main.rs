@@ -194,7 +194,8 @@ fn execute(action: Action) -> Result<i32> {
     let paths = Paths::from_env()?;
     if matches!(action, Action::Daemon) {
         paths.prepare()?;
-        Daemon::new(linux::Linux::new(&paths.runtime)?, paths).serve()?;
+        let slice = vivarium_daemon::configured_slice(&paths.config)?;
+        Daemon::new(linux::Linux::new(&paths.runtime, &slice)?, paths).serve()?;
         return Ok(0);
     }
     if let Action::Gate {

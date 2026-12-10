@@ -115,6 +115,13 @@ fn optional_repo_text(path: &Path) -> Result<Option<String>> {
     Ok(Some(contents))
 }
 
+/// Slice unit name from the trusted global config only (D93).
+/// Repository config is never consulted here.
+pub fn configured_slice(global: &Path) -> Result<String> {
+    let text = optional_text(global)?;
+    Ok(Config::from_toml(text.as_deref(), None)?.slice)
+}
+
 pub(crate) fn load_config(global: &Path, repo: Option<&Path>) -> Result<Config> {
     let global = optional_text(global)?;
     let local = repo

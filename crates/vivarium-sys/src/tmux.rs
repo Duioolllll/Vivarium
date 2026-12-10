@@ -69,6 +69,7 @@ pub(crate) fn create(
     agent: &AgentId,
     token: &str,
     scoped: bool,
+    slice: &str,
 ) -> Result<String, PlatformError> {
     let mut pane_args = [
         dir.as_os_str().to_owned(),
@@ -82,7 +83,7 @@ pub(crate) fn create(
             "--user",
             "--scope",
             "--collect",
-            "--slice=vivarium.slice",
+            &format!("--slice={slice}"),
             "--property=Delegate=yes",
             "--unit",
             &unit(agent),

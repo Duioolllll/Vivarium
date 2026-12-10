@@ -314,11 +314,14 @@ fn codex_notify(worktree: &Path, cli: &Path, agent: &AgentId) -> Result<String> 
 }
 
 pub(crate) fn executable(name: &OsStr) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|path| {
-            fs::metadata(path.join(name)).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
-        })
-    })
+    // Shared locate rule (providers probe). Difference from the previous
+    // join-search: a relative multi-component name is now checked
+    // directly instead of under each PATH dir. All current callers pass
+    // bare names ("tmux", "git"), where the semantics are identical.
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    vivarium_providers::locate_executable(Path::new(name), &dirs).is_some()
 }
 
 /// Resolve the configured executable before the per-agent PATH shims are added.

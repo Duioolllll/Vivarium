@@ -40,6 +40,7 @@ pub use copilot::CopilotAdapter;
 pub use cursor::CursorAdapter;
 pub use gemini::GeminiAdapter;
 pub use opencode::OpencodeAdapter;
+pub use probe::{is_executable_file, locate_executable};
 pub use qwen::QwenAdapter;
 
 /// Support level of one capability on this host/provider version (§5).
@@ -572,41 +573,10 @@ impl GenericAdapter {
     }
 
     fn detect_in(&self, env: &DetectEnv) -> Detection {
-        let candidate = Path::new(&env.executable_name);
-        let resolved = if candidate.is_absolute() || candidate.components().count() > 1 {
-            candidate.to_path_buf()
-        } else {
-            env.path_dirs
-                .iter()
-                .map(|dir| dir.join(&env.executable_name))
-                .find(|path| is_executable_file(path))
-                .unwrap_or_else(|| candidate.to_path_buf())
-        };
-        if is_executable_file(&resolved) {
-            Detection {
-                executable: Some(resolved),
-                version: None,
-            }
-        } else {
-            Detection {
-                executable: None,
-                version: None,
-            }
+        Detection {
+            executable: locate_executable(Path::new(&env.executable_name), &env.path_dirs),
+            version: None,
         }
-    }
-}
-
-/// True when `path` is a regular file with any execute bit (unix).
-fn is_executable_file(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
     }
 }
 

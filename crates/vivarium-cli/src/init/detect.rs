@@ -52,19 +52,14 @@ impl System {
 }
 
 pub(super) fn executable(program: &OsStr, path: &OsStr) -> bool {
-    let file = Path::new(program);
-    let is_executable = |file: &Path| {
-        fs::metadata(file)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    };
-    if program.as_encoded_bytes().contains(&b'/') {
-        return is_executable(file);
-    }
-    std::env::split_paths(path).any(|dir| is_executable(&dir.join(file)))
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    vivarium_providers::locate_executable(Path::new(program), &dirs).is_some()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]

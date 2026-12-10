@@ -30,7 +30,7 @@ pub(crate) const DEFAULT_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_VERSION_OUTPUT: u64 = 64 * 1024;
 
 /// True when `path` is a regular file with any execute bit (unix).
-pub(crate) fn is_executable_file(path: &Path) -> bool {
+pub fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -47,13 +47,21 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 /// path separator (absolute or multi-component) is checked directly;
 /// otherwise `env.path_dirs` are searched in order.
 pub(crate) fn locate(env: &DetectEnv) -> Option<PathBuf> {
-    let candidate = Path::new(&env.executable_name);
-    if candidate.is_absolute() || candidate.components().count() > 1 {
-        return is_executable_file(candidate).then(|| candidate.to_path_buf());
+    locate_executable(Path::new(&env.executable_name), &env.path_dirs)
+}
+
+/// The one executable-location rule shared by every caller (providers
+/// detect, daemon detection/identity, CLI init detection): a path-like
+/// name (absolute or multi-component) is checked directly, a bare name
+/// is searched in `path_dirs` in order, and only a regular file with an
+/// execute bit counts. Locating never runs the candidate.
+pub fn locate_executable(name: &Path, path_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if name.is_absolute() || name.components().count() > 1 {
+        return is_executable_file(name).then(|| name.to_path_buf());
     }
-    env.path_dirs
+    path_dirs
         .iter()
-        .map(|dir| dir.join(&env.executable_name))
+        .map(|dir| dir.join(name))
         .find(|path| is_executable_file(path))
 }
 
@@ -249,6 +257,26 @@ mod tests {
             executable_name: exe.to_string_lossy().into_owned(),
         };
         assert_eq!(locate(&env), Some(exe.clone()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locate_executable_direct_semantics() {
+        let dir = tempdir("locate-direct");
+        let exe = script(&dir, "codex", "#!/bin/sh\nexit 99\n");
+        let dirs = vec![dir.clone()];
+        assert_eq!(
+            locate_executable(Path::new("codex"), &dirs),
+            Some(exe.clone())
+        );
+        assert_eq!(locate_executable(Path::new("missing"), &dirs), None);
+        assert_eq!(
+            locate_executable(&exe, &[]),
+            Some(exe.clone()),
+            "absolute path is checked directly, dirs ignored"
+        );
+        let missing_abs = dir.join("nope");
+        assert_eq!(locate_executable(&missing_abs, &dirs), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

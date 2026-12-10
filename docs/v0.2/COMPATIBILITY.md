@@ -10,7 +10,7 @@ v0.1 공개 인터페이스를 golden fixture로 고정한다. 이후 변경이 
   `# v0.1 <path>:<line>`이 근거 위치다. 추출 스크립트는 증거 디렉터리
   `.vivarium/evidence/v0.2-p1-compat/extract_fixtures.py`에 둔다.
 - fixture 위치: `crates/vivarium-cli/tests/fixtures/compat_v01/` (정렬됨, 항목당 한 줄).
-- 테스트: `crates/vivarium-cli/tests/compat_v01.rs` (23개). 기존 테스트·제품 코드는 건드리지 않는다.
+- 테스트: `crates/vivarium-cli/tests/compat_v01.rs` (31개). 기존 테스트·제품 코드는 건드리지 않는다.
 
 ## 고정된 표면
 
@@ -68,7 +68,7 @@ v0.1 공개 인터페이스를 golden fixture로 고정한다. 이후 변경이 
 
 ## `vivarium exec` 지원 상태와 systemd 버전 (D95, D96)
 
-- `vivarium exec` Standalone × InPlaceExec × {Stdio, Tty}: **1단계 완료, 완전 지원 아님.** 실제 systemd/cgroup 끝단 테스트(D93 격리 환경)가 통과하기 전까지 지원 상태로 표시하지 않는다.
+- `vivarium exec` Standalone × InPlaceExec × {Stdio, Tty}: **끝단 검증 완료(2026-12-11, flat/dash 14/14)**. 지원 버전 범위(254 미만·254–258)는 아래 표대로 미검증이다.
 - **해결됨 (exec3a `ed4d1f8`):** 1단계 코드의 `exec.prepare`는 `T - H` 상한만 확인했다. 이제 exec도 `run`과 같은 admission 판정(공식 `A - H - Σmax(0, R_i - U_i) ≥ R_new`, H, pressure 차단, 측정 불가 시 fail-closed)을 거친다. 맞지 않으면 대기열에 들어가고, 같은 키와 lease로 다시 요청하면 재평가된다. 끝난 예약의 재요청은 실행 허가를 받지 못한다.
 - `systemd-run --scope`의 명령줄 환경변수 확장:
 

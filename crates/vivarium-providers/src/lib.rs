@@ -6,7 +6,10 @@
 //! exactly; Phase 2 adds `claude`, `gemini`, `copilot`, `qwen`,
 //! `cursor` and `aider` in the same plain-launch pattern (no injected
 //! headless shape; every L2 claim stays `unverified` or, where upstream
-//! lacks the feature, `unsupported`). Core,
+//! lacks the feature, `unsupported`). Headless event shapes for
+//! codex/claude/copilot/opencode are consumed by `translate()` (verified
+//! on the real CLIs 2026-12-10/11); `session()` and `resume()` remain
+//! Unavailable/NotSupported pending CR7. Core,
 //! daemon and sys never learn provider names — they call this trait. The
 //! module [`behavior_inventory`] lists every provider-specific behaviour
 //! in v0.1 with file:line citations, for the daemon rewiring that follows.

@@ -55,7 +55,7 @@ T3 서버 ─▶ systemd-run --scope (t3code-claude-<id>.scope, Delegate=yes)
 ```
 
 - Placement는 Nested (ARCHITECTURE §2.1, probe 결과로 결정). T3의 scope와 slice 한도는 그대로이고, Vivarium은 그 안의 `vivarium/` 하위 트리만 소유한다. probe가 실패하면(SP-3) 78로 거절하거나, 래퍼에 `--on-refusal=direct`를 넣었으면 그대로 실행하고 Adopt(관찰)로 등록 — T3 scope에서 빼내는 Standalone으로 바꾸지 않는다 (상위 한도 우회, D61).
-- 래퍼 생성: `vivarium integrate t3code --agents claude,codex,opencode` 가 래퍼 파일을 만들고 **T3 설정에 넣을 경로를 출력만** 한다. T3 설정 파일이나 DB를 직접 쓰지 않는다 (I-5). 사용자가 T3 UI에서 `binaryPath`를 바꾼다.
+- 래퍼 생성: `vivarium integrate t3code --agents claude,codex,opencode` 가 래퍼 파일을 만들고 **T3 설정에 넣을 경로를 출력만** 한다. T3 설정 파일이나 DB를 직접 쓰지 않는다 (I-5). 사용자가 T3 UI에서 `binaryPath`를 바꾼다. (**v0.2 미구현**: `vivarium integrate` 명령과 exec의 `--integration`/`--adapter` 플래그는 아직 없다.)
 - 데몬 장애 시: 래퍼 기본값을 사용자에게 묻는다 (`--on-daemon-unavailable=fail|direct`). T3가 데몬 장애로 멈추지 않게 하려면 `direct` (ARCHITECTURE §2.5, D55).
 - thread 매핑: 환경의 `T3CODE_THREAD_ID`가 있으면 `harness.session_id`로 기록 (드라이버별 존재 여부 UNCONFIRMED → SP-5).
 - 공유 서버 드라이버(Codex app-server, OpenCode server)는 서버 프로세스 하나가 워커 하나다. 서브에이전트별 값은 `unavailable`.

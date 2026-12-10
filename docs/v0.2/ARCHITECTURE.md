@@ -1,6 +1,6 @@
 # Vivarium v0.2 아키텍처
 
-상태: **설계 검토 대기** · 요구 사항 ID는 [MASTER_SPEC_V0.2.md](MASTER_SPEC_V0.2.md) 기준
+상태: **구현 반영 중(Phase 2 완료, Phase 3 예정)** · 요구 사항 ID는 [MASTER_SPEC_V0.2.md](MASTER_SPEC_V0.2.md) 기준
 
 ## 1. 계층
 
@@ -9,7 +9,7 @@
         │  TS SDK · Python SDK                  │
         ▼                                        ▼
  ┌─────────────────────── JSON-RPC 2.0 over Unix socket (본인 UID, 0600) ───────────────────────┐
- │  api.* (버전·capability)  reservation.*  worker.*  telemetry.*  policy.*  provider.*  (v0.1 메서드 유지) │
+ │  api.* (버전·capability)  reservation.*  worker.*  telemetry.*  policy.*  provider.*  (v0.1 메서드 유지; 대부분 **v0.2 미구현**, §8 참조) │
  └───────────────────────────────────────────────┬──────────────────────────────────────────────┘
                                                  ▼
  ┌──────────────────────────── vivarium-daemon ────────────────────────────┐
@@ -31,7 +31,7 @@
 
 ## 2. 실행: Placement × Launch × I/O (R-1, PL-*)
 
-v0.1의 `Backend` trait(`engine.rs:49`)과 `OwnershipRecord`(`core/lib.rs:276`)는 tmux 전용 필드를 가진다. v0.2는 실행을 세 축으로 나누고, 하네스 이름이 아니라 **하네스 capability + 실행 시점 cgroup 환경 검사**로 조합을 고른다. 특정 하네스용 분기는 두지 않는다 (D44, 2026-12-09 승인).
+v0.1의 `Backend` trait(`engine.rs:61`)과 `OwnershipRecord`(`core/lib.rs:293`)는 tmux 전용 필드를 가진다. v0.2는 실행을 세 축으로 나누고, 하네스 이름이 아니라 **하네스 capability + 실행 시점 cgroup 환경 검사**로 조합을 고른다. 특정 하네스용 분기는 두지 않는다 (D44, 2026-12-09 승인).
 
 | 축 | 값 | 뜻 |
 |---|---|---|
@@ -67,7 +67,7 @@ trait PlacementStrategy {
 
 | 전략 | cgroup | Vivarium이 쓸 수 있는 범위 | 쓰는 경우 |
 |---|---|---|---|
-| **Standalone** | Vivarium 소유 scope (`app.slice/vivarium-<id>.scope`, 또는 설정한 slice 아래) | scope 전체 | `vivarium run`, `worker.start`, 그리고 **위임 scope도 상한 있는 조상도 없는** 호출자의 `exec` |
+| **Standalone** | Vivarium 소유 scope (`<설정한 slice>/agent-<id>.scope`) | scope 전체 | `vivarium run`, `worker.start`, 그리고 **위임 scope도 상한 있는 조상도 없는** 호출자의 `exec` |
 | **Nested** | 호출자의 위임된 cgroup 안 하위 트리 `<host>/vivarium/workload` | `<host>/vivarium` 이하만. `<host>`의 `cgroup.subtree_control`은 하위 트리를 만들기 위해 한 번 켜는 것만 허용 | 호출자가 위임 cgroup의 유일한 프로세스일 때 (예: T3 Code의 provider scope) |
 | **Adopt** | 기존 프로세스의 현재 cgroup (옮기지 않음) | 없음 (관찰 전용). 그 cgroup이 Vivarium이 만든 것이고 소유 증명이 맞을 때만 제어로 승격 | `vivarium adopt <pid>`, 데몬 장애 중 `direct`로 실행된 하네스 워크로드, 공유 서버 프로세스 |
 
@@ -103,14 +103,14 @@ trait PlacementStrategy {
 
 - **Terminal:** v0.1 그대로 (Standalone, tmux, `OwnershipLeg::Terminal`). 기본 실행 방식 유지 (R-7).
 - **InPlaceExec:** `vivarium exec`가 admission·준비를 끝낸 뒤 **같은 PID로** 실제 CLI를 `exec`한다. Standalone이면 `systemd-run --user --scope`를 거친다 (scope 모드는 fork하지 않고 자기 프로세스를 새 scope에 넣은 뒤 명령을 exec한다 — LOCAL 확인 2026-12-09, PID 33949 유지). Nested면 자기 위임 cgroup 안의 하위 cgroup으로 자신을 옮긴 뒤 exec한다. PID, stdio, 제어 터미널, 시그널, 종료 코드가 호출자가 보던 그대로다. probe argv(버전 확인 등)와 모르는 argv는 admission 없이 바로 exec한다. 래퍼는 stdout에 아무것도 쓰지 않는다.
-- **DaemonSpawn:** 데몬이 Vivarium scope 안에 supervisor를 만들고, 호출자의 stdio fd를 `SCM_RIGHTS`로 받아 그대로 준다. 데몬·클라이언트는 바이트를 복사하지 않는다 (바이너리 안전, backpressure 없음). supervisor는 v0.1 pane supervisor 확장(subreaper, GO 전 exec 금지, 종료 상태 파일). 클라이언트는 시그널을 `worker.signal`로 넘기고, 소켓이 끊기면 데몬이 adapter `on_client_loss`(기본 SIGTERM → 유예 → `cgroup.kill`) 적용. 재연결은 `worker.attach_client(worker_id, lease)`. PID가 바뀌므로 `tracks_pid` 하네스에는 쓰지 않는다. Node는 `SCM_RIGHTS`를 기본으로 못 받으므로 TS SDK는 `vivarium exec` 자식 프로세스를 쓴다.
+- **DaemonSpawn:** 데몬이 Vivarium scope 안에 supervisor를 만들고, 호출자의 stdio fd를 `SCM_RIGHTS`로 받아 그대로 준다. 데몬·클라이언트는 바이트를 복사하지 않는다 (바이너리 안전, backpressure 없음). supervisor는 v0.1 pane supervisor 확장(subreaper, GO 전 exec 금지, 종료 상태 파일). 클라이언트는 시그널을 `worker.signal`로 넘기고, 소켓이 끊기면 데몬이 adapter `on_client_loss`(기본 SIGTERM → 유예 → `cgroup.kill`) 적용. **v0.2 미구현**: 어댑터 trait에 `on_client_loss` 훅은 아직 없다. 재연결은 `worker.attach_client(worker_id, lease)`. PID가 바뀌므로 `tracks_pid` 하네스에는 쓰지 않는다. Node는 `SCM_RIGHTS`를 기본으로 못 받으므로 TS SDK는 `vivarium exec` 자식 프로세스를 쓴다.
 
 **DaemonSpawn 구현 요구 (SP-1·SP-2·SP-4에서 발견, D45·D46·D70과 모순 없음):** supervisor는 exec 전에 상속된 `SIG_IGN`(특히 SIGPIPE)을 기본값으로 되돌린다; PTY 세션을 공유하는 동안 supervisor는 job-control 시그널을 무시하고, 워크로드를 전경 프로세스 그룹으로 만들 때 `tcsetpgrp` 주변에서 SIGTTOU를 무시한다; argv는 끝까지 바이트로 다룬다(`args_os`, 비 UTF-8 허용); 데몬 재시작 뒤 supervisor는 namespace init으로 재부모화되므로 회수는 상태 파일 sweep으로 한다.
 
 ### 2.5 I/O
 
 - `Stdio`: 위 Launch 그대로 (파이프가 그대로 이어짐).
-- `Tty`: InPlaceExec는 호출자의 PTY를 그대로 물려받는다. Standalone 대화형 실행 중 tmux를 쓰지 않는 경우(`vivarium run --mode pty`)는 데몬이 `openpty`로 PTY를 만들어 slave를 supervisor의 제어 터미널로 주고 master fd를 클라이언트에 돌려준다. 중계와 SIGWINCH → `TIOCSWINSZ`는 클라이언트가 한다. 데몬은 바이트 경로에 없다. 끊기면 master를 `pty.hold_s`(기본 30 s) 보관 후 hangup.
+- `Tty`: InPlaceExec는 호출자의 PTY를 그대로 물려받는다. Standalone 대화형 실행 중 tmux를 쓰지 않는 경우(`vivarium run --mode pty`)는 데몬이 `openpty`로 PTY를 만들어 slave를 supervisor의 제어 터미널로 주고 master fd를 클라이언트에 돌려준다. 중계와 SIGWINCH → `TIOCSWINSZ`는 클라이언트가 한다. 데몬은 바이트 경로에 없다. 끊기면 master를 보관 후 hangup하는 정책(`pty.hold_s`)은 **v0.2 미구현**이다.
 
 ### 2.6 위임·컨트롤러 검사와 거절 진단
 
@@ -129,7 +129,7 @@ trait PlacementStrategy {
 | 실행 파일 | Windows 실행 파일(`/mnt/<드라이브>/…`, PE 헤더) | `windows_binary` |
 | systemd user | Standalone InPlaceExec에 필요한 user manager | `no_systemd_user` |
 
-거절은 조용히 약하게 동작하지 않는다는 뜻이다 (O-8): `exec`는 **종료 코드 78(EX_CONFIG)**와 stderr 한 줄(`vivarium: refused: <code>: <설명과 해결 방법>`)로 끝나고, 데몬이 없을 때는 75. `vivarium doctor --placement`(호출자 환경에서 실행)와 `api.capabilities`가 같은 검사 결과를 돌려준다. 하네스 래퍼에서 실패 시 직접 실행을 원하면 `--on-refusal=direct`를 래퍼 파일에 명시해야 하고, 그때 워크로드는 Adopt(관찰 전용)로 등록된다.
+거절은 조용히 약하게 동작하지 않는다는 뜻이다 (O-8): `exec`는 **종료 코드 78(EX_CONFIG)**와 stderr 한 줄(`vivarium: refused: <code>: <설명과 해결 방법>`)로 끝나고, 데몬이 없을 때는 75. `vivarium doctor --placement` 플래그와 `api.capabilities` 메서드는 **v0.2 미구현**이다(현재 `vivarium doctor`는 호스트 검사만 제공한다). 하네스 래퍼에서 실패 시 직접 실행을 원하면 `--on-refusal=direct`를 래퍼 파일에 명시해야 하고, 그때 워크로드는 Adopt(관찰 전용)로 등록된다.
 
 ### 2.7 소유권과 종료 책임
 
@@ -142,6 +142,8 @@ trait PlacementStrategy {
 종료가 겹칠 때: 하네스가 자기 scope를 `cgroup.kill`하면 Vivarium의 하위 트리도 같이 사라진다. Vivarium은 이것을 정상 종료(`ended_by = harness`)로 기록하고 예약을 해제한다. Vivarium이 축출로 `workload`를 죽인 경우는 `ended_by = vivarium_evict`로 기록하고, Tier B 하네스에는 사전에 `evict_requested`를, Tier A에서는 사후 이벤트를 보낸다.
 
 ### 2.8 하네스 종료·재시작과 정리
+
+**v0.2 미구현**: `harness.register/heartbeat/unregister`와 `state.resync` RPC는 아직 없다. 현재는 `vivarium-cli` 클라이언트만 사용한다.
 
 - **하네스 등록:** `harness.register{name, instance_id, capabilities}` → `harness_lease`(무작위 토큰) + heartbeat 주기. Tier A 래퍼는 등록하지 않아도 되고, 이 경우 워커는 `harness = unregistered:<환경에서 읽은 이름>`으로 묶인다.
 - **하네스 연결이 끊기면** (heartbeat 없음 `harness.lease_ttl_s`, 기본 30 s):
@@ -172,7 +174,7 @@ T3 Code와 Orca의 값은 조사 결과로 [INTEGRATION.md](INTEGRATION.md)에 �
 
 ### 2.10 Adopt 재검증
 
-`adopt <pid>` (또는 장애 중 `direct`로 실행된 워크로드 등록) 순서:
+`adopt <pid>` (또는 장애 중 `direct`로 실행된 워크로드 등록) 순서 (**v0.2 미구현**: `vivarium adopt` 명령은 아직 없다):
 
 1. 프로세스 식별: `/proc/<pid>/stat` start ticks, boot_id, `/proc/<pid>/cgroup` 경로와 그 cgroup inode, 실행 파일, 본인 UID인지.
 2. 트리: 같은 cgroup의 `cgroup.procs`와 `/proc/*/stat` 부모 사슬로 자손 목록.
@@ -216,7 +218,7 @@ T3 Code와 Orca의 값은 조사 결과로 [INTEGRATION.md](INTEGRATION.md)에 �
 
 **`throttled_stall` 판정 (D88).** PSI 하나로 정하지 않는다. 같은 창(`pressure.stall_s`)에서 네 신호를 함께 본다: (a) leaf PSI full avg10, (b) 작업 진행 — adapter가 주는 진행 신호(출력 바이트·이벤트·CPU 시간 증가)가 멈췄는지, (c) `memory.events.high` 증가량, (d) 사용량 변화(오르지도 내리지도 않고 `memory.high` 근처에 머묾). (a)와 (c)가 임계를 넘고 (b)·(d) 중 하나 이상이 정지를 가리킬 때만 `throttled_stall`. 진행 신호를 줄 수 없는 adapter는 (b)를 `unavailable`로 두고 판정 근거에 남긴다.
 
-**하네스 요청 무응답·미지원 (D88).** `evict_requested`/`pause_requested`는 `harness.request_timeout_s`(기본 30 s, 휴리스틱) 안에 ack가 없거나 하네스가 `evict_callback`이 없으면: Vivarium은 죽이지 않는다 (`accepts_vivarium_kill`이 없을 때). 그 워커를 `critical_unresolved`로 표시하고, 그 도메인의 신규 admission을 계속 막고, 이벤트·텔레메트리·`vivarium status`로 사용자에게 알리고, 요청을 지수 간격으로 다시 보낸다(최대 `harness.request_retries`). `accepts_vivarium_kill`이 있으면 체크포인트 결과와 무관하게 유예 뒤 leaf만 종료한다(v0.1 D9의 "체크포인트 필수"는 Vivarium이 소유한 Standalone 워커에만 적용, Nested 강제 종료는 하네스가 미리 수용한 경우).
+**하네스 요청 무응답·미지원 (D88).** `evict_requested`/`pause_requested`는 `harness.request_timeout_s`(기본 30 s, 휴리스틱) 안에 ack가 없거나 하네스가 `evict_callback`이 없으면: Vivarium은 죽이지 않는다 (`accepts_vivarium_kill`이 없을 때). 그 워커를 `critical_unresolved`로 표시하고, 그 도메인의 신규 admission을 계속 막고, 이벤트·텔레메트리·`vivarium ls`/`top`으로 사용자에게 알리고 (`vivarium status` 명령은 **v0.2 미구현**), 요청을 지수 간격으로 다시 보낸다(최대 `harness.request_retries`). `accepts_vivarium_kill`이 있으면 체크포인트 결과와 무관하게 유예 뒤 leaf만 종료한다(v0.1 D9의 "체크포인트 필수"는 Vivarium이 소유한 Standalone 워커에만 적용, Nested 강제 종료는 하네스가 미리 수용한 경우).
 
 **체크포인트 실패·타임아웃 (D88).** 체크포인트(커밋 객체 생성)는 압박 중에 실패하거나 멈출 수 있다. 별도 프로세스로 `checkpoint.timeout_s`(기본 20 s)를 걸고, 그 프로세스는 가능하면 압박받는 leaf 밖(Vivarium manager cgroup)에서 돌린다. 실패·타임아웃이면 부분 객체를 남기지 않고(임시 ref 삭제), 결과를 `checkpoint_failed{reason}`으로 기록하고 다음 단계로 간다 — 체크포인트 실패를 성공으로 쓰지 않고, 실패했다고 대응을 멈추지도 않는다. Standalone 축출은 v0.1 D9대로 체크포인트 실패 시 축출하지 않고 `critical_unresolved`.
 
@@ -245,7 +247,7 @@ probe 결과를 실행 순간까지 믿지 않고, 최초 결과도 실행 내�
 
 ### 2.13 플랫폼 capability (D81)
 
-Platform Backend(PLATFORM_BACKEND.md)는 `BackendCapabilities`로 기능마다 `supported` / `unsupported` / `unavailable{reason}`을 보고한다. 항목: `hard_memory_limit`, `soft_memory_limit`, `memory_reclaim`, `cpu_limit`, `freeze`, `kill_tree`, `domain_pressure`, `host_pressure`, `delegated_nesting`, `process_start_identity`, `exit_notification`. Linux 기능을 모든 플랫폼이 가진다고 가정하지 않는다. 기능마다 필수 capability 집합을 정의하고, 빠지면 실행을 거부하거나 그 기능을 끄고 `platform_capability_missing:<cap>`으로 진단한다 (예: Standalone 강제 한도는 `hard_memory_limit` 필수, Nested는 `delegated_nesting` 필수). **admission만으로는 OOM 방지가 보장되지 않는다** (측정 지연, 예측 밖 급증, 관리 밖 프로세스). macOS(v0.3)는 커널 강제 메모리 한도가 없으므로 `hard_memory_limit = unsupported`이며 Vivarium은 macOS에서 메모리 상한을 강제한다고 표기하지 않는다.
+Platform Backend(PLATFORM_BACKEND.md)는 `PlatformCapabilities`로 기능마다 `supported` / `unsupported` / `unavailable{reason}`을 보고한다. 항목: `hard_memory_limit`, `soft_memory_limit`, `memory_reclaim`, `cpu_limit`, `freeze`, `kill_tree`, `domain_pressure`, `host_pressure`, `delegated_nesting`, `process_start_identity`, `exit_notification`. Linux 기능을 모든 플랫폼이 가진다고 가정하지 않는다. 기능마다 필수 capability 집합을 정의하고, 빠지면 실행을 거부하거나 그 기능을 끄고 `platform_capability_missing:<cap>`으로 진단한다 (예: Standalone 강제 한도는 `hard_memory_limit` 필수, Nested는 `delegated_nesting` 필수). **admission만으로는 OOM 방지가 보장되지 않는다** (측정 지연, 예측 밖 급증, 관리 밖 프로세스). macOS(v0.3)는 커널 강제 메모리 한도가 없으므로 `hard_memory_limit = unsupported`이며 Vivarium은 macOS에서 메모리 상한을 강제한다고 표기하지 않는다.
 
 ## 3. 소유권 (INV-6 개정, S-1·S-2)
 
@@ -268,6 +270,8 @@ struct OwnershipRecord {
     leg: OwnershipLeg,                      // Terminal | Supervised | InPlace | Observed
 }
 ```
+
+현재 `OwnershipRecord` 구조체는 v0.1 형태 그대로이며, 위 스케치의 새 필드(`generation`/`boot_id`/`cgroup_inode`/`host_cgroup`/`placement`/`launch`/`leg`/`owner_nonce`)는 **v0.2 미구현**이다. v0.2 소유권 행은 daemon store에 별도 보관한다.
 
 - pidfd는 데몬 프로세스 안에서만 쓴다. 재시작 뒤에는 위 요소로 다시 검증한 다음 `pidfd_open`한다.
 - 호출자가 주는 `worker_id`, `agent`, PID, cgroup 경로 하나만으로는 소유 증명이 아니다. API 변경 요청은 `worker_id` + **lease token**(§4).
@@ -295,7 +299,7 @@ Requested ─admission 대기─▶ Queued ─fit─▶ Reserved ─claim─▶ 
 - **generation:** 모든 완료·이벤트는 generation을 가진다. 더 오래된 generation의 완료는 버린다 (v0.1 규칙 유지).
 - **크기 상한:** 대기열 길이 `api.max_queued`(기본 256), 요청 1줄 128 KiB(v0.1), 문자열 필드 길이 상한, 클라이언트당 미결 예약 상한.
 - **용량 상실 (A-10):** 대기 중 예약이 `T_eff - H`를 넘게 되면 `capacity_lost` 상태로 표시하고 이벤트를 보낸다. 정책 `admission.on_capacity_lost = "wait" | "reject"` (기본 `wait`, v0.1 동작 유지).
-- **공정성 (A-8):** v0.1에 이미 있는 것: 큰 head 예약을 작은 예약이 앞지르는 backfill과 그 상한 `admission.backfill_limit`(기본 3, `admission.rs:627`) — head 기아는 이것으로 막힌다. v0.2에 더하는 것: interactive가 계속 들어오면 background가 무한히 밀리는 문제. background 요청이 `scheduler.aging_s`(제안 기본 300)를 넘게 기다리면 interactive와 같은 순위로 올린다. 기존 순서를 바꾸는 정책이므로 기본 off로 넣고 벤치마크 뒤 기본값을 정한다 (C7).
+- **공정성 (A-8):** v0.1에 이미 있는 것: 큰 head 예약을 작은 예약이 앞지르는 backfill과 그 상한 `admission.backfill_limit`(기본 3, `admission.rs:822`) — head 기아는 이것으로 막힌다. v0.2에 더하는 것: interactive가 계속 들어오면 background가 무한히 밀리는 문제. background 요청이 `scheduler.aging_s`(제안 기본 300)를 넘게 기다리면 interactive와 같은 순위로 올린다. 기존 순서를 바꾸는 정책이므로 기본 off로 넣고 벤치마크 뒤 기본값을 정한다 (C7).
 
 Admission 식은 바꾸지 않는다: `A - H - \sum_{i=1}^{n} \max(0,\ R_i - U_i) \ge R_{new}` (A-1). 바뀌는 것은 R_i 목록에 Reserved 예약이 들어간다는 점뿐이다.
 
@@ -317,7 +321,7 @@ trait ProviderAdapter: Send + Sync {
 - **capability 값:** `supported` / `unsupported`(upstream에 없음) / `unavailable`(이 호스트에서 감지·측정 불가) / `unverified`(있다고 문서에 있으나 테스트 안 됨). 항목: `headless`, `pty_required`, `structured_output`, `session_id`, `resume`, `turn_events`, `waiting_input_signal`, `protocol_cancel`, `hooks`.
 - **명령 구성은 인자 배열만** 다룬다. 셸 문자열을 만들지 않는다 (R-2). 사용자 정의 `cmd` 문자열(v0.1)은 v0.1과 같이 **나누지 않고 그대로 argv[0](실행 파일 경로)으로** 쓰며 셸을 거치지 않는다. v0.1은 `cmd`를 분해한 적이 없으므로(`integration.rs` `prepare_command`), 분해하면 공백이 든 경로(`/mnt/c/Program Files/...`)가 깨진다 (2026-12-10 Phase 1 리뷰에서 정정). 인자는 `args`로 따로 준다.
 - **환경 변수:** 기본은 데몬 환경의 허용 목록 + provider가 선언한 키 이름(값은 데몬/클라이언트 환경에서 그대로). 하네스가 넘긴 env는 `exec`에서는 클라이언트 프로세스의 env 전체를 기본으로 쓴다 (하네스 동작 보존). 저장소 설정은 env를 바꾸지 못한다.
-- **이벤트 변환 위치:** 데몬은 Stdio의 바이트 경로에 없다. 그래서 (1) Terminal: 기존 capture-pane, (2) 훅: `vivarium event`(모든 모드), (3) Stdio/Pty에서 Vivarium이 소비자인 경우(`vivarium run --mode stdio --output <file>` 등)만 supervisor가 stdout을 파일에 쓰고 adapter가 꼬리를 읽는다. 하네스가 소비자인 경우 하네스가 `worker.report`로 상태를 알려 준다 (L3).
+- **이벤트 변환 위치:** 데몬은 Stdio의 바이트 경로에 없다. 그래서 (1) Terminal: 기존 capture-pane, (2) 훅: `vivarium event`(모든 모드), (3) Stdio/Pty에서 Vivarium이 소비자인 경우만 supervisor가 stdout을 읽는다(`--output` 옵션은 **v0.2 미구현**). 하네스가 소비자인 경우 하네스가 `worker.report`로 상태를 알려 준다 (L3).
 - **generic adapter:** 사용자 정의 CLI용. 모든 L2 capability가 `unsupported`. L1은 전부 동작 (P-5).
 - adapter 목록과 버전별 capability는 조사·테스트 결과로 채운다: [PROVIDER_COMPATIBILITY.md](PROVIDER_COMPATIBILITY.md).
 
@@ -327,16 +331,14 @@ trait ProviderAdapter: Send + Sync {
 
 ```toml
 [agents.claude]
-adapter = "claude"              # 생략하면 이름으로 추정, 모르면 "generic"
+# adapter/args/mode 키는 **v0.2 미구현**이다(현재는 섹션 이름과 cmd만 사용한다).
 cmd = "claude"                  # v0.1 호환 (분해하지 않음, 셸 없음)
-args = []                       # cmd 뒤에 붙는 인자 배열
-mode = "terminal"               # terminal | stdio | pty (run의 기본 모드)
 memory_reserve_mb = 1024
 memory_max_mb = 2048
 cpu_max = 2.0
 ```
 
-- `adapter`, `cmd`, `args`, `mode`, `hooks`는 **전역 설정 전용** (D30에 추가). 저장소 설정에 있으면 키 이름을 담은 오류.
+- `cmd`, `hooks`는 **전역 설정 전용** (D30에 추가). 저장소 설정에 있으면 키 이름을 담은 오류. `adapter`, `args`, `mode` 키는 **v0.2 미구현**이며, 현재 설정에 넣으면 거부된다(unknown key).
 - 자원 키는 D30 tighten-only 규칙 그대로.
 - `policy.set` API는 전역 설정과 같은 신뢰 수준(본인 UID)이지만 **실행 중 워커의 한도는 바꾸지 않고** 다음 admission부터 적용 (D16, C11). API로 provider를 등록하는 기능은 없다.
 
@@ -359,7 +361,7 @@ cpu_max = 2.0
 ```
 
   수치는 `{"value":…}` 또는 `{"unavailable":"이유"}`. 0으로 대체하지 않는다. 근사값은 `{"value":…,"approximate":true}`. 예약(`reserved`)과 실사용(`current`)은 항상 다른 키.
-- **메서드:** `telemetry.snapshot`(전체 트리 + 현재 `seq`), `telemetry.subscribe{after_seq, filter:{harness?, session?, worker?}}`, `telemetry.history{path, window}`(데몬 메모리 링 버퍼, 기본 15분 × 1 s).
+- **메서드:** `telemetry.snapshot`(전체 트리 + 현재 `seq`), `telemetry.subscribe{after_seq, filter:{harness?, session?, worker?}}`, `telemetry.history{path, window}`(데몬 메모리 링 버퍼, 기본 15분 × 1 s). **v0.2 미구현**: 이 메서드들은 아직 없으며, 내부 스냅샷 타입만 core에 존재한다.
 - **느린 구독자:** 구독자마다 유한 큐(기본 1024). 넘치면 `{"type":"resync_required","seq":N}`를 한 번 보내고 끊는다. 스케줄러 스레드는 구독자에 쓰지 않는다. v0.1 장기 연결 풀(32) 상한 유지 (T-3).
 - `events.follow`(v0.1)는 그대로 두고 같은 seq 공간을 쓴다.
 
@@ -383,7 +385,9 @@ cpu_max = 2.0
 
 오류 코드는 v0.1의 `-32001 BUSY` 유지에 더해 `-32010 OWNERSHIP`, `-32011 LEASE`, `-32012 IDEMPOTENCY_CONFLICT`, `-32013 CAPACITY`, `-32014 UNSUPPORTED`, `-32015 PLACEMENT_REFUSED`(data에 진단 코드 목록), `-32016 ACCOUNTING_OVERLAP`를 둔다.
 
-**SDK (H-3):** `sdk/typescript`(Node ≥ 20, 의존성 없음, `net` 소켓), `sdk/python`(3.10+, 표준 라이브러리만). 둘 다 메서드 래퍼, 재연결, `resync_required` 처리, 타입 정의만 가진다. 스케줄링 판단 없음. 스키마는 `docs/v0.2/api/schema.json`(JSON Schema) 하나에서 두 SDK의 타입을 만든다.
+**v0.2 미구현**: 위 메서드 중 현재 구현은 v0.1 메서드와 `worker.start/signal/status/attach_client`, `gate.*`, `events.follow`, `attach`뿐이다. 나머지는 Phase 3 설계안이다.
+
+**SDK (H-3): v0.2 미구현.** `sdk/typescript`·`sdk/python` 디렉터리는 아직 없다. 스키마는 `docs/v0.2/api/telemetry.schema.json`만 존재한다.
 
 ## 9. 하네스 통합 경계 (I-1~I-6)
 
@@ -403,11 +407,11 @@ cpu_max = 2.0
 | 단순 재실행 (`RestartKind::ProcessRerun`) | 원래 launch plan으로 새로 시작. 대화 상태 복구 없음 | 재개를 못 할 때 호출자가 허용한 경우만. 결과에 재개가 아니었음을 표시 |
 | 프로세스 상태 복원 | 하지 않음 | 비목표 (N-11) |
 
-축출 → 재실행 시 (작업 파일 복구와 세션 재개는 서로 독립이며 각각 따로 기록): resume 지원 provider면 저장된 provider 세션 ID로 재개, 아니면 작업 파일을 보존한 채 새 세션. 자동 체크포인트(W-5)는 `turn_events = supported` adapter에서 턴 종료 이벤트마다.
+축출 → 재실행 시 (작업 파일 복구와 세션 재개는 서로 독립이며 각각 따로 기록): resume 지원 provider면 저장된 provider 세션 ID로 재개, 아니면 작업 파일을 보존한 채 새 세션. 자동 체크포인트(W-5)는 `turn_events = supported` adapter에서 턴 종료 이벤트마다. **v0.2 미구현**: 현재 모든 어댑터의 `resume()`은 기본 NotSupported이고 `capabilities`도 unverified다(CR7). 위 표는 CR7 결정 후 활성화되는 설계안이다. W-5 자동 체크포인트도 아직 없다.
 
 ## 11. Docker daemon identity (K-1, K-2)
 
-컨테이너 행의 소유 키를 `(socket path)`에서 `(daemon ID = docker info .ID, socket path)`로 바꾼다. 같은 ID의 컨테이너도 다른 daemon ID면 다른 행이다. daemon ID를 못 얻으면(일시 오류) 기존 행을 지우지 않는다 (D7 "긍정적 증거로만 해제" 유지). 읽을 수 없는 `cgroup.events`는 `populated=unknown`으로 처리해 삭제 근거로 쓰지 않는다. cgroup 레이아웃 probe는 모든 후보를 보고 populated인 것을 고른다.
+컨테이너 행의 소유 키를 `(socket path)`에서 `(daemon ID = docker info .ID, socket path)`로 바꾼다. 같은 ID의 컨테이너도 다른 daemon ID면 다른 행이다. daemon ID를 못 얻으면(일시 오류) 기존 행을 지우지 않는다 (D7 "긍정적 증거로만 해제" 유지). 읽을 수 없는 `cgroup.events`는 `populated=unknown`으로 처리해 삭제 근거로 쓰지 않는다. cgroup 레이아웃 probe는 모든 후보를 보고 populated인 것을 고른다. 현재 구현은 socket 경로 키이며 daemon ID 포함은 **v0.2 미구현**이다.
 
 ## 12. 성능 원칙 (Low Overhead)
 

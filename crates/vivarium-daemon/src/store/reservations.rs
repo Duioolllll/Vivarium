@@ -3,9 +3,11 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use vivarium_core::config::CapacityLostPolicy;
-use vivarium_core::runtime_model::{InvalidTransition, ReservationEvent, reservation_transition};
+use vivarium_core::runtime_model::{
+    InvalidTransition, ReservationEvent, ReservationState, reservation_transition,
+};
 
-use super::{ReservationState, Store};
+use super::Store;
 
 /// Retention for `idempotency_keys` rows (ARCHITECTURE §4: 24 hours).
 #[allow(dead_code)]

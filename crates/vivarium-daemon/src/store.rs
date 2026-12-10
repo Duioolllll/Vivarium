@@ -1,167 +1,27 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde::{Deserialize, Serialize};
-use vivarium_core::admission::Reason;
-use vivarium_core::config::{AgentConfig, ResourceSources};
-use vivarium_core::gate::{BuildCgroup, GateKey};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+#[cfg(test)]
+use vivarium_core::config::ResourceSources;
+#[cfg(test)]
 use vivarium_core::history::{BinaryIdentity, SampleOutcome};
-use vivarium_core::runtime_model::ReservationState;
 #[cfg(test)]
-use vivarium_core::config::CapacityLostPolicy;
+use vivarium_core::runtime_model::{ReservationEvent, ReservationState, reservation_transition};
 #[cfg(test)]
-use vivarium_core::runtime_model::{ReservationEvent, reservation_transition};
-use vivarium_core::{
-    AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, PlatformError, Priority,
-};
+use vivarium_core::{AgentState, OwnershipRecord, Priority};
+use vivarium_core::{AgentId, Event, PlatformError};
 #[cfg(test)]
 use vivarium_providers::{RestartKind, ResumeUnsupported};
-use vivarium_sys::worktree::{CheckpointRegistration, RestoreOutcome, RestorePlan, RestoreUpdate};
+use vivarium_sys::worktree::CheckpointRegistration;
+#[cfg(test)]
+use vivarium_sys::worktree::{RestorePlan, RestoreUpdate};
 
-use crate::docker::Reservation;
-use crate::providers::PendingRestart;
 #[cfg(test)]
 use crate::providers::WorkFileStatus;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Agent {
-    pub id: AgentId,
-    pub provider: String,
-    #[serde(default)]
-    pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub resume_requests: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub restore_requests: BTreeMap<String, (u64, u64)>,
-    pub repo: PathBuf,
-    pub worktree: Option<PathBuf>,
-    #[serde(default)]
-    pub worktree_setup_required: bool,
-    pub ownership: Option<OwnershipRecord>,
-    pub state: AgentState,
-    pub priority: Priority,
-    pub estimate: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uncapped_estimate: Option<u64>,
-    pub memory_max: u64,
-    #[serde(default)]
-    pub cpu_weight: Option<u32>,
-    #[serde(default)]
-    pub cpu_max: Option<(u64, u64)>,
-    #[serde(default)]
-    pub resource_sources: ResourceSources,
-    #[serde(default)]
-    pub command: Option<AgentConfig>,
-    #[serde(default)]
-    pub launch: Option<AgentLaunch>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<SampleOutcome>,
-    pub reason: Option<String>,
-    /// Typed mirror of a capacity-exceeded queue reason (F-18):
-    /// derived from `reason` at write/load time and never
-    /// re-parsed at read sites.
-    #[serde(default)]
-    pub capacity_reason: bool,
-    #[serde(default)]
-    pub throttle: Throttle,
-    // Set before stopping the workload so recovery can resume an interrupted stop.
-    #[serde(default)]
-    pub stop_intent: Option<StopIntent>,
-    // W-4 restart context for the next launch (set at eviction requeue
-    // and at user resume; consumed and cleared by the launch worker).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_restart: Option<PendingRestart>,
-}
-
-fn reason_is_capacity(reason: Option<&str>) -> bool {
-    reason.is_some_and(|reason| reason.starts_with(Reason::ReservationExceedsCapacity.as_str()))
-}
-
-impl Agent {
-    pub fn set_reason(&mut self, reason: Option<String>) {
-        self.capacity_reason = reason_is_capacity(reason.as_deref());
-        self.reason = reason;
-    }
-
-    pub fn cpu_weight_under(&self, pressure: Option<u32>) -> Option<u32> {
-        match (self.cpu_weight, pressure) {
-            (Some(manual), Some(pressure)) => Some(manual.min(pressure)),
-            (manual, pressure) => manual.or(pressure),
-        }
-    }
-
-    pub fn cpu_max_under(&self, pressure: Option<(u64, u64)>) -> Option<(u64, u64)> {
-        match (self.cpu_max, pressure) {
-            (Some(manual), Some(pressure)) => {
-                let manual_rate = u128::from(manual.0) * u128::from(pressure.1);
-                let pressure_rate = u128::from(pressure.0) * u128::from(manual.1);
-                Some(if manual_rate <= pressure_rate {
-                    manual
-                } else {
-                    pressure
-                })
-            }
-            (manual, pressure) => manual.or(pressure),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct AgentLaunch {
-    pub seq: i64,
-    pub scoped: bool,
-    pub start_events: Option<MemoryEvents>,
-}
-
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct StopIntent {
-    pub state: AgentState,
-    pub reason: String,
-    pub checkpoint: Option<u64>,
-    #[serde(default)]
-    pub started: bool,
-}
-
-impl StopIntent {
-    pub fn uncheckpointed_eviction(&self) -> bool {
-        self.state == AgentState::Evicted && self.checkpoint.is_none()
-    }
-}
-
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Build {
-    pub cgroup: BuildCgroup,
-    pub agent: AgentId,
-    pub key: GateKey,
-    pub signature: String,
-    pub estimate: u64,
-    pub command: Option<crate::docker::ProcessIdentity>,
-    pub lingering: bool,
-    pub fallback_sample: Option<Sample>,
-    pub peak: Option<u64>,
-    pub cpu: Option<u64>,
-    #[serde(skip)]
-    pub current: Option<u64>,
-}
-
-impl Build {
-    pub fn id(&self) -> String {
-        self.cgroup.path.to_string_lossy().into_owned()
-    }
-
-    pub fn observe(&mut self, usage: &vivarium_core::gate::BuildUsage) {
-        self.current = usage.memory_current;
-        self.peak = self.peak.max(usage.memory_peak);
-        self.cpu = self.cpu.max(usage.cpu_usage_usec);
-    }
-}
-
+#[cfg(test)]
+use vivarium_core::config::CapacityLostPolicy;
 const RESTORE_RECEIPTS: usize = 1024;
 
 
@@ -169,11 +29,19 @@ const RESTORE_RECEIPTS: usize = 1024;
 
 pub(crate) struct Store(Connection);
 
+mod agents;
+mod builds;
 mod ownership;
 mod reservations;
 mod restarts;
+mod restores;
 mod samples;
 mod schema;
+
+pub(crate) use agents::{Agent, StopIntent};
+#[cfg(test)]
+pub(crate) use agents::AgentLaunch;
+pub(crate) use builds::Build;
 
 pub(crate) use samples::{FinishedSample, Sample, Throttle, UsageSource};
 
@@ -188,11 +56,6 @@ pub(crate) use reservations::{
     IDEMPOTENCY_RETENTION_S, RESERVATION_TTL_MAX_S, reservation_params_hash, sha256_hex,
 };
 
-pub(crate) struct PendingRestore {
-    pub request_id: Option<String>,
-    pub target: u64,
-    pub plan: RestorePlan,
-}
 
 pub(crate) struct CheckpointRow<'a> {
     store: &'a Store,
@@ -275,120 +138,6 @@ impl CheckpointRegistration for CheckpointRow<'_> {
 impl Store {
 
 
-    pub fn agent(&self, id: &AgentId) -> Result<Agent> {
-        let record: String =
-            self.0
-                .query_row("SELECT record FROM agents WHERE id = ?1", [&id.0], |row| {
-                    row.get(0)
-                })?;
-        Ok(serde_json::from_str(&record)?)
-    }
-
-    // State and stop intent belong to the scheduler. Publish only launch
-    // evidence, so a concurrent stop intent survives either write order.
-    pub fn prepare_launch(&self, id: &AgentId, worktree: &Path) -> Result<()> {
-        Self::write_launch(&self.0, id, worktree, None, None)
-    }
-
-    pub fn register_launch(
-        &mut self,
-        record: &OwnershipRecord,
-        signature: &str,
-        binary: Option<&BinaryIdentity>,
-        manual_max: Option<u64>,
-        scoped: bool,
-        start_events: Option<MemoryEvents>,
-    ) -> Result<()> {
-        let tx = self.0.transaction()?;
-        tx.execute(
-            "INSERT INTO agent_launches (signature, binary, manual_max) VALUES (?1, ?2, ?3)",
-            params![
-                signature,
-                binary.map(serde_json::to_string).transpose()?,
-                manual_max.map(|n| n.to_string())
-            ],
-        )?;
-        let launch = AgentLaunch {
-            seq: tx.last_insert_rowid(),
-            scoped,
-            start_events,
-        };
-        let generation = launch.seq;
-        Self::write_launch(
-            &tx,
-            &record.agent,
-            &record.worktree,
-            Some(record),
-            Some(launch),
-        )?;
-        Self::upsert_terminal_ownership(&tx, record, generation)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-
-
-    fn write_launch(
-        db: &Connection,
-        id: &AgentId,
-        worktree: &Path,
-        record: Option<&OwnershipRecord>,
-        launch: Option<AgentLaunch>,
-    ) -> Result<()> {
-        let count = db.execute(
-            "UPDATE agents SET record = json_set(record, '$.worktree', json(?2),
-                 '$.ownership', json(?3), '$.reason', ?4, '$.launch', json(?5),
-                 '$.worktree_setup_required', json('true'))
-             WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
-            params![
-                id.0,
-                serde_json::to_string(worktree)?,
-                serde_json::to_string(&record)?,
-                if record.is_some() {
-                    "launch_prepared"
-                } else {
-                    "launching"
-                },
-                serde_json::to_string(&launch)?,
-            ],
-        )?;
-        anyhow::ensure!(count == 1, "agent is no longer starting");
-        Ok(())
-    }
-
-    pub fn cancel_launch(&self, id: &AgentId, intent: &StopIntent) -> Result<()> {
-        let count = self.0.execute(
-            "UPDATE agents SET record = json_set(record, '$.stop_intent', json(?2))
-             WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
-            params![id.0, serde_json::to_string(intent)?],
-        )?;
-        anyhow::ensure!(count == 1, "agent is no longer starting");
-        Ok(())
-    }
-
-    pub fn record_starting_resume(&self, id: &AgentId, request_id: &str) -> Result<()> {
-        let count = self.0.execute(
-            "UPDATE agents SET record = json_set(record, '$.resume_requests',
-                 json_insert(COALESCE(json_extract(record, '$.resume_requests'), '[]'), '$[#]', ?2))
-             WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
-            params![id.0, request_id],
-        )?;
-        anyhow::ensure!(count == 1, "agent is no longer starting");
-        Ok(())
-    }
-
-    // Only the worker about to terminate may cross this boundary. A concurrent
-    // user stop can replace the intent, in which case it needs no emergency marker.
-    pub fn begin_emergency_stop(&self, record: &OwnershipRecord) -> Result<()> {
-        self.0.execute(
-            "UPDATE agents SET record = json_set(record, '$.stop_intent.started', json('true'))
-             WHERE id = ?1 AND json_extract(record, '$.ownership') = json(?2)
-               AND json_extract(record, '$.stop_intent.state') = 'Evicted'
-               AND json_extract(record, '$.stop_intent.checkpoint') IS NULL",
-            params![record.agent.0, serde_json::to_string(record)?],
-        )?;
-        Ok(())
-    }
 
     pub fn event(&self, event: &Event) -> Result<i64> {
         self.0.execute(
@@ -406,160 +155,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn agents(&self) -> Result<Vec<Agent>> {
-        let mut statement = self.0.prepare("SELECT record FROM agents ORDER BY rowid")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|row| {
-            let mut agent: Agent = serde_json::from_str(&row?)?;
-            // Legacy rows predate the typed flag: derive it once at
-            // the persistence boundary (F-18), never re-parse later.
-            agent.capacity_reason = reason_is_capacity(agent.reason.as_deref());
-            Ok(agent)
-        })
-        .collect()
-    }
-
-    pub fn docker_reservations(&self) -> Result<BTreeMap<String, Reservation>> {
-        let mut statement = self
-            .0
-            .prepare("SELECT id, record FROM docker_reservations")?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        rows.map(|row| {
-            let (id, record) = row?;
-            Ok((id, serde_json::from_str(&record)?))
-        })
-        .collect()
-    }
-
-    pub fn builds(&self) -> Result<BTreeMap<PathBuf, Build>> {
-        let mut statement = self.0.prepare("SELECT record FROM builds")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|row| {
-            let build: Build = serde_json::from_str(&row?)?;
-            Ok((build.cgroup.path.clone(), build))
-        })
-        .collect()
-    }
-
-    pub fn save_build(&mut self, build: &Build, event: Option<&Event>) -> Result<()> {
-        let tx = self.0.transaction()?;
-        tx.execute(
-            "INSERT INTO builds (id, record) VALUES (?1, ?2)
-             ON CONFLICT (id) DO UPDATE SET record = excluded.record",
-            params![build.id(), serde_json::to_string(build)?],
-        )?;
-        if let Some(event) = event {
-            Self::insert_event(&tx, event)?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn finish_build(&mut self, build: &Build, sample: Option<&Sample>) -> Result<()> {
-        let tx = self.0.transaction()?;
-        tx.execute("DELETE FROM builds WHERE id = ?1", [build.id()])?;
-        if let Some(sample) = sample {
-            Self::insert_sample(&tx, &build.signature, sample)?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn update_docker(
-        &mut self,
-        remove: &[String],
-        upsert: &BTreeMap<String, Reservation>,
-    ) -> Result<()> {
-        if remove.is_empty() && upsert.is_empty() {
-            return Ok(());
-        }
-        let tx = self.0.transaction()?;
-        for id in remove {
-            tx.execute("DELETE FROM docker_reservations WHERE id = ?1", [id])?;
-        }
-        for (id, record) in upsert {
-            tx.execute(
-                "INSERT INTO docker_reservations (id, record) VALUES (?1, ?2)
-                 ON CONFLICT (id) DO UPDATE SET record = excluded.record",
-                params![id, serde_json::to_string(record)?],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn save(&mut self, agent: &Agent, event: Option<&Event>) -> Result<()> {
-        self.save_with_history(agent, event, None).map(|_| ())
-    }
-
-    pub fn save_with_history(
-        &mut self,
-        agent: &Agent,
-        event: Option<&Event>,
-        history: Option<(i64, FinishedSample)>,
-    ) -> Result<Option<anyhow::Error>> {
-        self.save_agent(agent, event, history, None)
-    }
-
-    pub fn save_agent(
-        &mut self,
-        agent: &Agent,
-        event: Option<&Event>,
-        history: Option<(i64, FinishedSample)>,
-        restored: Option<u64>,
-    ) -> Result<Option<anyhow::Error>> {
-        let mut tx = self.0.transaction()?;
-        tx.execute(
-            "INSERT INTO agents (id, record) VALUES (?1, ?2)
-             ON CONFLICT (id) DO UPDATE SET record = excluded.record",
-            params![agent.id.0, serde_json::to_string(agent)?],
-        )?;
-        if let Some(event) = event {
-            Self::insert_event(&tx, event)?;
-        }
-        let mut history_error = None;
-        if let Some((launch, sample)) = history {
-            // Commit the sample with the terminal state if moving it to history fails.
-            tx.execute(
-                "INSERT INTO pending_history (launch_seq, sample) VALUES (?1, ?2)
-                 ON CONFLICT (launch_seq) DO NOTHING",
-                params![launch, serde_json::to_string(&sample)?],
-            )?;
-            let savepoint = tx.savepoint()?;
-            match Self::drain_finished_sample(&savepoint, launch) {
-                Ok(()) => savepoint.commit()?,
-                Err(err) => {
-                    savepoint.finish()?;
-                    history_error = Some(err);
-                }
-            }
-        }
-        if let Some(saved) = restored {
-            let changed = tx.execute(
-                "UPDATE restore_operations SET complete = 1,
-                     completion_seq = (SELECT COALESCE(MAX(completion_seq), 0) + 1 FROM restore_operations)
-                 WHERE agent = ?1 AND saved = ?2 AND NOT complete
-                   AND (after_index IS NULL OR preserved IS NOT NULL)",
-                params![agent.id.0, saved],
-            )?;
-            anyhow::ensure!(changed == 1, "restore journal entry is missing");
-            tx.execute(
-                "DELETE FROM restore_operations WHERE complete AND request_id IS NULL",
-                [],
-            )?;
-            tx.execute(
-                "DELETE FROM restore_operations WHERE seq IN (
-                    SELECT seq FROM restore_operations WHERE complete
-                    ORDER BY completion_seq DESC LIMIT -1 OFFSET ?1
-                 )",
-                [RESTORE_RECEIPTS],
-            )?;
-        }
-        tx.commit()?;
-        Ok(history_error)
-    }
 
     fn insert_event(tx: &Transaction<'_>, event: &Event) -> Result<()> {
         tx.execute(
@@ -583,219 +178,6 @@ impl Store {
     }
 
 
-    pub fn journal_restore(
-        &self,
-        agent: &AgentId,
-        request_id: Option<&str>,
-        target: u64,
-        update: RestoreUpdate<'_>,
-    ) -> Result<()> {
-        match update {
-            RestoreUpdate::Prepared(plan) => self.prepare_restore(agent, request_id, target, plan),
-            RestoreUpdate::CheckoutReady(result) => self.record_restore_checkout(agent, result),
-        }
-    }
-
-    pub fn record_restore_checkout(&self, agent: &AgentId, result: &RestoreOutcome) -> Result<()> {
-        // Git paths can contain arbitrary non-NUL bytes. Preserve them across a restart.
-        // Recovery can add staged paths to a previously recorded checkout.
-        let paths: Vec<_> = result
-            .preserved
-            .iter()
-            .map(|path| path.as_os_str().as_bytes())
-            .collect();
-        let changed = self.0.execute(
-            "UPDATE restore_operations SET preserved = ?3
-             WHERE agent = ?1 AND saved = ?2 AND NOT complete",
-            params![agent.0, result.saved, serde_json::to_string(&paths)?],
-        )?;
-        anyhow::ensure!(changed == 1, "restore checkout journal entry is missing");
-        Ok(())
-    }
-
-    pub fn prepare_restore(
-        &self,
-        agent: &AgentId,
-        request_id: Option<&str>,
-        target: u64,
-        plan: &RestorePlan,
-    ) -> Result<()> {
-        let tx = self.0.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO restore_operations
-                (agent, request_id, target, saved, before_tree, after_tree, after_index)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                agent.0,
-                request_id,
-                target,
-                plan.saved,
-                plan.before,
-                plan.after,
-                plan.after_index
-            ],
-        )?;
-        tx.execute(
-            "DELETE FROM restore_snapshots WHERE agent = ?1 AND request_id = ?2 AND saved = ?3",
-            params![agent.0, request_id, plan.saved],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn pending_restore(&self, agent: &AgentId) -> Result<Option<PendingRestore>> {
-        let row = self
-            .0
-            .query_row(
-                "SELECT request_id, target, saved, before_tree, after_tree, after_index, preserved
-                 FROM restore_operations WHERE agent = ?1 AND NOT complete",
-                [&agent.0],
-                |row| {
-                    Ok((
-                        PendingRestore {
-                            request_id: row.get(0)?,
-                            target: row.get(1)?,
-                            plan: RestorePlan {
-                                saved: row.get(2)?,
-                                before: row.get(3)?,
-                                after: row.get(4)?,
-                                after_index: row.get(5)?,
-                                checkout_ready: None,
-                            },
-                        },
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                },
-            )
-            .optional()?;
-        row.map(|(mut pending, paths)| {
-            pending.plan.checkout_ready =
-                paths.as_deref().map(Self::preserved_paths).transpose()?;
-            Ok(pending)
-        })
-        .transpose()
-    }
-
-    fn preserved_paths(paths: &str) -> Result<Vec<PathBuf>> {
-        let paths: Vec<Vec<u8>> = serde_json::from_str(paths)?;
-        Ok(paths
-            .into_iter()
-            .map(|path| OsString::from_vec(path).into())
-            .collect())
-    }
-
-    pub fn restore_result(
-        &self,
-        agent: &AgentId,
-        request_id: &str,
-    ) -> Result<Option<(u64, RestoreOutcome)>> {
-        let row = self
-            .0
-            .query_row(
-                "SELECT target, saved, preserved FROM restore_operations
-                 WHERE agent = ?1 AND request_id = ?2 AND complete",
-                params![agent.0, request_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?)),
-            )
-            .optional()?;
-        row.map(|(target, saved, paths)| {
-            let preserved = paths
-                .as_deref()
-                .map(Self::preserved_paths)
-                .transpose()?
-                .unwrap_or_default();
-            Ok((target, RestoreOutcome { saved, preserved }))
-        })
-        .transpose()
-    }
-
-    pub fn checkpoint_registration<'a>(&'a self, agent: &'a AgentId) -> CheckpointRow<'a> {
-        CheckpointRow {
-            store: self,
-            agent,
-            restore: None,
-        }
-    }
-
-    pub fn restore_registration<'a>(
-        &'a self,
-        agent: &'a AgentId,
-        request_id: Option<&'a str>,
-        target: u64,
-    ) -> CheckpointRow<'a> {
-        CheckpointRow {
-            store: self,
-            agent,
-            restore: request_id.map(|id| (id, target)),
-        }
-    }
-
-    pub fn reconcile_checkpoints(
-        &self,
-        agent: &AgentId,
-        refs: &BTreeMap<u64, String>,
-    ) -> Result<()> {
-        let tx = self.0.unchecked_transaction()?;
-        let mut orphans: BTreeSet<_> = refs.keys().copied().collect();
-        let rows = {
-            let mut stmt =
-                tx.prepare("SELECT number, oid, status FROM snapshots WHERE agent = ?1")?;
-            let rows = stmt.query_map([&agent.0], |row| {
-                Ok((
-                    row.get::<_, u64>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (number, oid, status) in rows {
-            orphans.remove(&number);
-            let matching_ref = refs
-                .get(&number)
-                .filter(|commit| oid.as_ref().map_or(true, |oid| oid == *commit));
-            let next = if matching_ref.is_some() {
-                "complete"
-            } else {
-                "failed"
-            };
-            if status != next || oid.is_none() && matching_ref.is_some() {
-                tx.execute(
-                    "UPDATE snapshots SET status = ?3, oid = COALESCE(oid, ?4)
-                     WHERE agent = ?1 AND number = ?2",
-                    params![agent.0, number, next, matching_ref],
-                )?;
-            }
-        }
-        tx.commit()?;
-        for number in orphans {
-            eprintln!(
-                "vivarium: leaving unregistered checkpoint ref refs/vivarium/{agent}/cp-{number}"
-            );
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn snapshot(&self, agent: &AgentId, number: u64, ts: &str) -> Result<()> {
-        self.0.execute(
-            "INSERT OR IGNORE INTO snapshots (agent, number, ts) VALUES (?1, ?2, ?3)",
-            params![agent.0, number, ts],
-        )?;
-        Ok(())
-    }
-
-    pub fn has_snapshot(&self, agent: &AgentId, number: u64) -> Result<bool> {
-        Ok(self
-            .0
-            .query_row(
-                "SELECT 1 FROM snapshots WHERE agent = ?1 AND number = ?2 AND status = 'complete'",
-                params![agent.0, number],
-                |row| row.get::<_, u8>(0),
-            )
-            .optional()?
-            .is_some())
-    }
 }
 
 

@@ -18,19 +18,18 @@ mod cgroup;
 mod discovery;
 mod scan;
 
-pub use discovery::{Discovery, DiscoveryResult, Injection};
+use cgroup::{
+    cgroup_populated, container_id, probe_cgroup, released_expired, CgroupProbe, ContainerCgroup,
+};
 pub(crate) use discovery::Endpoint;
 #[cfg(test)]
 pub(crate) use discovery::Selector;
-pub(crate) use scan::{ProcessIdentity, Reservation};
-use cgroup::{
-    CgroupProbe, ContainerCgroup, cgroup_populated, container_id, probe_cgroup,
-    released_expired,
-};
 use discovery::{canonical_direct_endpoint, output};
-use scan::{Container, Kind, observe, scan};
+pub use discovery::{Discovery, DiscoveryResult, Injection};
 #[cfg(test)]
 use scan::docker_memory;
+use scan::{observe, scan, Container, Kind};
+pub(crate) use scan::{ProcessIdentity, Reservation};
 
 const DOCKER: &str = "docker";
 const GATE_LABEL: &str = "vivarium.gate";
@@ -45,11 +44,6 @@ const ENVIRONMENT: &[&str] = &[
     "DOCKER_TLS_VERIFY",
     "DOCKER_CERT_PATH",
 ];
-
-
-
-
-
 
 struct Scan {
     keys: Vec<String>,

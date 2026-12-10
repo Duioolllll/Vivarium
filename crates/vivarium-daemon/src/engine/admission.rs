@@ -2,13 +2,17 @@
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
-use vivarium_core::admission::{AdmissionSample, AvailableMemory, Decision, Job, MemoryDecision, Reason};
-use vivarium_core::config::{AdmissionConfig, AgentConfig, Config, ResourceSource, ResourceSources};
-use vivarium_core::history::{BinaryIdentity, CommandSignature, active_bound, quantile};
+use anyhow::{bail, Result};
+use vivarium_core::admission::{
+    AdmissionSample, AvailableMemory, Decision, Job, MemoryDecision, Reason,
+};
+use vivarium_core::config::{
+    AdmissionConfig, AgentConfig, Config, ResourceSource, ResourceSources,
+};
+use vivarium_core::history::{active_bound, quantile, BinaryIdentity, CommandSignature};
 use vivarium_core::{AgentId, AgentState, Event};
 
-use super::{Backend, Engine, Run, timestamp};
+use super::{timestamp, Backend, Engine, Run};
 use crate::integration::binary_identity;
 use crate::rpc::RpcError;
 use crate::store::Agent;
@@ -85,7 +89,11 @@ pub(super) fn signature_string(signature: &CommandSignature) -> Result<String> {
     Ok(serde_json::to_string(&(&signature.repo, &signature.argv))?)
 }
 
-pub(super) fn agent_signatures(repo: &Path, agent: &str, provider: &AgentConfig) -> Result<(String, String)> {
+pub(super) fn agent_signatures(
+    repo: &Path,
+    agent: &str,
+    provider: &AgentConfig,
+) -> Result<(String, String)> {
     // Generated hook arguments contain a session ID. Only the configured argv
     // identifies a command for history.
     let command = CommandSignature::new(repo, std::slice::from_ref(&provider.cmd));
@@ -93,7 +101,11 @@ pub(super) fn agent_signatures(repo: &Path, agent: &str, provider: &AgentConfig)
     Ok((signature, signature_string(&command)?))
 }
 
-pub(super) fn prefer_cli<T>(cli: Option<T>, config: Option<T>, source: &mut ResourceSource) -> Option<T> {
+pub(super) fn prefer_cli<T>(
+    cli: Option<T>,
+    config: Option<T>,
+    source: &mut ResourceSource,
+) -> Option<T> {
     if cli.is_some() {
         *source = ResourceSource::Cli;
         cli
@@ -122,7 +134,11 @@ pub(super) fn cpu_quota(cores: f64, available: usize) -> Result<(u64, u64)> {
 }
 
 impl<B: Backend> Engine<B> {
-    pub(super) fn estimate(&self, signature: &CommandSignature, config: AdmissionConfig) -> Result<u64> {
+    pub(super) fn estimate(
+        &self,
+        signature: &CommandSignature,
+        config: AdmissionConfig,
+    ) -> Result<u64> {
         estimate_from_store(&self.store, signature, config)
     }
 
@@ -219,7 +235,12 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    pub(super) fn submit_admission(&mut self, agent: Agent, job: Job, sample: AdmissionSample) -> Result<()> {
+    pub(super) fn submit_admission(
+        &mut self,
+        agent: Agent,
+        job: Job,
+        sample: AdmissionSample,
+    ) -> Result<()> {
         let decision = self.admission.submit(job, sample)?;
         self.finish_submission(agent, decision)
     }

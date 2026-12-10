@@ -36,9 +36,9 @@ mod launch;
 mod supervisor;
 
 use supervisor::{
-    begin_stop, clone_worker_head, identity_matches, process_gone, reacquire_master,
-    read_started, read_worker_status, reap_child, spawn_value, supervisor_gone,
-    verify_supervisor, wait_ready, wait_started, worker_from_fields,
+    begin_stop, clone_worker_head, identity_matches, process_gone, reacquire_master, read_started,
+    read_worker_status, reap_child, spawn_value, supervisor_gone, verify_supervisor, wait_ready,
+    wait_started, worker_from_fields,
 };
 
 pub(super) const PTY_HOLD_DEFAULT_S: u64 = 30;
@@ -205,8 +205,6 @@ struct Started {
 }
 
 impl<B: super::Backend> Engine<B> {
-
-
     /// Lease + reservation lookup shared by worker.* calls.
     fn spawn_lease_check(
         &self,
@@ -690,4 +688,3 @@ impl<B: super::Backend> Engine<B> {
         }
     }
 }
-

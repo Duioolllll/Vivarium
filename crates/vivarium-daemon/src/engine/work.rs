@@ -18,9 +18,9 @@ mod pool;
 
 pub(super) use history::{HistoryRecord, RetryState};
 pub(super) use launch::run_binary;
-pub(super) use pool::{Busy, Lane, ProviderChanged, Responder, Task, Workers, skip_busy};
+use launch::{launch, PreparedRun};
 use lifecycle::Eviction;
-use launch::{PreparedRun, launch};
+pub(super) use pool::{skip_busy, Busy, Lane, ProviderChanged, Responder, Task, Workers};
 
 const MONITOR_WORKERS: usize = 2;
 const MONITOR_CAPACITY: usize = 8;
@@ -71,8 +71,6 @@ pub(super) enum Completion {
     },
 }
 
-
-
 pub(super) enum PreparedRequest {
     Attach(OwnershipRecord, Box<Command>, PathBuf),
     Hook(OwnershipRecord, String),
@@ -115,8 +113,6 @@ pub(super) struct Flight {
     replies: Vec<Responder>,
     waiting_calls: Vec<(u64, String, Value, Responder)>,
 }
-
-
 
 impl<B: Backend> Engine<B> {
     pub(super) fn prepare_gate_build(
@@ -185,9 +181,6 @@ impl<B: Backend> Engine<B> {
         }
         Ok(())
     }
-
-
-
 }
 
 fn restore_response(result: &RestoreOutcome) -> Reply {
@@ -294,7 +287,6 @@ fn fill_terminal_ownership_identity(store: &Store, record: &OwnershipRecord) {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

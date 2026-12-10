@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use vivarium_sys::procfs;
 
-use super::cgroup::{ContainerCgroup, container_id};
+use super::cgroup::{container_id, ContainerCgroup};
 use super::discovery::{Endpoint, Selector};
-use super::{DOCKER, output};
+use super::{output, DOCKER};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProcessIdentity {
@@ -163,7 +163,10 @@ pub(super) fn docker_memory(text: &str) -> Option<u64> {
     (bytes.is_finite() && bytes <= u64::MAX as f64).then_some(bytes as u64)
 }
 
-pub(super) fn observe(endpoint: &Endpoint, tracked: &[(String, Reservation)]) -> Result<Vec<Container>> {
+pub(super) fn observe(
+    endpoint: &Endpoint,
+    tracked: &[(String, Reservation)],
+) -> Result<Vec<Container>> {
     let docker = Path::new(DOCKER);
     let mut events = endpoint.probe(docker);
     let now = chrono::Utc::now();

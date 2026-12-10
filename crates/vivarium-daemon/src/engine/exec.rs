@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use vivarium_core::config::Config;
 use vivarium_core::runtime_model::{
@@ -12,15 +12,15 @@ use vivarium_core::runtime_model::{
 use vivarium_core::{AgentId, AgentState, Event, Metric, MIB};
 
 use super::{
-    AgentView, Backend, Engine, cpu_quota, estimate_from_store, public_error, signature_string,
-    timestamp,
+    cpu_quota, estimate_from_store, public_error, signature_string, timestamp, AgentView, Backend,
+    Engine,
 };
 use crate::integration::load_config;
 use crate::providers::adapter_id_for;
 use crate::rpc::RpcError;
 use crate::store::{
-    MAX_IDEMPOTENCY_KEY_LEN, MAX_LEASE_TOKEN_LEN, MIN_LEASE_TOKEN_LEN, NewReservation,
-    ReservationError, RESERVATION_TTL_DEFAULT_S,
+    NewReservation, ReservationError, MAX_IDEMPOTENCY_KEY_LEN, MAX_LEASE_TOKEN_LEN,
+    MIN_LEASE_TOKEN_LEN, RESERVATION_TTL_DEFAULT_S,
 };
 
 pub(super) fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {

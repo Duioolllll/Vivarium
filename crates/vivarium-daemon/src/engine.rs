@@ -18,11 +18,11 @@ use chrono::{Local, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use vivarium_core::admission::{Admission, AdmissionSample, Job, Reason};
+#[cfg(test)]
+use vivarium_core::config::AgentConfig;
 use vivarium_core::config::{
     Config, ResourceSource, ResourceSources, MB, MIN_CPU_MAX_CORES, MIN_MEMORY_MAX_MB,
 };
-#[cfg(test)]
-use vivarium_core::config::AgentConfig;
 use vivarium_core::gate::{BuildCgroup, BuildGate, BuildUsage};
 use vivarium_core::history::{BinaryIdentity, CommandSignature, SampleOutcome};
 use vivarium_core::pressure::PressureController;
@@ -47,12 +47,12 @@ use admission::{
     admission_reserve, agent_reserve, agent_signatures, automatic_reserve, cap_is_enforceable,
     cpu_quota, estimate_from_store, job, manual_memory_max, prefer_cli, signature_string,
 };
-use exec::{
-    ExecPrepare, PreparedExec, exec_params_hash, exec_refusal_detail, parse, prepare_exec,
-    reservation_rpc,
-};
 #[cfg(test)]
 use exec::exec_identity_matches;
+use exec::{
+    exec_params_hash, exec_refusal_detail, parse, prepare_exec, reservation_rpc, ExecPrepare,
+    PreparedExec,
+};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const TERM_GRACE: Duration = Duration::from_secs(2);
@@ -352,8 +352,6 @@ pub(crate) fn timestamp() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
-
-
 #[derive(Deserialize)]
 struct ById {
     id: AgentId,
@@ -397,13 +395,11 @@ struct Hook {
     kind: String,
 }
 
-
 #[derive(Default, Deserialize)]
 struct Follow {
     #[serde(default)]
     after: i64,
 }
-
 
 impl<B: Backend> Engine<B> {
     fn new(backend: B, paths: Paths) -> Result<Self> {
@@ -718,7 +714,6 @@ impl<B: Backend> Engine<B> {
         Ok(Reply::Value(value))
     }
 
-
     fn get(&self, id: &AgentId) -> Result<Agent> {
         self.agents.get(id).cloned().context("agent not found")
     }
@@ -825,7 +820,6 @@ impl<B: Backend> Engine<B> {
         }
         Ok(())
     }
-
 
     fn run_prepared(
         &mut self,
@@ -975,7 +969,6 @@ impl<B: Backend> Engine<B> {
         self.submit_admission(agent, job, sample)?;
         Ok(self.view(&self.get(&id)?))
     }
-
 
     fn check_current_ownership(&self, record: &OwnershipRecord) -> Result<Agent> {
         let agent = self.get(&record.agent)?;
@@ -1175,9 +1168,7 @@ impl<B: Backend> Engine<B> {
         }
         Ok(())
     }
-
 }
-
 
 pub(crate) fn repository(cwd: &Path) -> Result<PathBuf> {
     let output = vivarium_sys::run_bounded(

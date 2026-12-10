@@ -757,7 +757,12 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    pub(crate) fn complete_work(&mut self, id: &AgentId, generation: u64, outcome: Outcome) -> Result<()> {
+    pub(crate) fn complete_work(
+        &mut self,
+        id: &AgentId,
+        generation: u64,
+        outcome: Outcome,
+    ) -> Result<()> {
         let Some(flight) = self.flights.get(id) else {
             return Ok(());
         };

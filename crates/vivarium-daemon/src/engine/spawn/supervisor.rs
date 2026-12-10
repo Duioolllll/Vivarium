@@ -36,7 +36,11 @@ pub(super) fn wait_started(slot_dir: &Path) -> (Option<u32>, Option<u64>) {
 /// /proc pid+ticks, boot id, self-reported cgroup == /proc truth,
 /// and the owner nonce in the process environment. Returns the
 /// verified cgroup path.
-pub(super) fn verify_supervisor(ready: &Ready, nonce: &str, boot_id: &str) -> Result<String, RpcError> {
+pub(super) fn verify_supervisor(
+    ready: &Ready,
+    nonce: &str,
+    boot_id: &str,
+) -> Result<String, RpcError> {
     if ready.boot_id != boot_id {
         return Err(RpcError::new(
             RpcErrorCode::Ownership.code(),
@@ -192,7 +196,9 @@ pub(super) fn read_started(slot_dir: &Path) -> Option<u32> {
     Some(started.pid)
 }
 
-pub(super) fn read_worker_status(worker: &SpawnWorker) -> Option<vivarium_sys::supervise::SupervisorStatus> {
+pub(super) fn read_worker_status(
+    worker: &SpawnWorker,
+) -> Option<vivarium_sys::supervise::SupervisorStatus> {
     let expected = vivarium_sys::supervise::ExpectedIdentity {
         generation: worker.generation as u64,
         boot_id: worker.boot_id.clone(),

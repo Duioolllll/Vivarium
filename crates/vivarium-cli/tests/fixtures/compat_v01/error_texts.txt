@@ -1,0 +1,2 @@
+placement_changed:inode: cgroup was replaced at {}	# v0.1 crates/vivarium-sys/src/cgroup.rs:164 (v0.2 adds the placement_changed:inode: prefix; recorded intended change in COMPATIBILITY.md)
+vivarium: non-interactive init requires --policy conservative, balanced, or performance	# v0.1 crates/vivarium-cli/src/init/mod.rs:61

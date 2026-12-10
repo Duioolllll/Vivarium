@@ -966,6 +966,11 @@ impl PlacementProber for LinuxBackend {
                 return Err(diag(&code));
             }
         }
+        // Adopt is observe-only (§2.1): prepare must never write
+        // limits onto an already-running adopted workload's domain.
+        if plan.kind == PlacementKind::Adopt {
+            return Err(diag("adopt_prepare_refused"));
+        }
         if plan.kind == PlacementKind::Nested {
             // Nested prepare (creating `<host>/vivarium/workload` inside
             // a harness cgroup) is a later daemon-wiring task; this
@@ -1052,9 +1057,13 @@ impl TerminalBackend for LinuxBackend {
     ) -> Result<TerminalSessionId, PlatformError> {
         // v0.1 terminal creation is inseparable from launch: the pane,
         // its scope and the GO file (cwd/argv) are created together by
-        // launch_agent_with_registration. `env` pairs beyond the
-        // inherited daemon environment/PATH handling of that path are
-        // not applied (v0.1 launch has no env parameter).
+        // launch_agent_with_registration, which has no env parameter.
+        // Refuse env outright instead of silently dropping it.
+        if !req.env.is_empty() {
+            return Err(unavailable(
+                "terminal session env is not supported by this backend",
+            ));
+        }
         let record = self.launch_agent_with_registration(
             &req.agent,
             &req.cwd,
@@ -1099,6 +1108,11 @@ impl LaunchBackend for LinuxBackend {
     fn spawn(&self, req: &SpawnRequest) -> Result<LaunchedWorkload, PlatformError> {
         match req.kind {
             LaunchKind::Terminal => {
+                if !req.env.is_empty() {
+                    return Err(unavailable(
+                        "terminal session env is not supported by this backend",
+                    ));
+                }
                 let record = self.launch_agent_with_registration(
                     &req.agent,
                     &req.cwd,
@@ -1115,6 +1129,11 @@ impl LaunchBackend for LinuxBackend {
                 })
             }
             LaunchKind::DaemonSpawn => {
+                if !req.owner_nonce_hex.is_empty() {
+                    return Err(unavailable(
+                        "daemon spawn does not accept an owner nonce",
+                    ));
+                }
                 if req.command.first().is_some_and(String::is_empty) || req.command.is_empty() {
                     return Err(other("empty workload command"));
                 }
@@ -1174,6 +1193,12 @@ impl LaunchBackend for LinuxBackend {
     }
 
     fn exec_in_place(&self, req: &SpawnRequest) -> Result<(), PlatformError> {
+        if req.kind != LaunchKind::InPlaceExec {
+            return Err(other(format!(
+                "exec_in_place requires InPlaceExec kind, got {:?}",
+                req.kind
+            )));
+        }
         if req.command.is_empty() {
             return Err(other("empty workload command"));
         }
@@ -1685,6 +1710,90 @@ mod contract_tests {
         assert_eq!(
             err.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
             vec!["nested_prepare_not_implemented"]
+        );
+    }
+
+    fn spawn_request(kind: LaunchKind) -> SpawnRequest {
+        SpawnRequest {
+            domain: DomainId("/".to_owned()),
+            agent: AgentId("vvtest-item7".to_owned()),
+            owner_nonce_hex: String::new(),
+            cwd: std::env::temp_dir(),
+            command: vec!["/bin/true".to_owned()],
+            env: Vec::new(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn exec_in_place_rejects_wrong_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let err = backend
+            .launch()
+            .exec_in_place(&spawn_request(LaunchKind::Terminal))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("InPlaceExec"),
+            "kind mismatch must be refused by kind, got: {err}"
+        );
+    }
+
+    #[test]
+    fn adopt_prepare_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let mut plan = nested_plan(false, false);
+        plan.kind = PlacementKind::Adopt;
+        plan.fingerprint = None;
+        let err = backend
+            .placement()
+            .prepare(&plan, &DomainLimits::default())
+            .unwrap_err();
+        assert_eq!(
+            err.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+            vec!["adopt_prepare_refused"]
+        );
+    }
+
+    #[cfg(feature = "fake-backend")]
+    #[test]
+    fn fake_env_and_kind_refusals() {
+        use crate::backend::fake::FakeBackend;
+        let fake = FakeBackend::new();
+        let mut req = spawn_request(LaunchKind::Terminal);
+        req.env = vec![("VVTEST_X".to_owned(), "1".to_owned())];
+        let err = fake.launch().spawn(&req).unwrap_err();
+        assert!(err.to_string().contains("env"), "spawn env must refuse: {err}");
+        let err = fake
+            .launch()
+            .exec_in_place(&spawn_request(LaunchKind::DaemonSpawn))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("InPlaceExec"),
+            "fake exec_in_place kind must refuse: {err}"
+        );
+        let session_err = fake
+            .terminal()
+            .create_session(&CreateTerminalRequest {
+                agent: AgentId("vvtest-item7".to_owned()),
+                owner_nonce_hex: "00".repeat(32),
+                cwd: std::env::temp_dir(),
+                command: vec!["true".to_owned()],
+                env: vec![("VVTEST_X".to_owned(), "1".to_owned())],
+            })
+            .unwrap_err();
+        assert!(
+            session_err.to_string().contains("env"),
+            "create_session env must refuse: {session_err}"
         );
     }
 

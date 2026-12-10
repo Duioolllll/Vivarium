@@ -598,6 +598,11 @@ impl PlacementProber for FakeBackend {
                 code: "hard_limit_not_accepted".to_owned(),
             }]);
         }
+        if plan.kind == PlacementKind::Adopt {
+            return Err(vec![Diagnostic {
+                code: "adopt_prepare_refused".to_owned(),
+            }]);
+        }
         let domain = plan
             .accounting_domain
             .clone()
@@ -630,6 +635,11 @@ impl TerminalBackend for FakeBackend {
         &self,
         req: &CreateTerminalRequest,
     ) -> Result<TerminalSessionId, PlatformError> {
+        if !req.env.is_empty() {
+            return Err(PlatformError::Unavailable(
+                "terminal session env is not supported by this backend".to_owned(),
+            ));
+        }
         let pid = {
             let mut state = self.lock();
             let pid = state.next_pid;
@@ -678,6 +688,16 @@ impl TerminalBackend for FakeBackend {
 
 impl LaunchBackend for FakeBackend {
     fn spawn(&self, req: &SpawnRequest) -> Result<LaunchedWorkload, PlatformError> {
+        if matches!(req.kind, LaunchKind::Terminal) && !req.env.is_empty() {
+            return Err(PlatformError::Unavailable(
+                "terminal session env is not supported by this backend".to_owned(),
+            ));
+        }
+        if matches!(req.kind, LaunchKind::DaemonSpawn) && !req.owner_nonce_hex.is_empty() {
+            return Err(PlatformError::Unavailable(
+                "daemon spawn does not accept an owner nonce".to_owned(),
+            ));
+        }
         match req.kind {
             LaunchKind::Terminal | LaunchKind::DaemonSpawn => {
                 let pid = {
@@ -708,6 +728,12 @@ impl LaunchBackend for FakeBackend {
     }
 
     fn exec_in_place(&self, req: &SpawnRequest) -> Result<(), PlatformError> {
+        if req.kind != LaunchKind::InPlaceExec {
+            return Err(PlatformError::Other(format!(
+                "exec_in_place requires InPlaceExec kind, got {:?}",
+                req.kind
+            )));
+        }
         // The fake cannot replace the test process image; it records
         // the intent deterministically instead of exec'ing.
         self.lock().exec_intents.push(req.clone());

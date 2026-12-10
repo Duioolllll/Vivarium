@@ -4,6 +4,8 @@
 pub mod docker;
 mod engine;
 mod integration;
+#[allow(dead_code)] // engine wiring lands with the launch path (W-4)
+mod providers;
 mod rpc;
 mod store;
 

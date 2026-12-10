@@ -1827,7 +1827,9 @@ fn agent_and_gate_decisions_and_retry_events_report_the_cgroup_bound() {
 }
 
 #[test]
-fn unreadable_cgroup_uses_host_bounds_for_headroom_and_admission() {
+fn domain_metrics_unavailable_refuses_admission_and_reports_reason() {
+    // D98 (authorized v0.1 expectation change): an unreadable
+    // required domain fails closed — no host-bounds fallback.
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);
     paths.prepare().unwrap();
@@ -1835,23 +1837,88 @@ fn unreadable_cgroup_uses_host_bounds_for_headroom_and_admission() {
     backend.0.lock().unwrap().cgroup_error = true;
     let mut engine = Engine::new(backend, paths).unwrap();
     let sample = engine.admission_memory();
+    assert!(sample.domain_metrics_unavailable());
     let decision = engine.admission.check_memory(&sample, None);
-    assert_eq!(decision.a_bound, MemoryBound::MemAvailable);
-    assert_eq!(decision.a_bytes, i128::from(7000 * MB));
-    assert_eq!(decision.total.bound, MemoryBound::MemTotal);
-    assert_eq!(decision.total.bytes, 8000 * MB);
-    assert_eq!(decision.h_bytes, (1200 * MB) as f64);
-    assert_eq!(decision.max_admittable_bytes, i128::from(6800 * MB));
-    assert!(decision.fits());
+    assert_eq!(decision.a_bound, MemoryBound::Unavailable);
+    assert!(!decision.fits(), "unavailable domain must refuse admission");
     assert!(engine.logged_cgroup_fallback);
-    engine.record_admission("admission", None, "admitted", &decision);
+    engine.record_admission("admission", None, "domain_metrics_unavailable", &decision);
     let events = engine.store.events(0).unwrap();
-    assert!(events[0]
+    let fallback = events[0]
         .1
         .admission_fallback_reason
-        .as_ref()
-        .unwrap()
-        .contains("memory.current"));
+        .as_deref()
+        .expect("fallback reason");
+    assert!(
+        fallback.starts_with("domain_metrics_unavailable"),
+        "{fallback}"
+    );
+    assert!(fallback.contains("memory.current"), "{fallback}");
+}
+
+#[test]
+fn domain_metrics_unavailable_queues_run_and_gate_until_measurement_recovers() {
+    // ADDENDUM 5 regression: cgroup_error -> run queues with reason
+    // domain_metrics_unavailable and gate.acquire waits (neither
+    // spawns); after the error clears both proceed exactly once;
+    // a running agent survives a later measurement failure.
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().cgroup_error = true;
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut agent = row(dir.path());
+    agent.state = AgentState::Queued;
+    agent.ownership = None;
+    engine.put(agent.clone(), None).unwrap();
+    engine.enqueue(&agent).unwrap();
+    engine.await_work();
+    let queued = engine.get(&agent.id).unwrap();
+    assert_eq!(
+        queued.state,
+        AgentState::Queued,
+        "run must queue while metrics unavailable"
+    );
+    assert_eq!(
+        queued.reason.as_deref(),
+        Some("domain_metrics_unavailable"),
+        "{queued:?}"
+    );
+    assert_eq!(backend.0.lock().unwrap().started, 0, "nothing may spawn");
+    assert_eq!(
+        call(
+            &mut engine,
+            1,
+            "gate.acquire",
+            json!({"class":"build","argv":["cargo","build"],"cwd":dir.path()})
+        )["status"],
+        "waiting",
+        "gate must wait while metrics unavailable"
+    );
+
+    // Measurement recovers: tick retries proceed exactly once.
+    backend.0.lock().unwrap().cgroup_error = false;
+    engine.tick().unwrap();
+    engine.await_work();
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
+    assert_eq!(backend.0.lock().unwrap().started, 1, "exactly one launch");
+    assert_eq!(
+        call(&mut engine, 1, "gate.poll", json!({}))["status"],
+        "granted",
+        "gate proceeds once measurement recovers"
+    );
+    engine.disconnect(1);
+
+    // A later measurement failure never stops running work.
+    backend.0.lock().unwrap().cgroup_error = true;
+    engine.tick().unwrap();
+    assert_eq!(
+        engine.get(&agent.id).unwrap().state,
+        AgentState::Running,
+        "running workloads survive measurement failure"
+    );
 }
 
 #[test]

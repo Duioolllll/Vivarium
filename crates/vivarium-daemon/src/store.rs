@@ -232,15 +232,15 @@ pub(crate) struct ReservationRecord {
     pub diagnostic: Option<String>,
 }
 
+/// Delivered DaemonSpawn exit: (exit_code, signal, raw_status).
+pub(crate) type SpawnExit = (Option<i32>, Option<i32>, i32);
+
 /// Persisted v0.2 ownership fields for one agent (migration 8, ARCH §3).
 /// `placement`/`launch` are the frozen core enum names
 /// (`Placement::Standalone`, `Launch::Terminal`); `leg` is
 /// `OwnershipLeg::Terminal`'s name. Identity fields (`owner_nonce`,
 /// `boot_id`, `cgroup_inode`, `host_cgroup`) are NULL for rows migrated
 /// from v0.1, which keep using the v0.1 triple-match rule exactly.
-/// Delivered DaemonSpawn exit: (exit_code, signal, raw_status).
-pub(crate) type SpawnExit = (Option<i32>, Option<i32>, i32);
-
 #[allow(dead_code)] // read by recovery/tests; written at register_launch
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OwnershipFields {
@@ -926,7 +926,11 @@ impl Store {
             "SELECT agent, generation, placement, launch, leg, owner_nonce,
                     boot_id, cgroup_inode, host_cgroup, root_pid,
                     root_start_ticks, cgroup
-             FROM agent_ownership WHERE leg = 'in_place' ORDER BY agent",
+             FROM agent_ownership o WHERE leg = 'in_place'
+               AND NOT EXISTS (SELECT 1 FROM reservations r
+                               WHERE r.id = 'exec-' || o.agent
+                                 AND r.state IN ('released', 'failed', 'expired', 'rejected'))
+             ORDER BY agent",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(OwnershipFields {
@@ -1020,7 +1024,11 @@ impl Store {
             "SELECT agent, generation, placement, launch, leg, owner_nonce,
                     boot_id, cgroup_inode, host_cgroup, root_pid,
                     root_start_ticks, cgroup
-             FROM agent_ownership WHERE leg = 'supervised' ORDER BY agent",
+             FROM agent_ownership o WHERE leg = 'supervised'
+               AND NOT EXISTS (SELECT 1 FROM reservations r
+                               WHERE r.id = 'spawn-' || o.agent
+                                 AND r.state IN ('released', 'failed', 'expired', 'rejected'))
+             ORDER BY agent",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(OwnershipFields {
@@ -2571,6 +2579,41 @@ impl Store {
         Ok(())
     }
 
+    /// Prune terminal exec/spawn records past the retention bound
+    /// (the same 24 h rule as idempotency keys, E2-R1/B4): a
+    /// `spawn_exits` row is deleted only once its reservation is
+    /// terminal AND past retention, together with its ownership and
+    /// reservation rows. History (the `history` table) keeps the
+    /// outcome. Returns the number of reservation rows removed.
+    pub fn prune_terminal_exec_data(&self, now: i64) -> Result<usize, ReservationError> {
+        let cutoff = now.saturating_sub(IDEMPOTENCY_RETENTION_S);
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM spawn_exits WHERE worker_id IN (
+                 SELECT id FROM reservations
+                 WHERE state IN ('released', 'failed', 'expired', 'rejected')
+                   AND updated_at < ?1)",
+            [cutoff],
+        )?;
+        tx.execute(
+            "DELETE FROM agent_ownership WHERE agent IN (
+                 SELECT substr(id, 6) FROM reservations
+                 WHERE (id LIKE 'exec-%' OR id LIKE 'spawn-%')
+                   AND state IN ('released', 'failed', 'expired', 'rejected')
+                   AND updated_at < ?1)",
+            [cutoff],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM reservations
+             WHERE (id LIKE 'exec-%' OR id LIKE 'spawn-%')
+               AND state IN ('released', 'failed', 'expired', 'rejected')
+               AND updated_at < ?1",
+            [cutoff],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
     /// Delete idempotency keys older than the 24 h retention. Returns the
     /// number of rows removed.
     #[allow(dead_code)]
@@ -3842,6 +3885,91 @@ mod tests {
             store.spawn_exit("spawn-b2c3d4").unwrap(),
             Some((Some(7), None, 7 << 8))
         );
+    }
+
+    #[test]
+    fn terminal_exec_data_pruned_only_past_retention() {
+        // E2-R1/B4: spawn_exits + terminal exec/spawn reservation and
+        // ownership rows are pruned only once terminal AND past the
+        // 24 h retention; fresh terminals and live rows survive.
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let now = 2_000_000_000i64;
+        let old = now - IDEMPOTENCY_RETENTION_S - 10;
+        let make_terminal =
+            |store: &mut Store, id: &str, agent: &str, updated: i64, spawn: bool| {
+                let mut record = new_reservation(id, 100);
+                record.reserved_bytes = 100;
+                store.create_reservation(record, updated).unwrap();
+                store
+                    .0
+                    .execute(
+                        "UPDATE reservations SET state = 'released', updated_at = ?2 WHERE id = ?1",
+                        params![id, updated],
+                    )
+                    .unwrap();
+                if spawn {
+                    store
+                        .record_supervised_ownership(
+                            &AgentId(agent.into()),
+                            1,
+                            "nonce",
+                            "boot",
+                            42,
+                            7,
+                            "/user.slice/x.scope",
+                            None,
+                        )
+                        .unwrap();
+                    store.record_spawn_exit(id, Some(3), None, 3 << 8).unwrap();
+                } else {
+                    store
+                        .record_in_place_ownership(
+                            &AgentId(agent.into()),
+                            1,
+                            "nonce",
+                            "boot",
+                            42,
+                            7,
+                            "/user.slice/x.scope",
+                        )
+                        .unwrap();
+                }
+            };
+        make_terminal(&mut store, "exec-old1", "old1", old, false);
+        make_terminal(&mut store, "spawn-old2", "old2", old, true);
+        make_terminal(&mut store, "exec-fresh", "fresh", now, false);
+        // Live (non-terminal) old reservation must survive.
+        let mut live = new_reservation("exec-live", 100);
+        live.reserved_bytes = 100;
+        store.create_reservation(live, old).unwrap();
+
+        let removed = store.prune_terminal_exec_data(now).unwrap();
+        assert_eq!(removed, 2, "old terminal exec+spawn reservations pruned");
+        assert!(store.reservation("exec-old1").unwrap().is_none());
+        assert!(store.reservation("spawn-old2").unwrap().is_none());
+        assert!(
+            store.spawn_exit("spawn-old2").unwrap().is_none(),
+            "spawn exit pruned with its reservation"
+        );
+        assert!(
+            store.reservation("exec-fresh").unwrap().is_some(),
+            "fresh terminal kept"
+        );
+        assert!(
+            store.reservation("exec-live").unwrap().is_some(),
+            "live kept"
+        );
+        assert!(store
+            .ownership_fields(&AgentId("old1".into()))
+            .unwrap()
+            .is_none());
+        assert!(store
+            .ownership_fields(&AgentId("fresh".into()))
+            .unwrap()
+            .is_some());
+        // Idempotent: a second prune removes nothing more.
+        assert_eq!(store.prune_terminal_exec_data(now).unwrap(), 0);
     }
 
     #[test]

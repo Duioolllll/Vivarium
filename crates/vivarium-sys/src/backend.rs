@@ -1332,8 +1332,8 @@ mod contract_tests {
         // refuses domains whose path has no slice component, so parent on
         // the slice's real ControlGroup (systemd inserts the dash-prefix
         // parent slices, so `<manager>/<leaf>` alone is not the cgroup path).
-        let slice_group = slice_control_group(&slice)
-            .expect("test slice ControlGroup (systemd --user required)");
+        let slice_group =
+            slice_control_group(&slice).expect("test slice ControlGroup (systemd --user required)");
         let parent = DomainId(slice_group);
         let id = backend
             .resources()

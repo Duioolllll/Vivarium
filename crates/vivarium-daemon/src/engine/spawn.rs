@@ -851,19 +851,21 @@ impl<B: super::Backend> Engine<B> {
         // fds died with the old daemon: fail them terminally so
         // status answers instead of hanging forever.
         let now = chrono::Utc::now().timestamp();
-        if let Ok(rows) = self
+        // E2-R1: prune terminal spawn/exec data past retention.
+        self.store.prune_terminal_exec_data(now)?;
+        // E2-R2: DB errors propagate — recovery fails visibly
+        // instead of silently dropping queued spawns.
+        let rows = self
             .store
-            .reservations_in_states(&[vivarium_core::runtime_model::ReservationState::Queued])
-        {
-            for record in rows {
-                if record.id.starts_with("spawn-") {
-                    let _ = self.store.fail_reservation(
-                        &record.id,
-                        Some(record.generation),
-                        now,
-                        Some("daemon restarted before spawn admission".into()),
-                    );
-                }
+            .reservations_in_states(&[vivarium_core::runtime_model::ReservationState::Queued])?;
+        for record in rows {
+            if record.id.starts_with("spawn-") {
+                self.store.fail_reservation(
+                    &record.id,
+                    Some(record.generation),
+                    now,
+                    Some("daemon restarted before spawn admission".into()),
+                )?;
             }
         }
         Ok(())
@@ -883,12 +885,14 @@ impl<B: super::Backend> Engine<B> {
                 if let Some(worker) = self.spawns.remove(&worker_id) {
                     self.admission.cancel(&worker.agent);
                     let now = chrono::Utc::now().timestamp();
-                    let _ = self.store.fail_reservation(
+                    if let Err(err) = self.store.fail_reservation(
                         &worker_id,
                         Some(worker.generation),
                         now,
                         Some("client disconnected while queued".into()),
-                    );
+                    ) {
+                        eprintln!("vivarium: cannot fail queued spawn {worker_id}: {err}");
+                    }
                 }
                 return;
             }

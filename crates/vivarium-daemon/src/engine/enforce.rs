@@ -642,8 +642,27 @@ impl<B: Backend> Engine<B> {
     }
 
     fn admission_sample(&mut self, host: HostMemory, memory_psi: Metric<Psi>) -> AdmissionSample {
-        let mut sample =
-            AdmissionSample::from_cgroup(host, self.backend.platform().admission_cgroup_limits());
+        // F5/D98 fail-closed: an unreadable required domain (slice or
+        // finite ancestor limits/usage) makes the sample
+        // domain_metrics_unavailable — no host-bounds fallback, no new
+        // admission on any path until measurement recovers.
+        let limits = self.backend.platform().admission_cgroup_limits();
+        let mut sample = match limits {
+            Ok(limits) => AdmissionSample::from_cgroup(host, Ok(limits)),
+            Err(error) => {
+                let unknown = vivarium_core::admission::AdmissionDomainSnapshot {
+                    domain: "/".to_owned(),
+                    control: vivarium_core::admission::MemoryControl::Max,
+                    limit_bytes: None,
+                    current_bytes: Metric::Unavailable,
+                    a_bytes: Metric::Unavailable,
+                };
+                let mut sample = AdmissionSample::from_domains(host, Ok(vec![unknown]));
+                sample.cgroup_fallback_reason =
+                    Some(format!("domain_metrics_unavailable: {error}"));
+                sample
+            }
+        };
         if let Some(reason) = sample
             .cgroup_fallback_reason
             .as_deref()
@@ -651,7 +670,7 @@ impl<B: Backend> Engine<B> {
         {
             let _ = writeln!(
                 std::io::stderr(),
-                "vivarium: using host memory bounds for admission: {reason}"
+                "vivarium: admission domain metrics unavailable; refusing new admissions: {reason}"
             );
             self.logged_cgroup_fallback = true;
         }

@@ -571,6 +571,13 @@ impl<B: Backend> Engine<B> {
         if !waiting.is_empty() {
             let sample = self.admission_memory();
             let memory = self.admission.check_memory(&sample, None);
+            // F11/D98: never apply the capacity policy on an
+            // unavailable sample (budget 0 would reject/flap every
+            // waiter on a transient read failure). Re-evaluated
+            // automatically once measurement recovers.
+            if memory.a_bound == vivarium_core::admission::MemoryBound::Unavailable {
+                return;
+            }
             let policy = self.admission.on_capacity_lost();
             for record in &waiting {
                 let diagnostic = format!(

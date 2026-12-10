@@ -1631,6 +1631,9 @@ impl<B: Backend> Engine<B> {
     ) -> Result<bool> {
         let display = if reason == Reason::ReservationExceedsCapacity {
             format!("{} ({})", reason.as_str(), memory.capacity_diagnostic())
+        } else if memory.a_bound == vivarium_core::admission::MemoryBound::Unavailable {
+            // D98: the queue reason names the fail-closed cause.
+            "domain_metrics_unavailable".to_owned()
         } else {
             reason.as_str().into()
         };

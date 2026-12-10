@@ -25,14 +25,14 @@ L3는 provider 속성이 아니라 (provider × 하네스) 조합의 속성이�
 
 | Provider | 이 호스트 | 최신 (확인일) | 조사상 가능 | 검증된 수준 | Release Gate |
 |---|---|---|---|---|---|
-| OpenAI Codex CLI | 0.172.0 Linux (LOCAL) | 0.175.0 (2026-12-09) | L2 | v0.1 README에서 지원 표시 (Terminal + notify 훅). v0.2 기준으로 재검증 필요 | **필수** |
-| Anthropic Claude Code | 2.1.339 Linux ELF (LOCAL) | 2.1.340 (2026-12-08) | L2 | 미검증 | **필수** |
-| Google Gemini CLI | **Linux 설치 없음.** Windows npm shim 0.45.2만 보임 (`--version` 6.3 s) | 0.73.0 (2026-12-08) | L2 (Linux 설치 후) | 미검증 · Linux 설치 전 BLOCKED (D75로 설치 승인) | **필수** |
-| OpenCode | v2.3.2 Linux (LOCAL) | v2.5.0 (2026-12-09) | L2 | v0.1 README에서 지원 표시 (Terminal). v0.2 기준으로 재검증 필요 | **필수** |
-| GitHub Copilot CLI (`@github/copilot`) | Windows shim 1.0.61만 | 1.0.123 (2026-12-08) | L2 | 미검증 · Linux 설치 필요 (D75 승인) | 최선 |
-| Aider | 없음 | 0.86.2 (2026-02-12) | L1 + 부분 L2 (구조화 출력·세션 ID 없음, upstream 미지원) | 미검증 | 최선 |
-| Cursor CLI (`cursor-agent`) | 없음 | 설치 스크립트 2026.12.04 | L2 (문서상, `--help` 미확인) | 미검증 | 최선 |
-| Qwen Code | 없음 | 0.29.7 (2026-12-08) | L2 | 미검증 | 최선 |
+| OpenAI Codex CLI | 0.172.0 Linux (LOCAL) | 0.175.0 (2026-12-09) | L2 | **L1 검증**(0.172.0) · **L2 검증**(headless·파싱·세션 ID·resume 연속성·취소·종료 코드). 2026-12-11, §7 | **필수** |
+| Anthropic Claude Code | 2.1.339 Linux ELF (LOCAL) | 2.1.340 (2026-12-08) | L2 | **L1 검증**(2.1.339) · **L2 검증**. 2026-12-11, §7 | **필수** |
+| Google Gemini CLI | **Linux 설치 없음.** Windows npm shim 0.45.2만 보임 (`--version` 6.3 s) | 0.73.0 (2026-12-08) | L2 (Linux 설치 후) | L1 부분(0.73.0 Linux 설치, 대기 화면 기준 검증) · L2 BLOCKED(미인증). 2026-12-11, §7 | **필수** |
+| OpenCode | v2.3.2 Linux (LOCAL) | v2.5.0 (2026-12-09) | L2 | L1 부분(v2.3.2, 대기 TUI 기준 검증) · L2 부분(미인증, 턴 BLOCKED). 2026-12-11, §7 | **필수** |
+| GitHub Copilot CLI (`@github/copilot`) | Windows shim 1.0.61만 | 1.0.123 (2026-12-08) | L2 | **L1 검증**(1.0.124 Linux) · **L2 검증**. 대기 상태 메모리 약 732 MiB로 768 MiB 상한에 가까움. 2026-12-11, §7 | 최선 |
+| Aider | 없음 | 0.86.2 (2026-02-12) | L1 + 부분 L2 (구조화 출력·세션 ID 없음, upstream 미지원) | L1 부분(0.86.2, 대기 화면 기준) · L2 BLOCKED(API 키 없음). 2026-12-11, §7 | 최선 |
+| Cursor CLI (`cursor-agent`) | 없음 | 설치 스크립트 2026.12.04 | L2 (문서상, `--help` 미확인) | L1 부분(2026.12.04, 대기 화면 기준) · L2 BLOCKED(미인증). 2026-12-11, §7 | 최선 |
+| Qwen Code | 없음 | 0.29.7 (2026-12-08) | L2 | L1 부분(0.29.7, 대기 화면 기준) · L2 BLOCKED(미인증). 2026-12-11, §7 | 최선 |
 | 사용자 정의 CLI | — | — | L1 | 미검증 | **필수** (L1) |
 | `gh copilot` 확장 (구) | 없음 | 2025-10-25 퇴역 (DOCS) | 대상 아님 | — | — |
 
@@ -93,3 +93,29 @@ provider마다 지원 수준별 테스트를 돌리고 이 문서의 "검증된 
 
 - Gemini CLI와 Copilot CLI는 **Linux용 설치가 필요하다.** 지금은 Windows shim뿐이라 L1부터 BLOCKED. 설치(npm, 사용자 범위)는 사용자 승인 뒤 한다.
 - Aider, Cursor, Qwen은 설치되어 있지 않다. 선택 범위이므로 설치 여부는 사용자 결정.
+
+## 7. 검증 결과 (2026-12-11)
+
+실제 CLI로 확인한 결과다. 근거는 [EVIDENCE.md](EVIDENCE.md)의 P2-clicompat, P2-clicompat-l1 행에 있다. `--version`·`--help`만으로는 검증으로 치지 않는다.
+
+**L1** (`feat/v0.2` 트리 `d92d72e`의 실제 빌드, 사설 daemon, transient vvtest slice). 각 CLI를 terminal 모드로 대기 상태까지 띄우고 다음을 확인했다. AI 호출은 0회.
+- 프로세스 트리가 전부 agent scope 안에 있다.
+- `--memory-max 768 --cpu-max 1`이 workload cgroup의 `memory.max`·`cpu.max`에 적용된다.
+- daemon을 재시작해도 같은 id·같은 트리로 추적되고, admission 표본이 두 번 계산되지 않는다(870.40 MiB 그대로).
+- `stop` 뒤 남은 프로세스가 0이다.
+미인증 CLI는 대기·로그인 화면까지만 확인했으므로 "부분"으로 적는다. 턴 중에 생기는 하위 프로세스(도구·MCP)는 확인하지 않았다(AI 호출 0회 원칙).
+
+| Provider | 버전 | 인증 | 트리 scope 안 | scope 밖 helper | 상한 적용 | stop 후 잔여 0 | 재시작 복구 | L1 판정 | L2 판정 |
+|---|---|---|---|---|---|---|---|---|---|
+| codex | 0.172.0 | 됨 | 예 | 없음 | 예 | 예 | 예 | 검증 | 검증 |
+| claude | 2.1.339 | 됨 | 예 | 없음 | 예 | 예 | 예 | 검증 | 검증 |
+| copilot | 1.0.124 | 됨 | 예 | 없음 | 예 (대기 약 732 MiB) | 예 | 예 | 검증 | 검증 |
+| opencode | 2.3.2 | 안 됨 | 예 (재시작 뒤 `opencode-pty`·셸 포함) | 없음 | 예 | 예 | 예 | 부분 | 부분 |
+| gemini | 0.73.0 | 안 됨 | 예 | 없음 | 예 | 예 | 예 | 부분 | BLOCKED |
+| qwen | 0.29.7 | 안 됨 | 예 (대기 중 `npm install` 하위 프로세스도 scope 안) | 없음 | 예 | 예 | 예 | 부분 | BLOCKED |
+| cursor-agent | 2026.12.04 | 안 됨 | 예 | 없음 | 예 | 예 | 예 | 부분 | BLOCKED |
+| aider | 0.86.2 | 키 없음 | 예 | 없음 | 예 | 예 | 예 | 부분 | BLOCKED |
+
+관찰 사항(결함으로 판정하지 않음):
+- `--memory-max`는 `memory.max`만 정하고 `memory.high`는 `max`로 남는다.
+- copilot·opencode·qwen은 대기 상태에서도 메모리를 많이 쓴다(약 500–730 MiB). `memory_reserve_mb`를 정할 때 참고한다.

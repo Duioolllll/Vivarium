@@ -1131,7 +1131,21 @@ fn sqlite_columns(fixture: &[String]) -> BTreeMap<String, BTreeMap<String, Strin
 #[test]
 fn sqlite_v6_schema_still_in_store_source() {
     let fixture = fixture_items("sqlite_v6.txt");
-    let store = repo_file("crates/vivarium-daemon/src/store.rs");
+    let mut store = repo_file("crates/vivarium-daemon/src/store.rs");
+    for rel in [
+        "schema",
+        "reservations",
+        "ownership",
+        "restarts",
+        "samples",
+        "agents",
+        "builds",
+        "restores",
+    ] {
+        store.push_str(&repo_file(&format!(
+            "crates/vivarium-daemon/src/store/{rel}.rs"
+        )));
+    }
     for (table, columns) in sqlite_columns(&fixture) {
         assert!(
             store.contains(&format!("CREATE TABLE IF NOT EXISTS {table}"))

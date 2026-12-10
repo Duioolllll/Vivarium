@@ -13,9 +13,7 @@ use vivarium_core::{AgentId, CgroupUsage, Metric, OwnershipRecord, PlatformError
 
 use crate::ownership::{self, refused, Scope, Slot};
 use crate::procfs::{self, Process};
-use crate::{
-    cgroup, checked, other, private_dir, random_hex, tmux, unavailable,
-};
+use crate::{cgroup, checked, other, private_dir, random_hex, tmux, unavailable};
 
 use super::{LinuxBackend, Members};
 
@@ -25,7 +23,10 @@ impl LinuxBackend {
         self.agent_exited_locked(record)
     }
 
-    pub(super) fn agent_exited_locked(&self, record: &OwnershipRecord) -> Result<bool, PlatformError> {
+    pub(super) fn agent_exited_locked(
+        &self,
+        record: &OwnershipRecord,
+    ) -> Result<bool, PlatformError> {
         let dir = self.slot_dir(&record.agent)?;
         if matches!(fs::symlink_metadata(&dir), Err(err) if err.kind() == io::ErrorKind::NotFound) {
             return self.exited_without_slot(&dir, record);
@@ -334,7 +335,11 @@ pub(super) fn settle(dir: &Path, slot: &Slot, duration: Duration) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn signal_children(members: &Members, pane: u32, signal: i32) -> Result<(), PlatformError> {
+pub(super) fn signal_children(
+    members: &Members,
+    pane: u32,
+    signal: i32,
+) -> Result<(), PlatformError> {
     for member in members
         .values()
         .rev()

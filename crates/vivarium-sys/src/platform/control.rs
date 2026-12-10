@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use vivarium_core::admission::CgroupMemoryLimit;
 use vivarium_core::{
-    AgentId, CgroupUsage, HostMemory, Limits, MemoryEvents, Metric, OwnershipRecord,
-    PlatformError, PressureControls, Psi, PsiResource,
+    AgentId, CgroupUsage, HostMemory, Limits, MemoryEvents, Metric, OwnershipRecord, PlatformError,
+    PressureControls, Psi, PsiResource,
 };
 
 use crate::ownership::{self, refused};
@@ -17,8 +17,8 @@ use crate::procfs;
 use crate::{cgroup, other, tmux, unavailable};
 
 use super::{
-    LinuxBackend, build_branch, kill_tasks, load_owned, observe, process_usage, recheck,
-    settle, signal_children, thaw_for_stop, wait_runtime,
+    build_branch, kill_tasks, load_owned, observe, process_usage, recheck, settle, signal_children,
+    thaw_for_stop, wait_runtime, LinuxBackend,
 };
 
 impl LinuxBackend {

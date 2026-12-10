@@ -1399,8 +1399,14 @@ mod unit_tests {
         assert!(validate_session_id("abc-123_X.y").is_ok());
         assert!(validate_session_id("x").is_ok());
         assert!(validate_session_id("").is_err());
-        assert!(validate_session_id(".hidden").is_ok(), "providers rules allow a leading dot");
-        assert!(validate_session_id("..").is_ok(), "providers rules allow .. (mock store suffixes .json)");
+        assert!(
+            validate_session_id(".hidden").is_ok(),
+            "providers rules allow a leading dot"
+        );
+        assert!(
+            validate_session_id("..").is_ok(),
+            "providers rules allow .. (mock store suffixes .json)"
+        );
         assert!(validate_session_id("../evil").is_err());
         assert!(validate_session_id("a/b").is_err());
         assert!(validate_session_id("a b").is_err());

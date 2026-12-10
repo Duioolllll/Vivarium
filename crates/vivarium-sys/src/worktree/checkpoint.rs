@@ -14,8 +14,8 @@ use vivarium_core::{AgentId, PlatformError};
 use crate::{checked_input, io_error, other, GIT_WORKTREE_TIMEOUT};
 
 use super::{
-    IndexLock, Managed, Scratch, checked_worktree, git, git_text, index_git, listed_untracked,
-    nul_fields, text,
+    checked_worktree, git, git_text, index_git, listed_untracked, nul_fields, text, IndexLock,
+    Managed, Scratch,
 };
 
 /// The daemon reserves a number and records the expected object before Git
@@ -53,7 +53,10 @@ pub fn reconcile_checkpoints(
     reconcile(&refs)
 }
 
-pub(super) fn checkpoint_refs(path: &Path, agent: &AgentId) -> Result<BTreeMap<u64, String>, PlatformError> {
+pub(super) fn checkpoint_refs(
+    path: &Path,
+    agent: &AgentId,
+) -> Result<BTreeMap<u64, String>, PlatformError> {
     let prefix = ref_prefix(agent);
     let output = text(git(path).args([
         "for-each-ref",

@@ -73,7 +73,10 @@ pub(super) fn checked_worktree(cmd: &mut Command) -> Result<Output, PlatformErro
     checked(cmd, GIT_WORKTREE_TIMEOUT)
 }
 
-pub(super) fn listed_untracked(root: &Path, paths: &[String]) -> Result<Vec<PathBuf>, PlatformError> {
+pub(super) fn listed_untracked(
+    root: &Path,
+    paths: &[String],
+) -> Result<Vec<PathBuf>, PlatformError> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -150,7 +153,11 @@ pub(super) fn ensure_dirs(root: &Path, relative: &Path) -> Result<PathBuf, Platf
     Ok(current)
 }
 
-pub(super) fn copy_file(root: &Path, worktree: &Path, relative: &Path) -> Result<(), PlatformError> {
+pub(super) fn copy_file(
+    root: &Path,
+    worktree: &Path,
+    relative: &Path,
+) -> Result<(), PlatformError> {
     let src = root.join(relative);
     let dst = worktree.join(relative);
     let parent = relative
@@ -179,7 +186,11 @@ pub(super) fn copy_file(root: &Path, worktree: &Path, relative: &Path) -> Result
     Ok(())
 }
 
-pub(super) fn copy_missing_file(src: &Path, dst: &Path, worktree: &Path) -> Result<(), PlatformError> {
+pub(super) fn copy_missing_file(
+    src: &Path,
+    dst: &Path,
+    worktree: &Path,
+) -> Result<(), PlatformError> {
     let metadata = fs::symlink_metadata(src).map_err(|e| io_error(src, e))?;
     if metadata.file_type().is_symlink() {
         let target = fs::read_link(src).map_err(|e| io_error(src, e))?;

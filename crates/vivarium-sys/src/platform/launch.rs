@@ -11,15 +11,15 @@ use std::time::{Duration, Instant};
 
 use vivarium_core::{AgentId, Limits, OwnershipRecord, PlatformError};
 
-use crate::ownership::{self, Scope, Slot, refused};
+use crate::ownership::{self, refused, Scope, Slot};
 use crate::procfs;
 use crate::{
-    cgroup, io_error, lock, other, private_dir, random_hex, tmux, unavailable,
-    validate_id, write_json,
+    cgroup, io_error, lock, other, private_dir, random_hex, tmux, unavailable, validate_id,
+    write_json,
 };
 
 use super::{
-    LinuxBackend, Members, build_branch, load_owned, mint_generation, scope_of, wait_runtime,
+    build_branch, load_owned, mint_generation, scope_of, wait_runtime, LinuxBackend, Members,
 };
 
 impl LinuxBackend {
@@ -173,6 +173,9 @@ impl LinuxBackend {
     }
 
     pub(super) fn clear_unstarted(&self, dir: &Path, slot: &Slot) {
+        // B8: a generation handoff written by a failed/cancelled
+        // registration must never be adopted by a later launch.
+        let _ = fs::remove_file(dir.join(crate::supervise::GENERATION_HANDOFF));
         // A GO write can fail after the atomic rename. Only clean up a closed
         // gate or a pane that explicitly reported failure before spawn.
         if !ownership::never_started(dir).unwrap_or(false) {
@@ -193,12 +196,21 @@ impl LinuxBackend {
         // Retain the matching receipt so SQLite can release its reservation
         // once the pane and its processes are gone, including after a restart.
     }
-    pub(super) fn prepare(&self, agent: &AgentId, dir: &Path, limits: &Limits) -> Result<Slot, PlatformError> {
+    pub(super) fn prepare(
+        &self,
+        agent: &AgentId,
+        dir: &Path,
+        limits: &Limits,
+    ) -> Result<Slot, PlatformError> {
         let previous = self.load_slot(dir, agent)?;
         self.prepare_slot(agent, dir, previous, limits)
     }
 
-    pub(super) fn load_slot(&self, dir: &Path, agent: &AgentId) -> Result<Option<Slot>, PlatformError> {
+    pub(super) fn load_slot(
+        &self,
+        dir: &Path,
+        agent: &AgentId,
+    ) -> Result<Option<Slot>, PlatformError> {
         match fs::symlink_metadata(dir) {
             Ok(_) => {
                 private_dir(dir, false)?;
@@ -466,5 +478,50 @@ impl LinuxBackend {
             .ok_or_else(|| unavailable("delegated agent cgroup"))?;
         let group = cgroup::Dir::open(&scope.group, scope.inode)?;
         operation(&group.path())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_unstarted_removes_stale_generation_handoff() {
+        // B8 regression: a handoff left by a failed/cancelled
+        // registration must not survive clear_unstarted for the
+        // next launch to adopt.
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::new(dir.path().join("state")).unwrap();
+        let slot_dir = dir.path().join("slot");
+        fs::create_dir_all(&slot_dir).unwrap();
+        fs::write(slot_dir.join(crate::supervise::GENERATION_HANDOFF), "99").unwrap();
+        let slot = Slot {
+            record: OwnershipRecord {
+                agent: AgentId("a3f2".into()),
+                owner_token: "tok".into(),
+                tmux_socket: slot_dir.join("sock").to_string_lossy().into_owned(),
+                tmux_session: "$0".into(),
+                root_pid: 999_999,
+                root_start_ticks: 1,
+                cgroup: String::new(),
+                worktree: dir.path().to_owned(),
+            },
+            boot_id: "boot".into(),
+            pane_id: "%0".into(),
+            server_pid: 999_999,
+            server_ticks: 1,
+            scope: None,
+            generation: 3,
+            cgroup_inode: None,
+            host_cgroup: None,
+            placement: "standalone".into(),
+            launch: "terminal".into(),
+            leg: String::new(),
+        };
+        backend.clear_unstarted(&slot_dir, &slot);
+        assert!(
+            !slot_dir.join(crate::supervise::GENERATION_HANDOFF).exists(),
+            "stale generation handoff must be cleared"
+        );
     }
 }

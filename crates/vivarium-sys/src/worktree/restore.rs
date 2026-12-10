@@ -13,9 +13,9 @@ use vivarium_core::{AgentId, PlatformError};
 use crate::{checked_input, io_error, other, run_bounded, GIT_WORKTREE_TIMEOUT};
 
 use super::{
-    Checkpoint, CheckpointRegistration, IndexLock, Managed, Scratch, Unregistered, checkpoint_refs,
-    checked_worktree, git, git_text, hold_checkpoint_lock, index_git, nul_fields,
-    publish_checkpoint, ref_prefix, require_checkout_index, save, sync_path, text,
+    checked_worktree, checkpoint_refs, git, git_text, hold_checkpoint_lock, index_git, nul_fields,
+    publish_checkpoint, ref_prefix, require_checkout_index, save, sync_path, text, Checkpoint,
+    CheckpointRegistration, IndexLock, Managed, Scratch, Unregistered,
 };
 
 /// Restore a checkpoint in the agent worktree. Returns the number of the
@@ -438,7 +438,11 @@ pub(super) enum CheckoutKind {
     Blocked,
 }
 
-pub(super) fn checkout_kind(path: &Path, file: &Path, group: &Path) -> Result<CheckoutKind, PlatformError> {
+pub(super) fn checkout_kind(
+    path: &Path,
+    file: &Path,
+    group: &Path,
+) -> Result<CheckoutKind, PlatformError> {
     let mut components = file
         .ancestors()
         .filter(|p| !p.as_os_str().is_empty())

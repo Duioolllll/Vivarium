@@ -20,8 +20,8 @@ mod launch;
 mod runtime;
 
 use runtime::{
-    build_branch, kill_tasks, load_owned, mint_generation, observe,
-    process_usage, recheck, scope_of, settle, signal_children, thaw_for_stop, wait_runtime,
+    build_branch, kill_tasks, load_owned, mint_generation, observe, process_usage, recheck,
+    scope_of, settle, signal_children, thaw_for_stop, wait_runtime,
 };
 
 /// Linux host integration. The runtime directory is kept across daemon restarts.
@@ -223,8 +223,6 @@ impl LinuxBackend {
         ownership::verify_terminal_leg(&dir, &slot, record).map(|_| ())
     }
 
-
-
     pub fn audit(&self, records: &[OwnershipRecord]) -> Result<OrphanReport, PlatformError> {
         let mut report = OrphanReport::default();
         let mut registered_members = BTreeMap::new();
@@ -396,5 +394,4 @@ impl LinuxBackend {
         };
         procfs::metric(room())
     }
-
 }

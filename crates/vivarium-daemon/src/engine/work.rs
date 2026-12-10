@@ -2921,7 +2921,8 @@ mod tests {
         );
 
         let db = rusqlite::Connection::open(&database).unwrap();
-        db.execute_batch("DROP TRIGGER reject_registration;").unwrap();
+        db.execute_batch("DROP TRIGGER reject_registration;")
+            .unwrap();
         drop(db);
         let (reply, done) = mpsc::channel();
         engine.dispatch(1, "resume", json!({"id": id}), reply);

@@ -102,8 +102,7 @@ mod tests {
     #[test]
     fn tools_cover_every_registry_id_with_a_label() {
         use std::collections::BTreeSet;
-        let ids: BTreeSet<&str> =
-            vivarium_providers::registry::IDS.iter().copied().collect();
+        let ids: BTreeSet<&str> = vivarium_providers::registry::IDS.iter().copied().collect();
         for id in &ids {
             assert!(
                 LABELS.iter().any(|(name, _)| name == id),

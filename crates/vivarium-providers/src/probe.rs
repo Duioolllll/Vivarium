@@ -184,9 +184,7 @@ fn spawn_version(exe: &Path, deadline: Instant) -> Option<std::process::Child> {
         command.process_group(0);
         match command.spawn() {
             Ok(child) => return Some(child),
-            Err(error)
-                if error.raw_os_error() == Some(ETXTBSY) && Instant::now() < deadline =>
-            {
+            Err(error) if error.raw_os_error() == Some(ETXTBSY) && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(_) => return None,

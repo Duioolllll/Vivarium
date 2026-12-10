@@ -3,6 +3,7 @@ mod exec_cmd;
 mod gate;
 mod init;
 mod linux;
+mod run_cmd;
 mod top;
 
 use std::ffi::OsString;
@@ -50,6 +51,13 @@ enum Action {
         /// Relative cgroup CPU weight
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
         cpu_weight: Option<u32>,
+        /// Launch mode: terminal (tmux, default), stdio or pty
+        /// (DaemonSpawn under admission)
+        #[arg(long, value_enum)]
+        mode: Option<RunMode>,
+        /// Workload command for stdio/pty modes (provider cmd when omitted)
+        #[arg(last = true, num_args = 1.., allow_hyphen_values = true)]
+        command: Vec<OsString>,
     },
     /// Run a command in place under admission (same PID, no tmux)
     Exec {
@@ -123,6 +131,13 @@ enum Action {
 enum Prio {
     Interactive,
     Background,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum RunMode {
+    Terminal,
+    Stdio,
+    Pty,
 }
 
 impl From<Prio> for Priority {
@@ -214,19 +229,43 @@ fn execute(action: Action) -> Result<i32> {
             memory_max,
             cpu_max,
             cpu_weight,
-        } => print_agent(&lifecycle_call(
-            &paths.socket,
-            "run",
-            json!({
-                "agent": agent,
-                "priority": prio.map(Priority::from),
-                "memory_reserve_bytes": memory_reserve,
-                "memory_max_bytes": memory_max,
-                "cpu_max": cpu_max,
-                "cpu_weight": cpu_weight,
-                "repo": std::env::current_dir()?,
-            }),
-        )?),
+            mode,
+            command,
+        } if matches!(mode, Some(RunMode::Stdio | RunMode::Pty)) => {
+            let mode = if mode == Some(RunMode::Pty) {
+                "pty"
+            } else {
+                "stdio"
+            };
+            return run_cmd::run(agent, mode, command);
+        }
+        Action::Run {
+            agent,
+            prio,
+            memory_reserve,
+            memory_max,
+            cpu_max,
+            cpu_weight,
+            mode: _,
+            command,
+        } => {
+            if !command.is_empty() {
+                bail!("a trailing command requires --mode stdio or --mode pty");
+            }
+            print_agent(&lifecycle_call(
+                &paths.socket,
+                "run",
+                json!({
+                    "agent": agent,
+                    "priority": prio.map(Priority::from),
+                    "memory_reserve_bytes": memory_reserve,
+                    "memory_max_bytes": memory_max,
+                    "cpu_max": cpu_max,
+                    "cpu_weight": cpu_weight,
+                    "repo": std::env::current_dir()?,
+                }),
+            )?)
+        }
         Action::Resume { id } => {
             print_agent(&lifecycle_call(&paths.socket, "resume", json!({"id":id}))?)
         }

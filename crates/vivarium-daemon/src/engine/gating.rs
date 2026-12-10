@@ -455,6 +455,7 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn disconnect(&mut self, client: u64) {
+        self.spawn_detached(client);
         self.deferred_control.remove(&client);
         self.release_ticket(client);
     }

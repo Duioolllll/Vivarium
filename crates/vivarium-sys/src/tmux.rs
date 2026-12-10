@@ -25,6 +25,7 @@ pub(crate) const PREPARING_ENV: &str = "VIVARIUM_PREPARING_TOKEN";
 const SOCKET_NAME: &str = "runtime";
 const NO_SESSION_BUS: &str = "unix:path=/dev/null/vivarium-session-bus";
 pub(crate) const ENTRYPOINT: &str = "--vivarium-pane";
+pub(crate) const SPAWN_ENTRYPOINT: &str = "--vivarium-supervise";
 pub(crate) const GO: &str = "launch.json";
 pub(crate) const STARTED: &str = "started.json";
 pub(crate) const EXITED: &str = "exited";
@@ -319,7 +320,26 @@ pub(crate) struct Started {
 /// binary main when present. The pane stays a subreaper for its whole lifetime.
 pub fn pane_entrypoint() -> Option<Result<(), PlatformError>> {
     let mut args = env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new(ENTRYPOINT)) {
+    let first = args.next()?;
+    if first.as_os_str() == OsStr::new(SPAWN_ENTRYPOINT) {
+        let run = (|| {
+            let dir = args
+                .next()
+                .map(PathBuf::from)
+                .ok_or_else(|| other("missing spawn supervisor directory"))?;
+            if args.next().is_some() {
+                return Err(other("unexpected spawn supervisor arguments"));
+            }
+            crate::spawn::run(&dir)
+        })();
+        if let Err(err) = &run {
+            if let Some(dir) = env::args_os().nth(2).map(PathBuf::from) {
+                let _ = crate::atomic_write(&dir.join(BOOTSTRAP_ERROR), err.to_string().as_bytes());
+            }
+        }
+        return Some(run);
+    }
+    if first.as_os_str() != OsStr::new(ENTRYPOINT) {
         return None;
     }
     let run = (|| {
@@ -544,7 +564,7 @@ fn join_main(file: &File) -> io::Result<()> {
     }
 }
 
-fn reap(dir: &Path, main_pid: u32) -> Result<i32, PlatformError> {
+pub(crate) fn reap(dir: &Path, main_pid: u32) -> Result<i32, PlatformError> {
     let mut main_status = None;
     loop {
         let mut status = 0;

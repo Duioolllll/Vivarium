@@ -61,6 +61,7 @@ struct FakeState {
     block_launch: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     exec_refusal: Option<&'static str>,
     exec_ended: bool,
+    supervisor_program: Option<PathBuf>,
     build_populated: Option<bool>,
     // W-4 e2e: actually exec the launch argv (mock-agent binary) and
     // record every argv for assertions.
@@ -4013,4 +4014,1603 @@ fn exec_prepare_refusal_creates_no_reservation() {
     assert_eq!(err.code, -32015);
     assert!(err.message.starts_with("parent_limit_escape: "), "{err}");
     assert!(engine.store.reservations().unwrap().is_empty());
+}
+
+// --- DaemonSpawn (worker.start/signal/status/attach_client) ---
+
+const FAKE_SYSTEMD_RUN: &str = r#"#!/usr/bin/python3
+import os, sys
+args = sys.argv[1:]
+sep = args.index("--")
+opts, cmd = args[:sep], args[sep + 1:]
+env = dict(os.environ)
+i = 0
+while i < len(opts):
+    a = opts[i]
+    if a.startswith("--setenv="):
+        k, v = a[9:].split("=", 1)
+        env[k] = v
+    elif a == "--unit":
+        i += 1
+    i += 1
+cmd = [c.replace("$$", "$") for c in cmd]
+os.execvpe(cmd[0], cmd, env)
+"#;
+
+const FAKE_SUPERVISOR: &str = r##"#!/usr/bin/python3
+import json, os, signal, socket, subprocess, sys, threading, time
+from pathlib import Path
+slot = Path(sys.argv[2])
+spec = json.loads((slot / "spawn-spec.json").read_text())
+def ticks(pid):
+    try:
+        parts = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        return int(parts[19])
+    except Exception:
+        return None
+def cgroup_of(pid):
+    try:
+        for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+            if line.startswith("0::"):
+                return line[3:]
+    except Exception:
+        pass
+    return ""
+boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+pid = os.getpid()
+ready = {"pid": pid, "ticks": ticks(pid), "cgroup": cgroup_of(pid), "boot_id": boot}
+tmp = slot / "ready.json.tmp"
+tmp.write_text(json.dumps(ready)); os.rename(tmp, slot / "ready.json")
+is_pty = spec["mode"] == "pty"
+if is_pty:
+    def serve_master():
+        path = str(slot / "master.sock")
+        try: os.unlink(path)
+        except FileNotFoundError: pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path); srv.listen(4)
+        while True:
+            conn, _ = srv.accept()
+            try: socket.send_fds(conn, [3], b"M")
+            except OSError: pass
+            conn.close()
+    threading.Thread(target=serve_master, daemon=True).start()
+deadline = time.time() + 30
+go = None
+while time.time() < deadline:
+    p = slot / "go.json"
+    if p.exists():
+        try:
+            go = json.loads(p.read_text()); break
+        except Exception: pass
+    time.sleep(0.01)
+if go is None or go.get("supervisor_pid") != pid:
+    sys.exit(3)
+def dec(h): return bytes.fromhex(h)
+argv = [dec(a) for a in spec["argv_hex"]]
+env = {}
+for k, v in spec["env_hex"]:
+    env[dec(k).decode("utf-8", "surrogateescape")] = dec(v).decode("utf-8", "surrogateescape")
+env.setdefault("PATH", "/usr/bin:/bin")
+env["VIVARIUM_OWNER_NONCE"] = spec["owner_nonce"]
+env["VIVARIUM_AGENT_ID"] = spec["agent_id"]
+def preexec():
+    if is_pty:
+        import fcntl, termios
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        os.tcsetpgrp(0, os.getpgrp())
+        signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+child = subprocess.Popen(argv, cwd=spec["cwd"], env=env,
+                         preexec_fn=preexec if is_pty else None)
+wticks = ticks(child.pid)
+(slot / "started.json").write_text(json.dumps({"pid": child.pid, "ticks": wticks}))
+def on_term(signum, frame):
+    Path(slot / "term-received").write_text("term")
+    try: os.kill(child.pid, signum)
+    except OSError: pass
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1):
+    signal.signal(sig, on_term)
+def on_hangup(signum, frame):
+    try: os.close(3)
+    except OSError: pass
+    try: os.kill(child.pid, signal.SIGHUP)
+    except OSError: pass
+signal.signal(signal.SIGUSR2, on_hangup)
+if is_pty:
+    for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
+        signal.signal(sig, signal.SIG_IGN)
+rc = child.wait()
+if rc < 0:
+    code, sig, raw = None, -rc, -rc
+else:
+    code, sig, raw = rc, None, rc << 8
+status = {"generation": spec["generation"], "boot_id": boot, "root_pid": pid,
+          "root_start_ticks": ready["ticks"], "workload_pid": child.pid,
+          "workload_start_ticks": wticks, "exit_code": code, "signal": sig,
+          "raw_status": raw, "ended_at": int(time.time())}
+tmp = slot / "supervisor-status.json.tmp"
+tmp.write_text(json.dumps(status)); os.rename(tmp, slot / "supervisor-status.json")
+(slot / "exited").write_text(str(raw))
+"##;
+
+fn spawn_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn spawn_argv_hex(args: &[Vec<u8>]) -> Value {
+    json!(args.iter().map(|a| spawn_hex(a)).collect::<Vec<_>>())
+}
+
+struct SpawnFixture {
+    dir: TempDir,
+    paths: Paths,
+    backend: FakePlatform,
+    _path_guard: PathGuard,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+struct PathGuard(Option<std::ffi::OsString>);
+
+impl Drop for PathGuard {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(previous) => std::env::set_var("PATH", previous),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+}
+
+fn path_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+impl SpawnFixture {
+    fn new() -> Self {
+        let lock = path_lock();
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        std::fs::write(
+            &paths.config,
+            "[agents.codex]\ncmd = \"/bin/cat\"\nmemory_reserve_mb = 256\n",
+        )
+        .unwrap();
+        let shim_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let write_exec = |name: &str, body: &str| {
+            let path = shim_dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        };
+        write_exec("systemd-run", FAKE_SYSTEMD_RUN);
+        let supervisor = write_exec("fake-supervisor", FAKE_SUPERVISOR);
+        let previous = std::env::var_os("PATH");
+        let joined = match &previous {
+            Some(old) => format!("{}:{}", shim_dir.display(), old.to_string_lossy()),
+            None => shim_dir.display().to_string(),
+        };
+        std::env::set_var("PATH", joined);
+        let backend = FakePlatform::default();
+        backend.0.lock().unwrap().supervisor_program = Some(supervisor);
+        Self {
+            dir,
+            paths,
+            backend,
+            _path_guard: PathGuard(previous),
+            _lock: lock,
+        }
+    }
+
+    fn engine(&self) -> Engine<FakePlatform> {
+        Engine::new(self.backend.clone(), self.paths.clone()).unwrap()
+    }
+}
+
+fn pipe_pair() -> (std::fs::File, std::fs::File) {
+    let mut fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    (unsafe { std::fs::File::from_raw_fd(fds[0]) }, unsafe {
+        std::fs::File::from_raw_fd(fds[1])
+    })
+}
+
+use std::os::fd::FromRawFd;
+
+fn read_deadline(file: &mut std::fs::File, timeout: Duration) -> Vec<u8> {
+    use std::os::fd::AsRawFd;
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "read deadline ({} bytes)",
+            out.len()
+        );
+        let mut pfd = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(100) as libc::c_int;
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc > 0 {
+            match file.read(&mut buf) {
+                Ok(0) => return out,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+    }
+}
+
+fn read_until_contains(file: &mut std::fs::File, needle: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    let mut text = String::new();
+    let mut buf = Vec::new();
+    while !text.contains(needle) {
+        assert!(
+            Instant::now() < deadline,
+            "waiting for {needle:?} in {text:?}"
+        );
+        let chunk = read_deadline(file, Duration::from_millis(200));
+        buf.extend_from_slice(&chunk);
+        text = String::from_utf8_lossy(&buf).replace('\r', "");
+        if chunk.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    text
+}
+
+fn spawn_params(worktree: &Path, argv: &[Vec<u8>], io_mode: &str, key: &str) -> Value {
+    json!({
+        "agent": "codex",
+        "worktree": worktree,
+        "pid": std::process::id(),
+        "argv_hex": spawn_argv_hex(argv),
+        "io_mode": io_mode,
+        "idempotency_key": key,
+        "rows": 24,
+        "cols": 80,
+        "env_hex": [],
+    })
+}
+
+fn wait_spawn_status(engine: &mut Engine<FakePlatform>, worker_id: &str, lease: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        engine.reconcile_spawns();
+        let Reply::Value(status) = engine
+            .handle(
+                0,
+                "worker.status",
+                json!({"worker_id": worker_id, "lease": lease}),
+            )
+            .unwrap()
+        else {
+            panic!("worker.status must return a value");
+        };
+        if status["state"].as_str() == Some("exited") {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "spawn never exited: {status}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn daemon_spawn_stdio_round_trip_and_exit_delivery() {
+    let fx = SpawnFixture::new();
+    let mut engine = fx.engine();
+    let (in_read, mut in_write) = pipe_pair();
+    let (mut out_read, out_write) = pipe_pair();
+    let err_write = out_write.try_clone().unwrap();
+    let fds = vec![
+        OwnedFd::from(in_read),
+        OwnedFd::from(out_write),
+        OwnedFd::from(err_write),
+    ];
+    let params = spawn_params(
+        fx.dir.path(),
+        &[b"/bin/cat".to_vec()],
+        "stdio",
+        "spawn-rt-1",
+    );
+    let Reply::Value(started) = engine
+        .handle_with_fds(7, "worker.start", params, fds)
+        .unwrap()
+    else {
+        panic!("worker.start must return a value");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    assert!(worker_id.starts_with("spawn-"), "{worker_id}");
+    assert_eq!(started["launch"], "daemon_spawn");
+    // A-4: exactly one reservation.
+    assert_eq!(engine.store.reservations().unwrap().len(), 1);
+    let agent = AgentId(worker_id.strip_prefix("spawn-").unwrap().to_owned());
+    let fields = engine.store.ownership_fields(&agent).unwrap().unwrap();
+    assert_eq!(fields.leg, "supervised");
+    assert_eq!(fields.launch, "daemon_spawn");
+
+    in_write.write_all(b"hello\x00binary").unwrap();
+    let got = read_deadline(&mut out_read, Duration::from_secs(5));
+    assert_eq!(got, b"hello\x00binary");
+    drop(in_write);
+    let status = wait_spawn_status(&mut engine, &worker_id, &lease);
+    assert_eq!(status["exit_code"], 0);
+    let rows = engine.store.reservations().unwrap();
+    assert_eq!(
+        rows[0].state,
+        vivarium_core::runtime_model::ReservationState::Released
+    );
+
+    // Wrong lease is refused at every worker call (D49).
+    for method in ["worker.status", "worker.signal"] {
+        let mut params = json!({"worker_id": worker_id, "lease": "wrong-lease"});
+        if method == "worker.signal" {
+            params["signal"] = json!("TERM");
+        }
+        let err = engine.handle(0, method, params).unwrap_err();
+        assert_eq!(err.code, -32011, "{method}: {err}");
+    }
+}
+
+#[test]
+fn daemon_spawn_client_loss_term_then_kill_order() {
+    let fx = SpawnFixture::new();
+    let mut engine = fx.engine();
+    let marker = fx.dir.path().join("termed");
+    // Workload traps TERM (writes marker, ignores), loops forever.
+    let script = fx.dir.path().join("ignore-term.py");
+    std::fs::write(
+        &script,
+        format!(
+            "import signal, sys, time\nfrom pathlib import Path\ndef h(*_):\n Path({:?}).write_text('t')\nsignal.signal(signal.SIGTERM, h)\nprint('ready', flush=True)\nwhile True: time.sleep(0.05)\n",
+            marker
+        ),
+    )
+    .unwrap();
+    let (in_read, in_write) = pipe_pair();
+    let (out_read, out_write) = pipe_pair();
+    let err_write = out_write.try_clone().unwrap();
+    let fds = vec![
+        OwnedFd::from(in_read),
+        OwnedFd::from(out_write),
+        OwnedFd::from(err_write),
+    ];
+    let params = spawn_params(
+        fx.dir.path(),
+        &[
+            b"/usr/bin/python3".to_vec(),
+            script.as_os_str().as_encoded_bytes().to_vec(),
+        ],
+        "stdio",
+        "spawn-loss-1",
+    );
+    let Reply::Value(started) = engine
+        .handle_with_fds(9, "worker.start", params, fds)
+        .unwrap()
+    else {
+        panic!("worker.start must return a value");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    let _ = in_write;
+    let _ = out_read;
+
+    // Client loss: TERM first (marker), workload ignores and lives.
+    engine.spawn_detached(9);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "TERM never reached workload");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = engine
+        .handle(
+            0,
+            "worker.status",
+            json!({"worker_id": worker_id, "lease": lease}),
+        )
+        .unwrap();
+    let Reply::Value(status) = status else {
+        panic!("status value")
+    };
+    assert_eq!(
+        status["state"], "running",
+        "TERM-ignoring workload must survive grace start"
+    );
+
+    // Grace expires -> kill phase SIGKILLs workload + supervisor.
+    {
+        let worker = engine.spawns.get_mut(&worker_id).unwrap();
+        worker.term_at = Some(Instant::now() - Duration::from_secs(10));
+    }
+    let status = wait_spawn_status(&mut engine, &worker_id, &lease);
+    assert_eq!(status["state"], "exited");
+    assert!(marker.exists(), "TERM marker must precede the kill");
+}
+
+#[test]
+fn daemon_spawn_restart_delivers_exit_and_refuses_wrong_lease() {
+    let fx = SpawnFixture::new();
+    let (worker_id, lease, agent_id) = {
+        let mut engine = fx.engine();
+        let script = fx.dir.path().join("exit7.py");
+        std::fs::write(
+            &script,
+            "import sys, time\nprint('booted', flush=True)\ntime.sleep(0.6)\nsys.exit(7)\n",
+        )
+        .unwrap();
+        let (in_read, _in_write) = pipe_pair();
+        let (out_read, out_write) = pipe_pair();
+        let err_write = out_write.try_clone().unwrap();
+        let fds = vec![
+            OwnedFd::from(in_read),
+            OwnedFd::from(out_write),
+            OwnedFd::from(err_write),
+        ];
+        let params = spawn_params(
+            fx.dir.path(),
+            &[
+                b"/usr/bin/python3".to_vec(),
+                script.as_os_str().as_encoded_bytes().to_vec(),
+            ],
+            "stdio",
+            "spawn-boot-1",
+        );
+        let Reply::Value(started) = engine
+            .handle_with_fds(3, "worker.start", params, fds)
+            .unwrap()
+        else {
+            panic!("worker.start must return a value");
+        };
+        let _ = out_read;
+        (
+            started["worker_id"].as_str().unwrap().to_owned(),
+            started["lease_token"].as_str().unwrap().to_owned(),
+            started["agent_id"].as_str().unwrap().to_owned(),
+        )
+        // Engine dropped here: daemon "restart".
+    };
+    // Let the workload exit under the orphaned supervisor.
+    let slot = fx.paths.runtime.join("spawn").join(&agent_id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !slot.join("supervisor-status.json").exists() {
+        assert!(Instant::now() < deadline, "supervisor status never written");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut engine = fx.engine();
+    let status = wait_spawn_status(&mut engine, &worker_id, &lease);
+    assert_eq!(status["state"], "exited");
+    assert_eq!(status["exit_code"], 7);
+    // Wrong lease refused on attach; right lease attaches.
+    let err = engine
+        .handle(
+            5,
+            "worker.attach_client",
+            json!({"worker_id": worker_id, "lease": "nope"}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, -32011);
+    let Reply::Value(attached) = engine
+        .handle(
+            5,
+            "worker.attach_client",
+            json!({"worker_id": worker_id, "lease": lease}),
+        )
+        .unwrap()
+    else {
+        panic!("attach must return a value");
+    };
+    assert_eq!(attached["state"], "exited");
+}
+
+const TTY_ECHO_WORKLOAD: &str = r#"import os, signal, sys
+print(f"isatty={os.isatty(0)},{os.isatty(1)},{os.isatty(2)}", flush=True)
+print(f"ttyname={os.ttyname(0)}", flush=True)
+def report():
+    import shutil
+    s = shutil.get_terminal_size()
+    print(f"size={s.columns}x{s.lines}", flush=True)
+report()
+signal.signal(signal.SIGWINCH, lambda *_: report())
+print("ready", flush=True)
+while True:
+    try:
+        line = sys.stdin.buffer.readline()
+    except OSError:
+        break
+    if not line:
+        break
+    sys.stdout.buffer.write(b"echo:" + line)
+    sys.stdout.buffer.flush()
+"#;
+
+#[test]
+fn daemon_spawn_pty_echo_winch_and_ctrl_c() {
+    let fx = SpawnFixture::new();
+    let mut engine = fx.engine();
+    let script = fx.dir.path().join("tty-echo.py");
+    std::fs::write(&script, TTY_ECHO_WORKLOAD).unwrap();
+    let params = spawn_params(
+        fx.dir.path(),
+        &[
+            b"/usr/bin/python3".to_vec(),
+            script.as_os_str().as_encoded_bytes().to_vec(),
+        ],
+        "pty",
+        "spawn-pty-1",
+    );
+    let Reply::ValueWithFds(started, master_fds) = engine
+        .handle_with_fds(4, "worker.start", params, Vec::new())
+        .unwrap()
+    else {
+        panic!("pty worker.start must return master fds");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    let mut master = std::fs::File::from(master_fds.into_iter().next().unwrap());
+    // Nonblocking master for deadline reads.
+    unsafe {
+        let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+        assert!(flags >= 0);
+        assert_eq!(
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK),
+            0
+        );
+    }
+    let text = read_until_contains(&mut master, "ready", Duration::from_secs(10));
+    assert!(text.contains("isatty=True,True,True"), "{text}");
+    assert!(text.contains("ttyname=/dev/pts/"), "{text}");
+    assert!(text.contains("size=80x24"), "{text}");
+    master.write_all(b"hello\n").unwrap();
+    let text = read_until_contains(&mut master, "echo:hello", Duration::from_secs(5));
+    assert!(text.contains("echo:hello"), "{text}");
+    // SIGWINCH -> TIOCSWINSZ reaches the workload.
+    vivarium_sys::spawn::set_window_size(master.as_raw_fd(), 40, 132).unwrap();
+    let text = read_until_contains(&mut master, "size=132x40", Duration::from_secs(5));
+    assert!(text.contains("size=132x40"), "{text}");
+    // ^C byte -> SIGINT to the foreground group.
+    master.write_all(b"\x03").unwrap();
+    let status = wait_spawn_status(&mut engine, &worker_id, &lease);
+    assert_eq!(status["state"], "exited");
+    assert_eq!(status["signal"], 2);
+}
+
+#[test]
+fn daemon_spawn_pty_hold_expiry_hangup() {
+    let fx = SpawnFixture::new();
+    let mut engine = fx.engine();
+    let script = fx.dir.path().join("tty-echo2.py");
+    std::fs::write(&script, TTY_ECHO_WORKLOAD).unwrap();
+    let mut params = spawn_params(
+        fx.dir.path(),
+        &[
+            b"/usr/bin/python3".to_vec(),
+            script.as_os_str().as_encoded_bytes().to_vec(),
+        ],
+        "pty",
+        "spawn-pty-hold",
+    );
+    params["pty_hold_s"] = json!(1);
+    let Reply::ValueWithFds(started, _master_fds) = engine
+        .handle_with_fds(6, "worker.start", params, Vec::new())
+        .unwrap()
+    else {
+        panic!("pty worker.start must return master fds");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    // Client loss: master kept for hold_s (still running).
+    engine.spawn_detached(6);
+    engine.reconcile_spawns();
+    assert!(
+        engine.spawns[&worker_id].master.is_some(),
+        "master held during hold window"
+    );
+    assert!(!engine.spawns[&worker_id].finished);
+    // Expire the hold: daemon closes its master, signals supervisor
+    // hangup (USR2), workload sees EOF/HUP and exits.
+    {
+        let worker = engine.spawns.get_mut(&worker_id).unwrap();
+        worker.detached_at = Some(Instant::now() - Duration::from_secs(5));
+    }
+    engine.reconcile_spawns();
+    assert!(
+        engine.spawns[&worker_id].master.is_none(),
+        "master dropped at hangup"
+    );
+    let status = wait_spawn_status(&mut engine, &worker_id, &lease);
+    assert_eq!(status["state"], "exited");
+}
+
+#[test]
+fn daemon_spawn_slow_consumer_does_not_block_daemon() {
+    let fx = SpawnFixture::new();
+    let mut engine = fx.engine();
+    let (in_read, mut in_write) = pipe_pair();
+    let (mut out_read, out_write) = pipe_pair();
+    let err_write = out_write.try_clone().unwrap();
+    let fds = vec![
+        OwnedFd::from(in_read),
+        OwnedFd::from(out_write),
+        OwnedFd::from(err_write),
+    ];
+    let params = spawn_params(
+        fx.dir.path(),
+        &[b"/bin/cat".to_vec()],
+        "stdio",
+        "spawn-slow-1",
+    );
+    let Reply::Value(started) = engine
+        .handle_with_fds(8, "worker.start", params, fds)
+        .unwrap()
+    else {
+        panic!("worker.start must return a value");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    // Writer thread blocks once the pipe fills (nobody reads).
+    let payload = vec![b'x'; 4 * 1024 * 1024];
+    let writer_payload = payload.clone();
+    let writer = thread::spawn(move || {
+        let mut w = in_write;
+        let _ = w.write_all(&writer_payload);
+        w
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    // Daemon stays responsive while the consumer (cat->test) stalls.
+    let started_at = Instant::now();
+    let Reply::Value(status) = engine
+        .handle(
+            0,
+            "worker.status",
+            json!({"worker_id": worker_id, "lease": lease}),
+        )
+        .unwrap()
+    else {
+        panic!("status value");
+    };
+    assert!(
+        started_at.elapsed() < Duration::from_secs(2),
+        "daemon blocked by slow consumer"
+    );
+    assert_eq!(status["state"], "running");
+    // Drain everything, then EOF.
+    let mut got = Vec::new();
+    loop {
+        let chunk = read_deadline(&mut out_read, Duration::from_secs(10));
+        got.extend_from_slice(&chunk);
+        if got.len() >= payload.len() {
+            break;
+        }
+    }
+    let mut in_write = writer.join().unwrap();
+    assert_eq!(got, payload);
+    in_write.flush().ok();
+    drop(in_write);
+    let status = wait_spawn_status(&mut engine, &worker_id, &lease);
+    assert_eq!(status["exit_code"], 0);
+}
+
+// --- streaming SHA-256 (test-only, FIPS 180-4) ---
+
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total: u64,
+}
+
+const K256: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buffer: [0; 64],
+            buffer_len: 0,
+            total: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+        );
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K256[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                Self::compress(&mut self.state, &block);
+                self.buffer_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let (block, rest) = data.split_at(64);
+            Self::compress(&mut self.state, block.try_into().unwrap());
+            data = rest;
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffer_len = data.len();
+        }
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        let bit_len = self.total.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buffer_len != 56 {
+            self.update(&[0]);
+        }
+        // update() counted the padding in total; restore bit length.
+        let length = bit_len.to_be_bytes();
+        self.update(&length);
+        let mut digest = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+}
+
+fn stream_chunk(index: u64) -> Vec<u8> {
+    let mut tile = [0u8; 256];
+    for (k, byte) in tile.iter_mut().enumerate() {
+        *byte = ((k as u64 * 167 + index * 31) & 0xff) as u8;
+    }
+    let mut chunk = Vec::with_capacity(64 * 1024);
+    for _ in 0..256 {
+        chunk.extend_from_slice(&tile);
+    }
+    chunk
+}
+
+#[test]
+fn daemon_spawn_binary_round_trip_1gib_streaming() {
+    {
+        let mut h = Sha256::new();
+        h.update(b"abc");
+        let digest: String = h.finish().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "sha256 impl sanity"
+        );
+    }
+    let fx = SpawnFixture::new();
+    let mut engine = fx.engine();
+    let (in_read, mut in_write) = pipe_pair();
+    let (mut out_read, out_write) = pipe_pair();
+    let err_write = out_write.try_clone().unwrap();
+    let fds = vec![
+        OwnedFd::from(in_read),
+        OwnedFd::from(out_write),
+        OwnedFd::from(err_write),
+    ];
+    let params = spawn_params(
+        fx.dir.path(),
+        &[b"/bin/cat".to_vec()],
+        "stdio",
+        "spawn-1gib-1",
+    );
+    let Reply::Value(started) = engine
+        .handle_with_fds(11, "worker.start", params, fds)
+        .unwrap()
+    else {
+        panic!("worker.start must return a value");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    let producer = thread::spawn(move || {
+        let mut hasher = Sha256::new();
+        for index in 0..16_384u64 {
+            let chunk = stream_chunk(index);
+            hasher.update(&chunk);
+            in_write.write_all(&chunk).unwrap();
+        }
+        drop(in_write);
+        hasher.finish()
+    });
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 65536];
+    loop {
+        match out_read.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total += n as u64;
+                if total >= 1024 * 1024 * 1024 {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => panic!("read: {e}"),
+        }
+    }
+    assert_eq!(total, 1024 * 1024 * 1024);
+    assert_eq!(
+        hasher.finish(),
+        producer.join().unwrap(),
+        "1 GiB hash mismatch"
+    );
+    let status = wait_spawn_status(&mut engine, &worker_id, &lease);
+    assert_eq!(status["exit_code"], 0);
+}
+
+// --- DaemonSpawn (worker.start/signal/status/attach_client) ---
+
+use std::fs::File as StdFile;
+use std::io::Read as _;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt as _;
+
+const FAKE_SUPERVISOR_PY: &str = r#"#!/usr/bin/python3
+import fcntl, json, os, signal, socket, subprocess, sys, threading, time
+from pathlib import Path
+slot = Path(sys.argv[2])
+spec = json.loads((slot / "spawn-spec.json").read_text())
+def ticks(pid):
+    data = Path(f"/proc/{pid}/stat").read_text()
+    return int(data.rsplit(") ", 1)[1].split()[19])
+boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+pid = os.getpid()
+cgroup = ""
+for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+    parts = line.split(":", 2)
+    if len(parts) == 3 and parts[2]:
+        cgroup = parts[2]
+ready = {"pid": pid, "ticks": ticks(pid), "cgroup": cgroup, "boot_id": boot}
+(slot / "ready.json").write_text(json.dumps(ready))
+is_pty = spec["mode"] == "pty"
+if is_pty:
+    def serve():
+        path = str(slot / "master.sock")
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        srv.listen(4)
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                socket.send_fds(conn, [b"M"], [3])
+            except OSError:
+                pass
+            conn.close()
+    threading.Thread(target=serve, daemon=True).start()
+deadline = time.time() + 30
+go = None
+while time.time() < deadline:
+    gp = slot / "go.json"
+    if gp.exists():
+        try:
+            go = json.loads(gp.read_text())
+            break
+        except Exception:
+            pass
+    time.sleep(0.01)
+if go is None:
+    sys.exit(3)
+def dec(h):
+    return bytes.fromhex(h)
+argv = [dec(a) for a in spec["argv_hex"]]
+env = {}
+for k, v in spec["env_hex"]:
+    env[dec(k).decode("utf-8", "surrogateescape")] = dec(v).decode("utf-8", "surrogateescape")
+env["VIVARIUM_OWNER_NONCE"] = spec["owner_nonce"]
+env["VIVARIUM_AGENT_ID"] = spec["agent_id"]
+env.setdefault("PATH", "/usr/bin:/bin")
+def preexec():
+    if is_pty:
+        os.setsid()
+        import termios
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        os.tcsetpgrp(0, os.getpgrp())
+child = subprocess.Popen(argv, cwd=spec["cwd"], env=env, preexec_fn=preexec if is_pty else None)
+try:
+    wt = ticks(child.pid)
+except Exception:
+    wt = None
+(slot / "started.json").write_text(json.dumps({"pid": child.pid, "ticks": wt}))
+def forward(signum, frame):
+    try:
+        os.kill(child.pid, signum)
+    except OSError:
+        pass
+def hangup(signum, frame):
+    try:
+        os.close(3)
+    except OSError:
+        pass
+    forward(signal.SIGHUP, frame)
+for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGUSR1):
+    signal.signal(sig, forward)
+if is_pty:
+    signal.signal(signal.SIGUSR2, hangup)
+    for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
+        signal.signal(sig, signal.SIG_IGN)
+else:
+    for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGUSR2):
+        signal.signal(sig, forward)
+rc = child.wait()
+if rc < 0:
+    raw = -rc
+    code = None
+    sig = -rc
+else:
+    raw = rc << 8
+    code = rc
+    sig = None
+status = {"generation": spec["generation"], "boot_id": boot, "root_pid": pid, "root_start_ticks": ready["ticks"], "workload_pid": child.pid, "workload_start_ticks": wt, "exit_code": code, "signal": sig, "raw_status": raw, "ended_at": int(time.time())}
+(slot / "supervisor-status.json").write_text(json.dumps(status))
+(slot / "exited").write_text(str(raw))
+"#;
+
+const FAKE_SYSTEMD_RUN: &str = r#"#!/usr/bin/python3
+import os, signal, sys
+for sig in range(1, 32):
+    try:
+        signal.signal(sig, signal.SIG_DFL)
+    except Exception:
+        pass
+args = sys.argv[1:]
+sep = args.index("--")
+opts, cmd = args[:sep], args[sep + 1:]
+env = dict(os.environ)
+i = 0
+while i < len(opts):
+    a = opts[i]
+    if a.startswith("--setenv="):
+        k, v = a[9:].split("=", 1)
+        env[k] = v
+    elif a == "--unit":
+        i += 1
+    i += 1
+cmd = [c.replace("$$", "$") for c in cmd]
+os.execvpe(cmd[0], cmd, env)
+"#;
+
+static SPAWN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct PathGuard {
+    saved: Option<std::ffi::OsString>,
+}
+
+impl PathGuard {
+    fn prepend(dir: &Path) -> Self {
+        let saved = std::env::var_os("PATH");
+        let old = saved
+            .as_ref()
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{old}", dir.display()));
+        Self { saved }
+    }
+}
+
+impl Drop for PathGuard {
+    fn drop(&mut self) {
+        match &self.saved {
+            Some(value) => std::env::set_var("PATH", value),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+}
+
+struct SpawnFixture {
+    _dir: TempDir,
+    engine: Engine<FakePlatform>,
+    backend: FakePlatform,
+    _path: PathGuard,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+fn hex_of(parts: &[Vec<u8>]) -> Vec<String> {
+    parts
+        .iter()
+        .map(|part| part.iter().map(|b| format!("{b:02x}")).collect())
+        .collect()
+}
+
+impl SpawnFixture {
+    fn new() -> Self {
+        let lock = SPAWN_TEST_LOCK.lock().unwrap();
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        std::fs::write(
+            &paths.config,
+            "[agents.codex]\ncmd=\"cat\"\nmemory_reserve_mb=256\n",
+        )
+        .unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let shim = bin.join("systemd-run");
+        std::fs::write(&shim, FAKE_SYSTEMD_RUN).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let supervisor = dir.path().join("fake-supervisor.py");
+        std::fs::write(&supervisor, FAKE_SUPERVISOR_PY).unwrap();
+        std::fs::set_permissions(&supervisor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = FakePlatform::default();
+        backend.0.lock().unwrap().supervisor_program = Some(supervisor);
+        let path = PathGuard::prepend(&bin);
+        let engine = Engine::new(backend.clone(), paths).unwrap();
+        Self {
+            _dir: dir,
+            engine,
+            backend,
+            _path: path,
+            _lock: lock,
+        }
+    }
+
+    fn paths(&self) -> Paths {
+        paths(&self._dir)
+    }
+
+    fn start(
+        &mut self,
+        client: u64,
+        argv: Vec<Vec<u8>>,
+        io_mode: &str,
+        fds: Vec<OwnedFd>,
+        extra: Value,
+    ) -> Result<Reply, RpcError> {
+        let mut params = json!({
+            "agent": "codex",
+            "worktree": self._dir.path(),
+            "pid": std::process::id(),
+            "argv_hex": hex_of(&argv),
+            "io_mode": io_mode,
+            "idempotency_key": format!("spawn-key-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default()),
+            "rows": 24,
+            "cols": 80,
+        });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().cloned().unwrap_or_default());
+        self.engine
+            .handle_with_fds(client, "worker.start", params, fds)
+    }
+
+    fn status(&mut self, worker_id: &str, lease: &str) -> Result<Value, RpcError> {
+        match self.engine.handle(
+            0,
+            "worker.status",
+            json!({"worker_id": worker_id, "lease": lease}),
+        )? {
+            Reply::Value(value) => Ok(value),
+            _ => panic!("unexpected status reply"),
+        }
+    }
+
+    fn wait_exited(&mut self, worker_id: &str, lease: &str) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            self.engine.reconcile_spawns();
+            let status = self.status(worker_id, lease).expect("status");
+            if status["state"].as_str() == Some("exited") {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker {worker_id} never exited: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn cloexec_pipe() -> (StdFile, StdFile) {
+    let mut fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    (unsafe { StdFile::from_raw_fd(fds[0]) }, unsafe {
+        StdFile::from_raw_fd(fds[1])
+    })
+}
+
+fn read_exact_deadline(file: &StdFile, want: usize, timeout: Duration) -> Vec<u8> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16384];
+    while out.len() < want {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "read deadline ({want} bytes, got {})",
+            out.len()
+        );
+        let mut pfd = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+        assert!(rc >= 0);
+        if rc == 0 {
+            continue;
+        }
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("read: {e}"),
+        }
+    }
+    out
+}
+
+fn read_until_deadline(file: &StdFile, needle: &str, timeout: Duration) -> String {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut text = String::new();
+    let mut chunk = [0u8; 4096];
+    while !text.contains(needle) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never saw {needle:?} in {text:?}"
+        );
+        let mut pfd = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+        assert!(rc >= 0);
+        if rc == 0 {
+            continue;
+        }
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => text.push_str(&String::from_utf8_lossy(&chunk[..n]).replace('\r', "")),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("read: {e}"),
+        }
+    }
+    text
+}
+
+#[test]
+fn daemon_spawn_stdio_round_trip_and_exit() {
+    let mut fx = SpawnFixture::new();
+    let (in_read, mut in_write) = cloexec_pipe();
+    let (out_read, out_write) = cloexec_pipe();
+    let err_write = out_write.try_clone().unwrap();
+    let reply = fx
+        .start(
+            7,
+            vec![b"/bin/cat".to_vec()],
+            "stdio",
+            vec![
+                OwnedFd::from(in_read),
+                OwnedFd::from(out_write),
+                OwnedFd::from(err_write),
+            ],
+            json!({}),
+        )
+        .unwrap();
+    let Reply::Value(started) = reply else {
+        panic!("expected value reply");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    assert!(worker_id.starts_with("spawn-"), "{worker_id}");
+    let agent_id = started["agent_id"].as_str().unwrap().to_owned();
+    let fields = fx
+        .engine
+        .store
+        .ownership_fields(&AgentId(agent_id.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fields.leg, "supervised");
+    assert_eq!(fields.launch, "daemon_spawn");
+    assert_eq!(
+        fields.root_pid.map(|p| p as u64),
+        started["supervisor_pid"].as_u64()
+    );
+
+    let payload = b"hello\x00binary\xffspawn";
+    in_write.write_all(payload).unwrap();
+    let got = read_exact_deadline(&out_read, payload.len(), Duration::from_secs(10));
+    assert_eq!(got, payload);
+    drop(in_write);
+    let status = fx.wait_exited(&worker_id, &lease);
+    assert_eq!(status["exit_code"], json!(0));
+    assert_eq!(status["signal"], Value::Null);
+    let rows = fx.engine.store.reservations().unwrap();
+    assert_eq!(rows.len(), 1, "exactly one reservation (A-4)");
+    // Wrong lease refused on status and signal.
+    let err = fx.engine.handle(
+        0,
+        "worker.status",
+        json!({"worker_id": worker_id, "lease": "deadbeef"}),
+    );
+    assert_eq!(err.unwrap_err().code, -32011);
+}
+
+#[test]
+fn daemon_spawn_client_loss_term_then_kill() {
+    let mut fx = SpawnFixture::new();
+    let marker = fx._dir.path().join("term-marker");
+    let script = fx._dir.path().join("ignore-term.py");
+    std::fs::write(
+        &script,
+        "import signal, sys, time\n\
+         marker = sys.argv[1]\n\
+         def on_term(signum, frame):\n    open(marker, 'a').write('term\\n')\n\
+         signal.signal(signal.SIGTERM, on_term)\n\
+         open(marker + '.ready', 'w').write('ready')\n\
+         while True:\n    time.sleep(0.05)\n",
+    )
+    .unwrap();
+    let (in_read, _in_write) = cloexec_pipe();
+    let (out_read, out_write) = cloexec_pipe();
+    let err_write = out_write.try_clone().unwrap();
+    let reply = fx
+        .start(
+            7,
+            vec![
+                b"/usr/bin/python3".to_vec(),
+                b"-I".to_vec(),
+                script.as_os_str().as_encoded_bytes().to_vec(),
+                marker.as_os_str().as_encoded_bytes().to_vec(),
+            ],
+            "stdio",
+            vec![
+                OwnedFd::from(in_read),
+                OwnedFd::from(out_write),
+                OwnedFd::from(err_write),
+            ],
+            json!({}),
+        )
+        .unwrap();
+    let Reply::Value(started) = reply else {
+        panic!("expected value reply");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    let _ = out_read;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !marker.with_extension("ready").exists()
+        && !std::path::Path::new(&format!("{}.ready", marker.display())).exists()
+    {
+        assert!(std::time::Instant::now() < deadline, "workload never ready");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Client loss: SIGTERM first (workload records it, stays alive).
+    fx.engine.spawn_detached(7);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if marker.exists() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "TERM never delivered");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let status = fx.status(&worker_id, &lease).unwrap();
+    assert_eq!(
+        status["state"],
+        json!("running"),
+        "TERM-ignoring workload must survive grace: {status}"
+    );
+    // Grace expiry -> kill phase.
+    if let Some(worker) = fx.engine.spawns.get_mut(&worker_id) {
+        worker.term_at = Some(std::time::Instant::now() - Duration::from_secs(10));
+    }
+    fx.engine.reconcile_spawns();
+    let status = fx.wait_exited(&worker_id, &lease);
+    assert_eq!(status["state"], json!("exited"));
+    assert!(
+        marker.exists(),
+        "TERM marker proves SIGTERM preceded the kill"
+    );
+}
+
+#[test]
+fn daemon_spawn_restart_delivers_exit_and_lease_checks() {
+    let mut fx = SpawnFixture::new();
+    let (in_read, _in_write) = cloexec_pipe();
+    let (out_read, out_write) = cloexec_pipe();
+    let err_write = out_write.try_clone().unwrap();
+    let reply = fx
+        .start(
+            7,
+            vec![
+                b"/bin/sh".to_vec(),
+                b"-c".to_vec(),
+                b"sleep 0.3; exit 7".to_vec(),
+            ],
+            "stdio",
+            vec![
+                OwnedFd::from(in_read),
+                OwnedFd::from(out_write),
+                OwnedFd::from(err_write),
+            ],
+            json!({}),
+        )
+        .unwrap();
+    let Reply::Value(started) = reply else {
+        panic!("expected value reply");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    let agent_id = started["agent_id"].as_str().unwrap().to_owned();
+    let slot = fx._dir.path().join("runtime").join("spawn").join(&agent_id);
+    // Simulated daemon restart: drop engine1, supervisor survives.
+    let backend = fx.backend.clone();
+    let dir_paths = fx.paths();
+    drop(fx.engine);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !slot.join("supervisor-status.json").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "supervisor never finished"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let mut engine2 = Engine::new(backend, dir_paths).unwrap();
+    engine2.reconcile_spawns();
+    let Reply::Value(status) = engine2
+        .handle(
+            0,
+            "worker.status",
+            json!({"worker_id": worker_id, "lease": lease}),
+        )
+        .unwrap()
+    else {
+        panic!("expected value reply");
+    };
+    assert_eq!(status["state"], json!("exited"), "{status}");
+    assert_eq!(status["exit_code"], json!(7), "{status}");
+    // Wrong lease refused on attach; right lease attaches.
+    let err = engine2.handle_with_fds(
+        9,
+        "worker.attach_client",
+        json!({"worker_id": worker_id, "lease": "deadbeef"}),
+        Vec::new(),
+    );
+    assert_eq!(err.unwrap_err().code, -32011);
+    let attached = engine2
+        .handle_with_fds(
+            9,
+            "worker.attach_client",
+            json!({"worker_id": worker_id, "lease": lease}),
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(matches!(attached, Reply::Value(_)));
+}
+
+const TTY_ECHO_PY: &str = r#"import os, shutil, signal, sys
+print(f"isatty={os.isatty(0)},{os.isatty(1)},{os.isatty(2)}", flush=True)
+print(f"ttyname={os.ttyname(0)}", flush=True)
+def report():
+    size = shutil.get_terminal_size()
+    print(f"size={size.columns}x{size.lines}", flush=True)
+report()
+def on_winch(signum, frame):
+    report()
+signal.signal(signal.SIGWINCH, on_winch)
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+print("ready", flush=True)
+while True:
+    try:
+        line = sys.stdin.buffer.readline()
+    except OSError:
+        break
+    if not line:
+        break
+    sys.stdout.buffer.write(b"echo:" + line)
+    sys.stdout.buffer.flush()
+"#;
+
+#[test]
+fn daemon_spawn_pty_master_winch_ctrl_c() {
+    let mut fx = SpawnFixture::new();
+    let script = fx._dir.path().join("tty-echo.py");
+    std::fs::write(&script, TTY_ECHO_PY).unwrap();
+    let reply = fx
+        .start(
+            7,
+            vec![
+                b"/usr/bin/python3".to_vec(),
+                b"-I".to_vec(),
+                script.as_os_str().as_encoded_bytes().to_vec(),
+            ],
+            "pty",
+            Vec::new(),
+            json!({"pty_hold_s": 1}),
+        )
+        .unwrap();
+    let (started, master_fds) = match reply {
+        Reply::ValueWithFds(value, fds) => (value, fds),
+        _ => panic!("expected pty master fd reply"),
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    let master = StdFile::from(master_fds.into_iter().next().unwrap());
+    let text = read_until_deadline(&master, "ready", Duration::from_secs(10));
+    assert!(text.contains("isatty=True,True,True"), "{text}");
+    assert!(text.contains("ttyname=/dev/pts/"), "{text}");
+    assert!(text.contains("size=80x24"), "{text}");
+    vivarium_sys::spawn::set_window_size(master.as_raw_fd(), 40, 132).unwrap();
+    let text = read_until_deadline(&master, "size=132x40", Duration::from_secs(5));
+    assert!(text.contains("size=132x40"), "{text}");
+    let mut writer = master.try_clone().unwrap();
+    writer.write_all(b"hello\n").unwrap();
+    let text = read_until_deadline(&master, "echo:hello", Duration::from_secs(5));
+    assert!(text.contains("echo:hello"), "{text}");
+    writer.write_all(b"\x03").unwrap();
+    let status = fx.wait_exited(&worker_id, &lease);
+    assert_eq!(status["signal"], json!(2), "{status}");
+}
+
+#[test]
+fn daemon_spawn_pty_hold_expiry_hangup() {
+    let mut fx = SpawnFixture::new();
+    let script = fx._dir.path().join("tty-echo.py");
+    std::fs::write(&script, TTY_ECHO_PY).unwrap();
+    let reply = fx
+        .start(
+            7,
+            vec![
+                b"/usr/bin/python3".to_vec(),
+                b"-I".to_vec(),
+                script.as_os_str().as_encoded_bytes().to_vec(),
+            ],
+            "pty",
+            Vec::new(),
+            json!({"pty_hold_s": 1}),
+        )
+        .unwrap();
+    let (started, master_fds) = match reply {
+        Reply::ValueWithFds(value, fds) => (value, fds),
+        _ => panic!("expected pty master fd reply"),
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    drop(master_fds);
+    let _ = fx.status(&worker_id, &lease).unwrap();
+    fx.engine.spawn_detached(7);
+    fx.engine.reconcile_spawns();
+    let status = fx.status(&worker_id, &lease).unwrap();
+    assert_eq!(
+        status["state"],
+        json!("running"),
+        "hold window must keep the workload: {status}"
+    );
+    if let Some(worker) = fx.engine.spawns.get_mut(&worker_id) {
+        worker.detached_at = Some(std::time::Instant::now() - Duration::from_secs(5));
+    }
+    fx.engine.reconcile_spawns();
+    let status = fx.wait_exited(&worker_id, &lease);
+    assert_eq!(status["state"], json!("exited"), "{status}");
+}
+
+#[test]
+fn daemon_spawn_slow_consumer_does_not_block_daemon() {
+    let mut fx = SpawnFixture::new();
+    let (in_read, mut in_write) = cloexec_pipe();
+    let (out_read, out_write) = cloexec_pipe();
+    let err_write = out_write.try_clone().unwrap();
+    let reply = fx
+        .start(
+            7,
+            vec![b"/bin/cat".to_vec()],
+            "stdio",
+            vec![
+                OwnedFd::from(in_read),
+                OwnedFd::from(out_write),
+                OwnedFd::from(err_write),
+            ],
+            json!({}),
+        )
+        .unwrap();
+    let Reply::Value(started) = reply else {
+        panic!("expected value reply");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    let total = 8 * 1024 * 1024usize;
+    let writer = thread::spawn(move || {
+        let chunk = vec![0x5au8; 65536];
+        let mut written = 0usize;
+        while written < total {
+            if in_write.write_all(&chunk).is_err() {
+                break;
+            }
+            written += chunk.len();
+        }
+        drop(in_write);
+        written
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    let began = std::time::Instant::now();
+    let status = fx.status(&worker_id, &lease).unwrap();
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "status blocked behind slow consumer"
+    );
+    assert_eq!(status["state"], json!("running"));
+    let got = read_exact_deadline(&out_read, total, Duration::from_secs(15));
+    assert_eq!(got.len(), total);
+    assert_eq!(writer.join().unwrap(), total);
+    let status = fx.wait_exited(&worker_id, &lease);
+    assert_eq!(status["exit_code"], json!(0));
 }

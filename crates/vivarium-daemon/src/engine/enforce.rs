@@ -332,6 +332,8 @@ impl<B: Backend> Engine<B> {
         self.reload_pending_history(now);
         vivarium_sys::reap_deferred_commands();
         self.reconcile_execs();
+        self.reconcile_spawns();
+        self.reconcile_spawns();
         self.reconcile_orphaned_starts();
         self.retry_pending_restore(now);
         self.update_gate_tracking();

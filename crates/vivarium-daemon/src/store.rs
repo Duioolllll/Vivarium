@@ -726,6 +726,23 @@ impl Store {
             tx.pragma_update(None, "user_version", 10)?;
             tx.commit()?;
         }
+        // v0.2 exec2 (migration 11): DaemonSpawn exit delivery. The
+        // supervisor's status file is consumed once by daemon tick
+        // reconciliation into this table so `worker.status` keeps
+        // answering after a daemon restart (R-6). Additive only.
+        if version < 11 {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS spawn_exits (
+                     worker_id TEXT PRIMARY KEY,
+                     exit_code INTEGER,
+                     signal INTEGER,
+                     raw_status INTEGER NOT NULL
+                 );",
+            )?;
+            tx.pragma_update(None, "user_version", 11)?;
+            tx.commit()?;
+        }
         Ok(Self(db))
     }
 
@@ -946,6 +963,114 @@ impl Store {
             params![agent.0, cgroup, cgroup_inode as i64],
         )?;
         Ok(())
+    }
+
+    /// Persist the DaemonSpawn (Supervised leg) ownership row before
+    /// GO: root identity is the supervisor process (ARCH §3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_supervised_ownership(
+        &self,
+        agent: &AgentId,
+        generation: i64,
+        owner_nonce: &str,
+        boot_id: &str,
+        supervisor_pid: u32,
+        supervisor_start_ticks: u64,
+        cgroup: &str,
+        cgroup_inode: Option<u64>,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO agent_ownership
+                 (agent, generation, placement, launch, leg, owner_nonce,
+                  boot_id, cgroup_inode, host_cgroup, root_pid,
+                  root_start_ticks, cgroup)
+             VALUES (?1, ?2, 'standalone', 'daemon_spawn', 'supervised',
+                     ?3, ?4, ?8, NULL, ?5, ?6, ?7)
+             ON CONFLICT (agent) DO UPDATE SET
+                 generation = excluded.generation,
+                 placement = excluded.placement,
+                 launch = excluded.launch,
+                 leg = excluded.leg,
+                 owner_nonce = excluded.owner_nonce,
+                 boot_id = excluded.boot_id,
+                 cgroup_inode = excluded.cgroup_inode,
+                 root_pid = excluded.root_pid,
+                 root_start_ticks = excluded.root_start_ticks,
+                 cgroup = excluded.cgroup",
+            params![
+                agent.0,
+                generation,
+                owner_nonce,
+                boot_id,
+                i64::from(supervisor_pid),
+                supervisor_start_ticks as i64,
+                cgroup,
+                cgroup_inode.map(|inode| inode as i64),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every persisted Supervised ownership row (DaemonSpawn recovery).
+    pub fn supervised_ownerships(&self) -> Result<Vec<OwnershipFields>> {
+        let mut statement = self.0.prepare(
+            "SELECT agent, generation, placement, launch, leg, owner_nonce,
+                    boot_id, cgroup_inode, host_cgroup, root_pid,
+                    root_start_ticks, cgroup
+             FROM agent_ownership WHERE leg = 'supervised' ORDER BY agent",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(OwnershipFields {
+                agent: AgentId(row.get(0)?),
+                generation: row.get(1)?,
+                placement: row.get(2)?,
+                launch: row.get(3)?,
+                leg: row.get(4)?,
+                owner_nonce: row.get(5)?,
+                boot_id: row.get(6)?,
+                cgroup_inode: row.get(7)?,
+                host_cgroup: row.get(8)?,
+                root_pid: row.get(9)?,
+                root_start_ticks: row.get(10)?,
+                cgroup: row.get(11)?,
+            })
+        })?;
+        let mut fields = Vec::new();
+        for row in rows {
+            fields.push(row?);
+        }
+        Ok(fields)
+    }
+
+    /// Record a DaemonSpawn workload's delivered exit (migration 11):
+    /// exactly the supervisor status file's outcome, once.
+    pub fn record_spawn_exit(
+        &self,
+        worker_id: &str,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+        raw_status: i32,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO spawn_exits (worker_id, exit_code, signal, raw_status)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (worker_id) DO NOTHING",
+            params![worker_id, exit_code, signal, raw_status],
+        )?;
+        Ok(())
+    }
+
+    /// The recorded exit for a DaemonSpawn worker, if delivered.
+    pub fn spawn_exit(&self, worker_id: &str) -> Result<Option<(Option<i32>, Option<i32>, i32)>> {
+        let row = self
+            .0
+            .query_row(
+                "SELECT exit_code, signal, raw_status FROM spawn_exits WHERE worker_id = ?1",
+                [worker_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row)
     }
 
     /// Fill boot id / cgroup inode for a persisted ownership row when the
@@ -3673,6 +3798,47 @@ mod tests {
             .unwrap();
         let fields = store.ownership_fields(&agent).unwrap().unwrap();
         assert_eq!(fields.cgroup_inode, Some(777));
+    }
+
+    #[test]
+    fn supervised_ownership_and_spawn_exit_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("db")).unwrap();
+        let agent = AgentId("b2c3d4".into());
+        store
+            .record_supervised_ownership(
+                &agent,
+                5,
+                "nonce-sup",
+                "boot-9",
+                5150,
+                1234,
+                "/user.slice/user-1000.slice/vvtest-x.slice/agent-b2c3d4.scope",
+                Some(31337),
+            )
+            .unwrap();
+        let fields = store.ownership_fields(&agent).unwrap().unwrap();
+        assert_eq!(fields.launch, "daemon_spawn");
+        assert_eq!(fields.leg, "supervised");
+        assert_eq!(fields.root_pid, Some(5150));
+        assert_eq!(fields.root_start_ticks, Some(1234));
+        assert_eq!(fields.cgroup_inode, Some(31337));
+        let listed = store.supervised_ownerships().unwrap();
+        assert_eq!(listed, vec![fields]);
+        assert!(store.in_place_ownerships().unwrap().is_empty());
+
+        assert_eq!(store.spawn_exit("spawn-b2c3d4").unwrap(), None);
+        store
+            .record_spawn_exit("spawn-b2c3d4", Some(7), None, 7 << 8)
+            .unwrap();
+        // First delivery wins; a duplicate never rewrites history.
+        store
+            .record_spawn_exit("spawn-b2c3d4", Some(0), None, 0)
+            .unwrap();
+        assert_eq!(
+            store.spawn_exit("spawn-b2c3d4").unwrap(),
+            Some((Some(7), None, 7 << 8))
+        );
     }
 
     #[test]

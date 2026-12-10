@@ -1,6 +1,7 @@
 mod detect;
 mod enforce;
 mod gating;
+mod spawn;
 mod work;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -217,6 +218,12 @@ pub trait Backend: Send + Sync + 'static {
             None => true,
         }
     }
+    /// Program the daemon execs (through the scope) as the
+    /// DaemonSpawn supervisor; it must dispatch `--vivarium-supervise`.
+    /// Tests point this at a fake supervisor.
+    fn supervisor_program(&self) -> PathBuf {
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vivarium"))
+    }
 }
 
 pub struct Launch<'a> {
@@ -340,6 +347,10 @@ struct Engine<B> {
     logged_cgroup_fallback: bool,
     tools_available: [bool; 2],
     last_slow_step: Option<Duration>,
+    /// Live DaemonSpawn workers by worker_id (reservation id).
+    spawns: HashMap<String, spawn::SpawnWorker>,
+    /// RPC client id -> attached spawn worker_id.
+    spawn_attachments: HashMap<u64, String>,
 }
 
 pub(crate) fn timestamp() -> String {
@@ -668,6 +679,8 @@ impl<B: Backend> Engine<B> {
             enforcement_events: HashMap::new(),
             stop_retry: HashMap::new(),
             memory_blocked: Arc::default(),
+            spawns: HashMap::new(),
+            spawn_attachments: HashMap::new(),
             pressure_label: None,
             cpu_weight: None,
             cpu_max: None,
@@ -676,6 +689,7 @@ impl<B: Backend> Engine<B> {
         };
         engine.recover_builds()?;
         engine.recover(&config)?;
+        engine.recover_spawns()?;
         engine.reload_pending_history(Duration::ZERO);
         Ok(engine)
     }
@@ -839,6 +853,16 @@ impl<B: Backend> Engine<B> {
     }
 
     fn handle(&mut self, client: u64, method: &str, params: Value) -> Result<Reply, RpcError> {
+        self.handle_with_fds(client, method, params, Vec::new())
+    }
+
+    fn handle_with_fds(
+        &mut self,
+        client: u64,
+        method: &str,
+        params: Value,
+        fds: Vec<std::os::fd::OwnedFd>,
+    ) -> Result<Reply, RpcError> {
         let value = match method {
             "ls" | "top" => json!(self
                 .agents
@@ -852,6 +876,20 @@ impl<B: Backend> Engine<B> {
             "exec.prepare" => {
                 let prepared = parse(params).and_then(|request| self.exec_prepare(request))?;
                 return Ok(Reply::Value(prepared));
+            }
+            "worker.start" => {
+                return self.worker_start(client, params, fds);
+            }
+            "worker.signal" => {
+                let done = parse(params).and_then(|request| self.worker_signal(request))?;
+                return Ok(Reply::Value(done));
+            }
+            "worker.status" => {
+                let status = parse(params).and_then(|request| self.worker_status(request))?;
+                return Ok(Reply::Value(status));
+            }
+            "worker.attach_client" => {
+                return self.worker_attach_client(client, params, fds);
             }
             "gate.started" => {
                 self.start_build(client, parse(params)?)
@@ -883,6 +921,101 @@ impl<B: Backend> Engine<B> {
         Ok(Reply::Value(value))
     }
 
+    /// Shared admission core for exec launches (InPlaceExec here,
+    /// DaemonSpawn in `spawn`): config/reserve/capacity, then ONE
+    /// persisted reservation create+fit+claim (A-4: claim adds no
+    /// second R_i). `replay=true` means the idempotency key already
+    /// claimed this launch; the caller rebuilds its reply from the
+    /// persisted row and must claim nothing new.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_exec_reservation(
+        &mut self,
+        agent: &str,
+        worktree: &Path,
+        pid: u32,
+        idempotency_key: &str,
+        hash_extra: &str,
+        prefix: &str,
+        now: i64,
+    ) -> Result<
+        (
+            crate::store::ReservationRecord,
+            String,
+            String,
+            u64,
+            Config,
+            bool,
+        ),
+        RpcError,
+    > {
+        let config = load_config(&self.paths.config, Some(worktree)).map_err(public_error)?;
+        let reserve = config
+            .agents
+            .get(agent)
+            .and_then(|provider| provider.memory_reserve_mb)
+            .map(|mb| mb * MIB)
+            .unwrap_or_else(|| config.admission.estimate_bytes(None));
+        let reserve = config.admission.floor_bytes(reserve).max(MIB);
+        let sample = self.sample_admission_memory();
+        let memory = self.admission.check_memory(&sample, Some(reserve));
+        if memory.exceeds_capacity(reserve) {
+            return Err(RpcError::new(
+                RpcErrorCode::Capacity.code(),
+                format!("capacity: {}", memory.capacity_diagnostic()),
+            ));
+        }
+        let mut params_hash = exec_params_hash(agent, worktree, pid, reserve);
+        if !hash_extra.is_empty() {
+            params_hash = format!("{params_hash}:{hash_extra}");
+        }
+        let candidate = random_hex(6).map_err(public_error)?;
+        let mut agent_id = candidate.clone();
+        let reservation_id = format!("{prefix}-{candidate}");
+        let lease_token = random_hex(16).map_err(public_error)?;
+        let record = self
+            .store
+            .create_reservation(
+                NewReservation {
+                    id: Some(reservation_id),
+                    reserved_bytes: reserve,
+                    ttl_s: Some(RESERVATION_TTL_DEFAULT_S),
+                    lease_token_hash: Some(lease_token.clone()),
+                    idempotency_key: Some(idempotency_key.to_owned()),
+                    params_hash: Some(params_hash),
+                },
+                now,
+            )
+            .map_err(reservation_rpc)?;
+        // A replay returns the creation-time snapshot; re-read the
+        // row so progression is judged on current state.
+        let current = self
+            .store
+            .reservation(&record.id)
+            .map_err(reservation_rpc)?
+            .ok_or_else(|| RpcError::domain("exec reservation vanished"))?;
+        if let Some(original) = current.id.strip_prefix(&format!("{prefix}-")) {
+            agent_id = original.to_string();
+        }
+        if current.state != vivarium_core::runtime_model::ReservationState::Queued {
+            let lease = current.lease_token_hash.clone().unwrap_or_default();
+            return Ok((current, lease, agent_id, reserve, config, true));
+        }
+        let fitted = self
+            .store
+            .fit_reservation(&current.id, Some(current.generation), now)
+            .map_err(reservation_rpc)?;
+        let claimed = self
+            .store
+            .claim_reservation(
+                &current.id,
+                Some(&lease_token),
+                Some(fitted.generation),
+                now,
+            )
+            .map_err(reservation_rpc)?;
+        Ok((claimed, lease_token, agent_id, reserve, config, false))
+    }
+
     /// Admission + reservation claim for `vivarium exec`
     /// (Standalone × InPlaceExec, ARCH §2.4/§4, A-4): probe placement,
     /// check capacity, create+fit+claim ONE persisted reservation
@@ -909,93 +1042,39 @@ impl<B: Backend> Engine<B> {
             ));
         }
         let adapter = adapter_id_for(&request.agent);
-        let config =
-            load_config(&self.paths.config, Some(&request.worktree)).map_err(public_error)?;
-        let reserve = config
-            .agents
-            .get(&request.agent)
-            .and_then(|provider| provider.memory_reserve_mb)
-            .map(|mb| mb * MIB)
-            .unwrap_or_else(|| config.admission.estimate_bytes(None));
-        let reserve = config.admission.floor_bytes(reserve).max(MIB);
-        let sample = self.sample_admission_memory();
-        let memory = self.admission.check_memory(&sample, Some(reserve));
-        if memory.exceeds_capacity(reserve) {
-            return Err(RpcError::new(
-                RpcErrorCode::Capacity.code(),
-                format!("capacity: {}", memory.capacity_diagnostic()),
+        let now = chrono::Utc::now().timestamp();
+        let (claimed, lease_token, agent_id, reserve, config, replay) = self
+            .admit_exec_reservation(
+                &request.agent,
+                &request.worktree,
+                request.pid,
+                &request.idempotency_key,
+                "",
+                "exec",
+                now,
+            )?;
+        if replay {
+            // Already claimed (idempotent retry): rebuild the reply
+            // from the persisted ownership row, claiming nothing new.
+            let agent = AgentId(agent_id.clone());
+            let fields = self
+                .store
+                .ownership_fields(&agent)
+                .map_err(public_error)?
+                .ok_or_else(|| RpcError::domain("exec ownership row missing"))?;
+            return Ok(exec_prepare_reply(
+                &agent_id,
+                &claimed.id,
+                fields.generation,
+                claimed.reserved_bytes,
+                fields.owner_nonce.clone().unwrap_or_default(),
+                claimed.lease_token_hash.clone().unwrap_or_default(),
+                &adapter,
+                request.io_mode.clone(),
+                fields.cgroup.clone().unwrap_or_default(),
+                &config.slice,
             ));
         }
-        let now = chrono::Utc::now().timestamp();
-        let params_hash = exec_params_hash(&request.agent, &request.worktree, request.pid, reserve);
-        // One reservation per exec invocation. The idempotency key
-        // replays the same row instead of reserving twice (A-4).
-        let candidate = random_hex(6).map_err(public_error)?;
-        let mut agent_id = candidate.clone();
-        let (claimed, lease_token) = {
-            let reservation_id = format!("exec-{candidate}");
-            let lease_token = random_hex(16).map_err(public_error)?;
-            let record = self
-                .store
-                .create_reservation(
-                    NewReservation {
-                        id: Some(reservation_id),
-                        reserved_bytes: reserve,
-                        ttl_s: Some(RESERVATION_TTL_DEFAULT_S),
-                        lease_token_hash: Some(lease_token.clone()),
-                        idempotency_key: Some(request.idempotency_key.clone()),
-                        params_hash: Some(params_hash.clone()),
-                    },
-                    now,
-                )
-                .map_err(reservation_rpc)?;
-            // A replay returns the creation-time snapshot; re-read the
-            // row so progression is judged on current state.
-            let current = self
-                .store
-                .reservation(&record.id)
-                .map_err(reservation_rpc)?
-                .ok_or_else(|| RpcError::domain("exec reservation vanished"))?;
-            if let Some(original) = current.id.strip_prefix("exec-") {
-                agent_id = original.to_string();
-            }
-            if current.state != vivarium_core::runtime_model::ReservationState::Queued {
-                // Already claimed (idempotent retry): rebuild the reply
-                // from the persisted ownership row, claiming nothing new.
-                let agent = AgentId(agent_id.clone());
-                let fields = self
-                    .store
-                    .ownership_fields(&agent)
-                    .map_err(public_error)?
-                    .ok_or_else(|| RpcError::domain("exec ownership row missing"))?;
-                return Ok(exec_prepare_reply(
-                    &agent_id,
-                    &current.id,
-                    fields.generation,
-                    current.reserved_bytes,
-                    fields.owner_nonce.clone().unwrap_or_default(),
-                    current.lease_token_hash.clone().unwrap_or_default(),
-                    &adapter,
-                    request.io_mode.clone(),
-                    fields.cgroup.clone().unwrap_or_default(),
-                    &config.slice,
-                ));
-            }
-            let fitted = self
-                .store
-                .fit_reservation(&current.id, Some(current.generation), now)
-                .map_err(reservation_rpc)?;
-            let claimed = self
-                .store
-                .claim_reservation(
-                    &current.id,
-                    Some(&lease_token),
-                    Some(fitted.generation),
-                    now,
-                )
-                .map_err(reservation_rpc)?;
-            (claimed, lease_token)
-        };
         let agent = AgentId(agent_id.clone());
         let evidence = vivarium_sys::procfs::evidence(request.pid)
             .ok()

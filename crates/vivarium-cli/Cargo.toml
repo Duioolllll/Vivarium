@@ -17,6 +17,7 @@ toml.workspace = true
 vivarium-core.workspace = true
 vivarium-daemon.workspace = true
 vivarium-sys.workspace = true
+vivarium-providers = { path = "../vivarium-providers" }
 clap = { version = "~4.5.0", features = ["derive", "env"] }
 crossterm = "0.28"
 ratatui = "0.29"

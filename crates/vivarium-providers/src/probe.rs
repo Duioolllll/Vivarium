@@ -15,6 +15,8 @@
 //! `version = None` (the executable itself is still reported found).
 
 use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -30,7 +32,7 @@ pub(crate) const DEFAULT_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_VERSION_OUTPUT: u64 = 64 * 1024;
 
 /// True when `path` is a regular file with any execute bit (unix).
-pub(crate) fn is_executable_file(path: &Path) -> bool {
+pub fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -47,13 +49,21 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 /// path separator (absolute or multi-component) is checked directly;
 /// otherwise `env.path_dirs` are searched in order.
 pub(crate) fn locate(env: &DetectEnv) -> Option<PathBuf> {
-    let candidate = Path::new(&env.executable_name);
-    if candidate.is_absolute() || candidate.components().count() > 1 {
-        return is_executable_file(candidate).then(|| candidate.to_path_buf());
+    locate_executable(Path::new(&env.executable_name), &env.path_dirs)
+}
+
+/// The one executable-location rule shared by every caller (providers
+/// detect, daemon detection/identity, CLI init detection): a path-like
+/// name (absolute or multi-component) is checked directly, a bare name
+/// is searched in `path_dirs` in order, and only a regular file with an
+/// execute bit counts. Locating never runs the candidate.
+pub fn locate_executable(name: &Path, path_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if name.is_absolute() || name.components().count() > 1 {
+        return is_executable_file(name).then(|| name.to_path_buf());
     }
-    env.path_dirs
+    path_dirs
         .iter()
-        .map(|dir| dir.join(&env.executable_name))
+        .map(|dir| dir.join(name))
         .find(|path| is_executable_file(path))
 }
 
@@ -76,30 +86,80 @@ pub(crate) fn probe_version_with(
 ) -> Option<String> {
     let deadline = Instant::now() + timeout;
     let mut child = spawn_version(exe, deadline)?;
+    let mut out = child.stdout.take()?;
+    set_nonblocking(&out);
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut eof = false;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+        if !eof {
+            match out.read(&mut buf) {
+                Ok(0) => eof = true,
+                Ok(count) => {
+                    let room = (MAX_VERSION_OUTPUT as usize).saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&buf[..count.min(room)]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    kill_group(&mut child);
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(5));
             }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if eof {
+                    break status;
+                }
+                // The child exited but a grandchild may still hold the
+                // pipe open; keep draining only until the deadline.
+            }
+            Ok(None) => {}
             Err(_) => return None,
         }
+        if Instant::now() >= deadline {
+            kill_group(&mut child);
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     };
     if !status.success() {
         return None;
     }
-    let mut text = String::new();
-    let out = child.stdout.take()?;
-    let _ = out
-        .take(MAX_VERSION_OUTPUT)
-        .read_to_string(&mut text)
-        .ok()?;
-    parse(&text)
+    parse(std::str::from_utf8(&bytes).ok()?)
+}
+
+/// Put the probe stdout pipe into nonblocking mode so the read loop can
+/// enforce its deadline even when a grandchild holds the write end open.
+#[cfg(unix)]
+fn set_nonblocking(out: &std::process::ChildStdout) {
+    // SAFETY: fd is a live pipe read end owned by `out`; fcntl only
+    // toggles O_NONBLOCK on it.
+    unsafe {
+        let fd = out.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn set_nonblocking(_out: &std::process::ChildStdout) {}
+
+/// Kill the probe child's whole process group (the child is spawned as
+/// a group leader), so a grandchild keeping stdout open cannot outlive
+/// the deadline. Falls back to killing just the child off-unix.
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: negative pid targets the child's own process group,
+        // whose leader pid is the (live or zombie) child. ESRCH when the
+        // group is already gone is harmless.
+        let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    }
+    let _ = child.kill();
 }
 
 /// `ETXTBSY` (26 on Linux and the BSDs). `io::ErrorKind::ExecutableFileBusy`
@@ -114,13 +174,15 @@ const ETXTBSY: i32 = 26;
 /// is final.
 fn spawn_version(exe: &Path, deadline: Instant) -> Option<std::process::Child> {
     loop {
-        match Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        command.process_group(0);
+        match command.spawn() {
             Ok(child) => return Some(child),
             Err(error)
                 if error.raw_os_error() == Some(ETXTBSY) && Instant::now() < deadline =>
@@ -253,6 +315,26 @@ mod tests {
     }
 
     #[test]
+    fn locate_executable_direct_semantics() {
+        let dir = tempdir("locate-direct");
+        let exe = script(&dir, "codex", "#!/bin/sh\nexit 99\n");
+        let dirs = vec![dir.clone()];
+        assert_eq!(
+            locate_executable(Path::new("codex"), &dirs),
+            Some(exe.clone())
+        );
+        assert_eq!(locate_executable(Path::new("missing"), &dirs), None);
+        assert_eq!(
+            locate_executable(&exe, &[]),
+            Some(exe.clone()),
+            "absolute path is checked directly, dirs ignored"
+        );
+        let missing_abs = dir.join("nope");
+        assert_eq!(locate_executable(&missing_abs, &dirs), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn probe_version_parses_banner_and_bounds_slow_binaries() {
         let dir = tempdir("version");
         let fast = script(&dir, "codex", "#!/bin/sh\necho 'codex-cli 0.172.0'\n");
@@ -312,6 +394,44 @@ mod tests {
         );
         // The shared parser still rejects the sentence-final period.
         assert_eq!(probe_version(&exe, Duration::from_secs(5)), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_version_bounds_grandchild_holding_stdout() {
+        // The shell exits after printing, but its `sleep` grandchild
+        // inherits stdout and holds the pipe open. The probe must still
+        // return at its deadline (and kill the group), not block in read.
+        let dir = tempdir("grandchild");
+        let pidfile = dir.join("grandchild.pid");
+        let exe = script(
+            &dir,
+            "holder",
+            &format!(
+                "#!/bin/sh\nsleep 3600 & echo $! > {} ; echo 'holder-cli 1.2.3'\n",
+                pidfile.display()
+            ),
+        );
+        let started = Instant::now();
+        assert_eq!(probe_version(&exe, Duration::from_millis(300)), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "probe must stay bounded with a grandchild holding stdout, took {:?}",
+            started.elapsed()
+        );
+        let pid: i32 = fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "grandchild {pid} must be killed with the probe group"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -183,7 +183,8 @@ impl Draft {
         let recommendation = machine.recommend(config.admission);
         let configured = table.get("agents").and_then(Value::as_table);
         let search_path = std::env::var_os("PATH").unwrap_or_default();
-        let mut names: BTreeSet<&str> = detect::TOOLS.iter().map(|(name, _)| *name).collect();
+        let tools = detect::tools();
+        let mut names: BTreeSet<&str> = tools.iter().map(|(name, _)| *name).collect();
         if let Some(configured) = configured {
             names.extend(configured.keys().map(String::as_str));
         }

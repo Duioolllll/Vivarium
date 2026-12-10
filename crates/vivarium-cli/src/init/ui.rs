@@ -480,7 +480,7 @@ impl Wizard {
                 );
                 let agents = self.draft.agents.iter().map(|agent| {
                     let mark = if agent.selected { "x" } else { " " };
-                    let label = super::detect::TOOLS
+                    let label = super::detect::tools()
                         .iter()
                         .find(|(name, _)| *name == agent.name)
                         .map_or(agent.name.as_str(), |(_, label)| *label);

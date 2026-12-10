@@ -1,11 +1,12 @@
 //! Daemon-side provider boundary for restart-after-eviction (W-3, W-4,
 //! D50, D84, D85, D91).
 //!
-//! This is the ONLY daemon module that imports `vivarium-providers`. It
+//! This is the only daemon module that constructs provider adapters. It
 //! owns adapter lookup by the configured provider name and the
 //! conversions between daemon records and the contract's
-//! `LaunchRequest`/`ResumeRequest`. Engine code calls this module; no
-//! other daemon file learns provider names or adapter details. The v0.1
+//! `LaunchRequest`/`ResumeRequest`. Engine code calls this module for
+//! adapter construction; store.rs and engine/work.rs also refer to
+//! provider types (RestartKind, ResumeUnsupported) for persistence. The v0.1
 //! launch path (`prepare_command`) is not rewired through adapters: an
 //! adapter's `build` is consulted only for a `CallerProvided` session id,
 //! and an adapter's `resume` plan only replaces the argv when one exists.
@@ -245,25 +246,9 @@ pub(crate) fn launch_request(
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
 fn detection_in(path_dirs: &[PathBuf], name: &str) -> Detection {
-    let candidate = Path::new(name);
-    let resolved = if candidate.is_absolute() || candidate.components().count() > 1 {
-        candidate.to_path_buf()
-    } else {
-        path_dirs
-            .iter()
-            .map(|dir| dir.join(name))
-            .find(|path| is_executable_file(path))
-            .unwrap_or_else(|| candidate.to_path_buf())
-    };
     Detection {
-        executable: is_executable_file(&resolved).then_some(resolved),
+        executable: vivarium_providers::locate_executable(Path::new(name), path_dirs),
         version: None,
     }
 }

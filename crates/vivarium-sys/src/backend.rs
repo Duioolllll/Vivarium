@@ -1143,7 +1143,9 @@ mod contract_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        format!("vvtest-p2backend-{}-{salt:x}.slice", std::process::id())
+        // `_` inside the unique part: each `-` is a systemd slice parent
+        // level, so a dashed suffix leaves an empty per-run parent slice.
+        format!("vvtest-p2backend-{}_{salt:x}.slice", std::process::id())
     }
 
     fn slice_control_group(name: &str) -> Option<String> {

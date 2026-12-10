@@ -111,7 +111,10 @@ impl DaemonFixture {
         }
         // Private global config (D93): the slice name comes from this
         // trusted-global key only, never from a repository config/env.
-        let slice = format!("vvtest-p2gate-{}.slice", unique_suffix());
+        // `_`, not `-`, inside the unique part: systemd treats every `-` in a
+        // slice name as a parent level, so a dashed suffix left one empty
+        // per-run parent slice (`vvtest-p2-<pid>.slice`) active per run.
+        let slice = format!("vvtest-p2gate-{}.slice", unique_suffix().replace('-', "_"));
         start_test_slice(&slice);
         let config_dir = directory.path().join("config/vivarium");
         fs::create_dir_all(&config_dir).unwrap();

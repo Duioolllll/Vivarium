@@ -117,7 +117,10 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!("vsy-{key}"));
         DirBuilder::new().mode(0o700).create(&root).unwrap();
         let agent = AgentId(format!("vivarium-test-{key}"));
-        let slice = format!("vvtest-p2-{key}.slice");
+        // `_`, not `-`, inside the unique part: systemd treats every `-` in a
+        // slice name as a parent level, so a dashed suffix left one empty
+        // per-run parent slice (`vvtest-p2-<pid>.slice`) active per run.
+        let slice = format!("vvtest-p2-{}.slice", key.replace('-', "_"));
         start_test_slice(&slice);
         Self { root, agent, slice }
     }

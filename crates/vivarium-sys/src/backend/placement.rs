@@ -720,8 +720,12 @@ pub fn read_facts(
                         .join(root.strip_prefix("/").unwrap_or(root));
                     path_is_ancestor_or_same(&root_abs, &host_abs)
                         // SP-5 prototype form: a filesystem-absolute
-                        // path under the cgroup root.
-                        || path_is_ancestor_or_same(root, &host_abs)
+                        // path strictly under the cgroup root. A path
+                        // at or above the cgroup root (e.g. `/sys`)
+                        // must not delegate the whole hierarchy.
+                        || (root != &source.cgroup_root
+                            && path_is_ancestor_or_same(&source.cgroup_root, root)
+                            && path_is_ancestor_or_same(root, &host_abs))
                 });
                 let mut procs = subtree_procs(&host_abs);
                 if source.probe_pid != pid {
@@ -1352,6 +1356,23 @@ mod tests {
         let host_abs = tree.source.cgroup_root.join(SCOPE.trim_start_matches('/'));
         let plan = probe_nested_with_roots(&tree, std::slice::from_ref(&host_abs)).unwrap();
         assert_eq!(plan.kind, PlacementKind::Nested);
+        // A filesystem path at or above the cgroup root is not the
+        // prototype form: it must not delegate the whole hierarchy
+        // (config validation accepts e.g. `/sys` as a cgroup path).
+        for parent in [false, true] {
+            let tree = fake_tree(&scope_nodes(&procs), scope_tree(false), MOUNTINFO_V2, false);
+            let root = &tree.source.cgroup_root;
+            let above = if parent {
+                root.parent().unwrap().to_path_buf()
+            } else {
+                root.clone()
+            };
+            assert_eq!(
+                probe_nested_with_roots(&tree, std::slice::from_ref(&above)).unwrap_err(),
+                vec!["not_delegated"],
+                "root {above:?}"
+            );
+        }
         // A non-matching root still refuses with `not_delegated`.
         let tree = fake_tree(&scope_nodes(&procs), scope_tree(false), MOUNTINFO_V2, false);
         assert_eq!(

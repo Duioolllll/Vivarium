@@ -12,6 +12,7 @@ thiserror.workspace = true
 anyhow.workspace = true
 vivarium-core.workspace = true
 vivarium-sys.workspace = true
+vivarium-providers = { path = "../vivarium-providers" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 getrandom = "0.2"
@@ -19,3 +20,7 @@ libc = "0.2"
 toml.workspace = true
 
 tempfile = "3"
+
+[dev-dependencies]
+# Test-only: the W-4 end-to-end tests exec the real mock-agent binary.
+vivarium-mock-agent = { path = "../vivarium-mock-agent" }

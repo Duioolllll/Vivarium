@@ -573,6 +573,8 @@ impl PlacementProber for FakeBackend {
             admission_domains: state.domains.keys().cloned().collect(),
             accounting_domain: accounting,
             host_oom_policy: None,
+            fingerprint: None,
+            forced_in_place_exec: ctx.tracks_pid,
         })
     }
 

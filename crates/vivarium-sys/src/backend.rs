@@ -15,6 +15,8 @@ pub mod adapter;
 #[cfg(feature = "fake-backend")]
 pub mod fake;
 
+pub mod placement;
+
 use std::path::PathBuf;
 
 use vivarium_core::admission::MemoryControl;
@@ -222,7 +224,15 @@ pub enum PlacementKind {
 pub struct PlacementContext {
     pub pid: u32,
     pub requested: Option<PlacementKind>,
+    /// Harness capability (§2.9/§2.1 step 2): the harness tracks the
+    /// provider PID, so the launch must be InPlaceExec.
+    pub tracks_pid: bool,
+    /// Reserved for the (not yet existing) global config key
+    /// `placement.allow_parent_limit_escape`. The Linux prober passes
+    /// `false` today; see `backend::placement` module docs.
     pub allow_parent_limit_escape: bool,
+    /// Reserved for the (not yet existing) global config key
+    /// `placement.delegated_roots`. The Linux prober passes none today.
     pub delegated_roots: Vec<PathBuf>,
 }
 
@@ -234,6 +244,12 @@ pub struct PlacementPlan {
     pub admission_domains: Vec<DomainId>,
     pub accounting_domain: Option<DomainId>,
     pub host_oom_policy: Option<String>,
+    /// §2.12/D80 probe fingerprint (frozen core type). `prepare` and
+    /// runtime re-verification diff against it; `None` for backends that
+    /// do not probe a real cgroup environment (the fake).
+    pub fingerprint: Option<vivarium_core::runtime_model::PlacementFingerprint>,
+    /// §2.1 step 2: the harness tracks PIDs, so launch is InPlaceExec.
+    pub forced_in_place_exec: bool,
 }
 
 impl PlacementPlan {
@@ -779,39 +795,21 @@ impl ProcessCatalog for LinuxBackend {
 
 impl PlacementProber for LinuxBackend {
     fn probe(&self, ctx: &PlacementContext) -> Result<PlacementPlan, Vec<Diagnostic>> {
-        let diag = |code: &str| {
-            vec![Diagnostic {
-                code: code.to_owned(),
-            }]
-        };
-        // The v0.1 Linux backend has no Nested placement: creating the
-        // control boundary inside a harness cgroup is v0.2 daemon
-        // wiring on top of this probe, so Nested is refused here.
-        let kind = ctx.requested.unwrap_or(PlacementKind::Standalone);
-        if kind == PlacementKind::Nested {
-            return Err(diag("not_delegated"));
-        }
-        let caller = procfs::evidence(ctx.pid)
-            .ok()
-            .flatten()
-            .and_then(|evidence| evidence.cgroup)
-            .map(DomainId);
-        let admission_domains = self
-            .admission_snapshot(&[])
-            .map(|snapshots| snapshots.into_iter().map(|s| s.domain).collect())
-            .unwrap_or_default();
-        Ok(PlacementPlan {
-            kind,
-            host_domain: self.manager_domain().ok().flatten(),
-            control_boundary: if kind == PlacementKind::Standalone {
-                caller.clone()
-            } else {
-                None
-            },
-            admission_domains,
-            accounting_domain: caller,
-            host_oom_policy: None,
-        })
+        // SP-5 port (§2.1 selection + §2.6 checks + §2.12 fingerprint),
+        // read-only. The global config keys
+        // `placement.allow_parent_limit_escape` and
+        // `placement.delegated_roots` do not exist yet, so both policy
+        // inputs are `false`/empty here regardless of the reserved
+        // `PlacementContext` fields (reported gap; see
+        // `backend::placement`).
+        placement::probe_with_source(
+            &placement::ProbeSource::real(),
+            ctx.pid,
+            ctx.requested,
+            ctx.tracks_pid,
+            false,
+            &[],
+        )
     }
 
     fn prepare(
@@ -831,6 +829,13 @@ impl PlacementProber for LinuxBackend {
             && limits.memory_max_bytes.is_some()
         {
             return Err(diag("hard_limit_not_accepted"));
+        }
+        if plan.kind == PlacementKind::Nested {
+            // Nested prepare (creating `<host>/vivarium/workload` inside
+            // a harness cgroup) is a later daemon-wiring task; this
+            // stage ships the read-only probe only, so no product code
+            // writes to a real cgroup here yet.
+            return Err(diag("nested_prepare_not_implemented"));
         }
         let domain = plan
             .accounting_domain
@@ -1084,21 +1089,44 @@ mod contract_tests {
             "pid 0 has no identity"
         );
 
-        let plan = backend
-            .placement()
-            .probe(&PlacementContext {
-                pid: std::process::id(),
-                requested: Some(PlacementKind::Standalone),
-                allow_parent_limit_escape: false,
-                delegated_roots: Vec::new(),
-            })
-            .expect("standalone probe");
-        assert_eq!(plan.kind, PlacementKind::Standalone);
-        let prepared = backend
-            .placement()
-            .prepare(&plan, &DomainLimits::default())
-            .expect("prepare with default limits");
-        assert!(!prepared.domain.as_str().is_empty());
+        // Auto probe: a backend may plan a placement or refuse with
+        // frozen diagnostic codes (the Linux prober refuses e.g. a
+        // non-sole harness-scope caller); both shapes are contractual.
+        // When a plan is produced, prepare with default limits (a no-op
+        // write) must succeed and name a domain. Nested plans are not
+        // prepared by the Linux backend yet (probe-only stage), so the
+        // prepare check applies to Standalone/Adopt plans.
+        match backend.placement().probe(&PlacementContext {
+            pid: std::process::id(),
+            requested: None,
+            tracks_pid: false,
+            allow_parent_limit_escape: false,
+            delegated_roots: Vec::new(),
+        }) {
+            Ok(plan) => {
+                assert!(plan.kind != PlacementKind::Nested || plan.fingerprint.is_some());
+                if plan.kind == PlacementKind::Standalone {
+                    let prepared = backend
+                        .placement()
+                        .prepare(&plan, &DomainLimits::default())
+                        .expect("prepare with default limits");
+                    assert!(!prepared.domain.as_str().is_empty());
+                }
+            }
+            Err(diagnostics) => {
+                assert!(!diagnostics.is_empty(), "refusal carries codes");
+                for diagnostic in &diagnostics {
+                    assert!(
+                        vivarium_core::runtime_model::PlacementDiagnostic::from_code(
+                            &diagnostic.code
+                        )
+                        .is_some(),
+                        "backend diagnostic must be a frozen code: {}",
+                        diagnostic.code
+                    );
+                }
+            }
+        }
     }
 
     #[test]

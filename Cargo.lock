@@ -1092,6 +1092,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "toml",
+ "vivarium-sys",
 ]
 
 [[package]]

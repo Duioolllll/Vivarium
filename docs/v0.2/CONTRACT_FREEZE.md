@@ -44,6 +44,7 @@
 |---|---|---|---|---|
 | 2026-12-10 | P2-C | `SessionSupport::resume_argv`가 계약 본문에서 항상 `None`을 돌려 adapter가 재개 argv를 줄 수 없음. W-4(세션 재개) 구현 전에 adapter가 채우는 형태로 바꿔야 함 | 추가 변경(기존 호출부 호환 가능) | **반영** (2026-12-10, 사용자 승인 D91, `v02/contract-resume`) |
 | 2026-12-10 | P1-C | trait 문서의 detect "no provider execution" 문구가 ARCH §5의 bounded `--version` probe와 다름 | 문서만 | **반영** (`v02/contract-resume`) |
+| 2026-12-11 | PM (PLATFORM_BACKEND 검증 항목 7) | `ExecutionMode` 필드가 `pub`이고 `Deserialize`가 `validate_combination`을 거치지 않아, 잘못된 조합이 역직렬화로 들어올 수 있음. 역직렬화에서 검증하도록 바꾼다(정상 wire format 불변) | 지금까지 받던 **잘못된** JSON이 거절됨. 정상 producer 중 그런 JSON을 만드는 곳은 없음(검증 예정). 저장 데이터에 잘못된 조합이 있으면 변환·삭제하지 않고 거절과 진단만 | **승인** (2026-12-11, D97). 구현은 pbfix |
 
 ## 변경 기록
 

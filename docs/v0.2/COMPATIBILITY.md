@@ -46,6 +46,8 @@ v0.1 공개 인터페이스를 golden fixture로 고정한다. 이후 변경이 
 | 2026-12-10 | 없음 (최초 고정, `feat/v0.2` @ `9b8f226`에서 통과) | — |
 | 2026-12-10 | **오류 문구 앞에 접두어가 붙음.** v0.1 `cgroup was replaced at {path}` → v0.2 `placement_changed:inode: cgroup was replaced at {path}` (`crates/vivarium-sys/src/cgroup.rs`, Placement 병합 `36b4d2d`). 종료 코드와 RPC 코드는 같음 | 원래 문구는 접두어 뒤에 그대로 남는다. 따라서 부분 문자열로 비교하는 도구는 영향이 없고, 문구 전체가 같아야 하는 비교만 깨진다. D84 fixture는 오류 코드만 고정하므로 이 변경을 잡지 못했다 (리뷰 `p2-compat-lifecycle`). 오류 문구 fixture 보강은 후속 작업 |
 | 2026-12-10 | **다운그레이드(v0.2 → v0.1): 지원 여부 미정. 현재 동작만 기록.** v0.1 바이너리는 v0.2 DB(`user_version=10`)를 오류 없이 연다. 다만 v0.2 전용 상태를 조용히 버리거나 무시한다: `pending_restart`, slot의 v0.2 필드, exec 예약 추적, `agent_ownership` 갱신. v0.2 전용 설정 키(`slice`, `admission.on_capacity_lost`, `scheduler.aging_s`)가 있는 설정 파일은 v0.1이 거부한다 (`deny_unknown_fields`) | 지원할지, "미지원"으로 명시할지는 사용자 결정 대기. 결정 전까지 다운그레이드는 권장하지 않는다 |
+| 2026-12-11 (결정, 구현 대기) | **admission fail-closed (D98).** v0.1은 Vivarium slice의 한도나 사용량을 읽지 못하면 호스트 메모리 기준으로 승인했다. v0.2는 이 경우 신규 실행을 승인하지 않고 대기시킨다. 실행 중인 작업은 종료하지 않는다 | 영향: cgroup 파일을 읽을 수 없는 환경에서 v0.1이면 실행되던 작업이 v0.2에서는 대기한다. doctor와 대기 사유에 `domain_metrics_unavailable`이 표시된다. 측정이 정상으로 돌아오면 자동으로 다시 평가한다. v0.1 고정 테스트 `unreadable_cgroup_uses_host_bounds_for_headroom_and_admission`의 기대값이 바뀐다 (exec3a) |
+| 2026-12-11 (결정, 구현 대기) | **`ExecutionMode` 역직렬화 검증 (D97).** 정상 조합의 JSON 형식은 그대로다. 잘못된 조합은 거절한다 | 영향: 잘못된 조합을 담은 요청이나 저장 데이터는 오류가 된다. 저장 데이터는 변환하거나 삭제하지 않는다. v0.1에는 이 타입이 없으므로 v0.1 사용자에게는 영향이 없다 (pbfix) |
 
 ## `vivarium exec` 지원 상태와 systemd 버전 (D95, D96)
 

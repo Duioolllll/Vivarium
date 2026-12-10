@@ -197,7 +197,7 @@ pub fn populated_of(group: &str) -> Option<bool> {
 fn has_finite_ancestor(root: &Path, group: &str) -> bool {
     let finite = |dir: &Path| {
         ["memory.max", "memory.high"].iter().any(|name| {
-            fs::read_to_string(dir.join(name)).map_or(false, |text| {
+            fs::read_to_string(dir.join(name)).is_ok_and(|text| {
                 let text = text.trim();
                 text != "max" && text.parse::<u64>().is_ok()
             })

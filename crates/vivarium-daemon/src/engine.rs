@@ -929,11 +929,9 @@ impl<B: Backend> Engine<B> {
         let params_hash = exec_params_hash(&request.agent, &request.worktree, request.pid, reserve);
         // One reservation per exec invocation. The idempotency key
         // replays the same row instead of reserving twice (A-4).
-        let mut created = None;
-        let mut agent_id = String::new();
-        for _ in 0..2 {
-            let candidate = random_hex(6).map_err(public_error)?;
-            agent_id = candidate.clone();
+        let candidate = random_hex(6).map_err(public_error)?;
+        let mut agent_id = candidate.clone();
+        let (claimed, lease_token) = {
             let reservation_id = format!("exec-{candidate}");
             let lease_token = random_hex(16).map_err(public_error)?;
             let record = self
@@ -994,11 +992,8 @@ impl<B: Backend> Engine<B> {
                     now,
                 )
                 .map_err(reservation_rpc)?;
-            created = Some((claimed, lease_token));
-            break;
-        }
-        let (claimed, lease_token) =
-            created.ok_or_else(|| RpcError::domain("cannot allocate an exec agent id"))?;
+            (claimed, lease_token)
+        };
         let agent = AgentId(agent_id.clone());
         let evidence = vivarium_sys::procfs::evidence(request.pid)
             .ok()
@@ -1036,7 +1031,7 @@ impl<B: Backend> Engine<B> {
                 now,
                 Some("cannot record exec ownership".into()),
             );
-            return Err(public_error(err.into()));
+            return Err(public_error(err));
         }
         self.admission
             .set_external_reservation(claimed.id.clone(), reserve);

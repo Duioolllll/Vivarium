@@ -859,6 +859,7 @@ impl Store {
     /// workload execs (migration 8, `leg = in_place`). The cgroup inode
     /// is filled later by daemon tracking (`fill_in_place_cgroup`) once
     /// the scope exists.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_in_place_ownership(
         &self,
         agent: &AgentId,

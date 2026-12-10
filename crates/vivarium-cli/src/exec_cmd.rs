@@ -141,9 +141,8 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
     vivarium_sys::tmux::reset_ignored_signals()?;
     let mut cmd = Command::new("systemd-run");
     cmd.args(&argv).current_dir(&worktree);
-    match cmd.exec() {
-        error => bail!("cannot exec through systemd-run: {error}"),
-    }
+    let error = cmd.exec();
+    bail!("cannot exec through systemd-run: {error}")
 }
 
 #[cfg(test)]

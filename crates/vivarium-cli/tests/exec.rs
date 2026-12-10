@@ -862,7 +862,7 @@ fn real_daemon_windows_refusal_and_daemon_absent_paths() {
             .command()
             .args(["ls"])
             .output()
-            .map_or(false, |o| o.status.code() == Some(0));
+            .is_ok_and(|o| o.status.code() == Some(0));
         if ready {
             break;
         }

@@ -71,6 +71,11 @@ const RESPONSE_TIMEOUT: i32 = -32002;
 pub struct RpcError {
     pub code: i32,
     pub message: String,
+    /// Structured refusal detail (D96): `{"code": "<diagnostic>"}`
+    /// for placement/capacity refusals. Additive: v0.1 clients that
+    /// never read `data` keep working from `message` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 impl RpcError {
@@ -86,6 +91,15 @@ impl RpcError {
         Self {
             code,
             message: message.into(),
+            data: None,
+        }
+    }
+
+    pub(crate) fn with_data(code: i32, message: impl Into<String>, data: Value) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: Some(data),
         }
     }
 

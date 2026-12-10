@@ -827,16 +827,19 @@ fn rpc_error_codes_unchanged() {
     let busy = RpcError {
         code: -32001,
         message: "busy".into(),
+        data: None,
     };
     assert!(busy.is_busy() && !busy.is_timeout());
     let timeout = RpcError {
         code: -32002,
         message: "timeout".into(),
+        data: None,
     };
     assert!(timeout.is_timeout() && !timeout.is_busy());
     let domain = RpcError {
         code: -32000,
         message: "domain".into(),
+        data: None,
     };
     assert!(!domain.is_busy() && !domain.is_timeout());
 }

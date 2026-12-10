@@ -256,6 +256,8 @@ pub(crate) struct OwnershipFields {
     pub root_pid: Option<i64>,
     pub root_start_ticks: Option<i64>,
     pub cgroup: Option<String>,
+    pub provider: Option<String>,
+    pub signature: Option<String>,
 }
 
 /// One persisted W-4 restart decision (migration 10), keyed by the
@@ -821,6 +823,33 @@ impl Store {
             tx.pragma_update(None, "user_version", 11)?;
             tx.commit()?;
         }
+        // exec3b/D96: provider + estimator signature columns on
+        // ownership rows (additive; no user_version bump — the v11
+        // pin in the compat suite stays exact). Existence-guarded
+        // so every open is idempotent, including v8-shaped DBs
+        // whose agent_ownership table predates the columns.
+        {
+            let has_table: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_ownership')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_table {
+                for column in ["provider", "signature"] {
+                    let exists: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_ownership') WHERE name = ?1)",
+                        [column],
+                        |row| row.get(0),
+                    )?;
+                    if !exists {
+                        db.execute(
+                            &format!("ALTER TABLE agent_ownership ADD COLUMN {column} TEXT"),
+                            [],
+                        )?;
+                    }
+                }
+            }
+        }
         // M-9 legacy upgrade: rehash any plaintext lease tokens
         // stored by older builds (our tokens are 32 hex chars;
         // digests are 64). Idempotent: hashed rows are skipped.
@@ -950,7 +979,7 @@ impl Store {
             .0
             .query_row(
                 "SELECT generation, placement, launch, leg, owner_nonce, boot_id,
-                        cgroup_inode, host_cgroup, root_pid, root_start_ticks, cgroup
+                        cgroup_inode, host_cgroup, root_pid, root_start_ticks, cgroup, provider, signature
                  FROM agent_ownership WHERE agent = ?1",
                 [&id.0],
                 |row| {
@@ -967,6 +996,8 @@ impl Store {
                         root_pid: row.get(8)?,
                         root_start_ticks: row.get(9)?,
                         cgroup: row.get(10)?,
+                        provider: row.get(11)?,
+                        signature: row.get(12)?,
                     })
                 },
             )
@@ -988,14 +1019,16 @@ impl Store {
         root_pid: u32,
         root_start_ticks: u64,
         cgroup: &str,
+        provider: &str,
+        signature: &str,
     ) -> Result<()> {
         self.0.execute(
             "INSERT INTO agent_ownership
                  (agent, generation, placement, launch, leg, owner_nonce,
                   boot_id, cgroup_inode, host_cgroup, root_pid,
-                  root_start_ticks, cgroup)
+                  root_start_ticks, cgroup, provider, signature)
              VALUES (?1, ?2, 'standalone', 'in_place_exec', 'in_place',
-                     ?3, ?4, NULL, NULL, ?5, ?6, ?7)
+                     ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (agent) DO UPDATE SET
                  generation = excluded.generation,
                  placement = excluded.placement,
@@ -1005,7 +1038,9 @@ impl Store {
                  boot_id = excluded.boot_id,
                  root_pid = excluded.root_pid,
                  root_start_ticks = excluded.root_start_ticks,
-                 cgroup = excluded.cgroup",
+                 cgroup = excluded.cgroup,
+                 provider = excluded.provider,
+                 signature = excluded.signature",
             params![
                 agent.0,
                 generation,
@@ -1014,6 +1049,8 @@ impl Store {
                 i64::from(root_pid),
                 root_start_ticks as i64,
                 cgroup,
+                provider,
+                signature,
             ],
         )?;
         Ok(())
@@ -1024,7 +1061,7 @@ impl Store {
         let mut statement = self.0.prepare(
             "SELECT agent, generation, placement, launch, leg, owner_nonce,
                     boot_id, cgroup_inode, host_cgroup, root_pid,
-                    root_start_ticks, cgroup
+                    root_start_ticks, cgroup, provider, signature
              FROM agent_ownership o WHERE leg = 'in_place'
                AND NOT EXISTS (SELECT 1 FROM reservations r
                                WHERE r.id = 'exec-' || o.agent
@@ -1045,6 +1082,8 @@ impl Store {
                 root_pid: row.get(9)?,
                 root_start_ticks: row.get(10)?,
                 cgroup: row.get(11)?,
+                provider: row.get(12)?,
+                signature: row.get(13)?,
             })
         })?;
         let mut fields = Vec::new();
@@ -1067,7 +1106,7 @@ impl Store {
             .query_row(
                 "SELECT agent, generation, placement, launch, leg, owner_nonce,
                         boot_id, cgroup_inode, host_cgroup, root_pid,
-                        root_start_ticks, cgroup
+                        root_start_ticks, cgroup, provider, signature
                  FROM agent_ownership
                  WHERE leg = 'in_place' AND root_pid = ?1
                    AND root_start_ticks = ?2 AND boot_id = ?3
@@ -1087,6 +1126,8 @@ impl Store {
                         root_pid: row.get(9)?,
                         root_start_ticks: row.get(10)?,
                         cgroup: row.get(11)?,
+                        provider: row.get(12)?,
+                        signature: row.get(13)?,
                     })
                 },
             )
@@ -1124,14 +1165,16 @@ impl Store {
         supervisor_start_ticks: u64,
         cgroup: &str,
         cgroup_inode: Option<u64>,
+        provider: &str,
+        signature: &str,
     ) -> Result<()> {
         self.0.execute(
             "INSERT INTO agent_ownership
                  (agent, generation, placement, launch, leg, owner_nonce,
                   boot_id, cgroup_inode, host_cgroup, root_pid,
-                  root_start_ticks, cgroup)
+                  root_start_ticks, cgroup, provider, signature)
              VALUES (?1, ?2, 'standalone', 'daemon_spawn', 'supervised',
-                     ?3, ?4, ?8, NULL, ?5, ?6, ?7)
+                     ?3, ?4, ?8, NULL, ?5, ?6, ?7, ?9, ?10)
              ON CONFLICT (agent) DO UPDATE SET
                  generation = excluded.generation,
                  placement = excluded.placement,
@@ -1142,7 +1185,9 @@ impl Store {
                  cgroup_inode = excluded.cgroup_inode,
                  root_pid = excluded.root_pid,
                  root_start_ticks = excluded.root_start_ticks,
-                 cgroup = excluded.cgroup",
+                 cgroup = excluded.cgroup,
+                 provider = excluded.provider,
+                 signature = excluded.signature",
             params![
                 agent.0,
                 generation,
@@ -1152,6 +1197,8 @@ impl Store {
                 supervisor_start_ticks as i64,
                 cgroup,
                 cgroup_inode.map(|inode| inode as i64),
+                provider,
+                signature,
             ],
         )?;
         Ok(())
@@ -1162,7 +1209,7 @@ impl Store {
         let mut statement = self.0.prepare(
             "SELECT agent, generation, placement, launch, leg, owner_nonce,
                     boot_id, cgroup_inode, host_cgroup, root_pid,
-                    root_start_ticks, cgroup
+                    root_start_ticks, cgroup, provider, signature
              FROM agent_ownership o WHERE leg = 'supervised'
                AND NOT EXISTS (SELECT 1 FROM reservations r
                                WHERE r.id = 'spawn-' || o.agent
@@ -1183,6 +1230,8 @@ impl Store {
                 root_pid: row.get(9)?,
                 root_start_ticks: row.get(10)?,
                 cgroup: row.get(11)?,
+                provider: row.get(12)?,
+                signature: row.get(13)?,
             })
         })?;
         let mut fields = Vec::new();
@@ -3955,6 +4004,8 @@ mod tests {
                 4242,
                 99,
                 "/user.slice/user-1000.slice/vivarium.slice/agent-a1b2c3.scope",
+                "codex",
+                "sig-a1b2c3",
             )
             .unwrap();
         let fields = store.ownership_fields(&agent).unwrap().unwrap();
@@ -4001,11 +4052,15 @@ mod tests {
                 1234,
                 "/user.slice/user-1000.slice/vvtest-x.slice/agent-b2c3d4.scope",
                 Some(31337),
+                "codex",
+                "sig-b2c3d4",
             )
             .unwrap();
         let fields = store.ownership_fields(&agent).unwrap().unwrap();
         assert_eq!(fields.launch, "daemon_spawn");
         assert_eq!(fields.leg, "supervised");
+        assert_eq!(fields.provider.as_deref(), Some("codex"));
+        assert_eq!(fields.signature.as_deref(), Some("sig-b2c3d4"));
         assert_eq!(fields.root_pid, Some(5150));
         assert_eq!(fields.root_start_ticks, Some(1234));
         assert_eq!(fields.cgroup_inode, Some(31337));
@@ -4136,6 +4191,8 @@ mod tests {
                             7,
                             "/user.slice/x.scope",
                             None,
+                            "codex",
+                            "sig",
                         )
                         .unwrap();
                     store.record_spawn_exit(id, Some(3), None, 3 << 8).unwrap();
@@ -4149,6 +4206,8 @@ mod tests {
                             42,
                             7,
                             "/user.slice/x.scope",
+                            "codex",
+                            "sig",
                         )
                         .unwrap();
                 }

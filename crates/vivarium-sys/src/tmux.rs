@@ -79,6 +79,8 @@ pub(crate) fn create(
     let mut cmd = if scoped {
         let mut tmux_tmp = OsString::from("TMUX_TMPDIR=");
         tmux_tmp.push(dir);
+        // D95: one version decision for every systemd-run path.
+        let no_expand = crate::systemd_run_no_expand_supported();
         let mut cmd = Command::new("systemd-run");
         cmd.args([
             "--user",
@@ -88,18 +90,16 @@ pub(crate) fn create(
             "--property=Delegate=yes",
             "--unit",
             &unit(agent),
-            "--",
-            "/usr/bin/env",
-            "-u",
-            "TMUX",
-            "-u",
-            "TMUX_PANE",
-        ])
-        .arg(scope_argument(&tmux_tmp))
-        .arg(format!("DBUS_SESSION_BUS_ADDRESS={NO_SESSION_BUS}"))
-        .arg("tmux")
-        .args(tmux_args());
-        pane_args = pane_args.map(|arg| scope_argument(&arg));
+        ]);
+        if no_expand {
+            cmd.arg("--expand-environment=no");
+        }
+        cmd.args(["--", "/usr/bin/env", "-u", "TMUX", "-u", "TMUX_PANE"])
+            .arg(crate::systemd_run_escape_arg(&tmux_tmp, no_expand))
+            .arg(format!("DBUS_SESSION_BUS_ADDRESS={NO_SESSION_BUS}"))
+            .arg("tmux")
+            .args(tmux_args());
+        pane_args = pane_args.map(|arg| crate::systemd_run_escape_arg(&arg, no_expand));
         cmd
     } else {
         command(dir)
@@ -137,19 +137,6 @@ pub(crate) fn create(
         return Err(other("tmux did not return a session ID"));
     }
     Ok(session_id)
-}
-
-fn scope_argument(argument: &OsStr) -> OsString {
-    // systemd-run expands command arguments. Double literal dollar signs,
-    // including on releases before --expand-environment was introduced.
-    let mut escaped = Vec::new();
-    for byte in argument.as_bytes() {
-        escaped.push(*byte);
-        if *byte == b'$' {
-            escaped.push(*byte);
-        }
-    }
-    OsString::from_vec(escaped)
 }
 
 #[derive(Debug)]

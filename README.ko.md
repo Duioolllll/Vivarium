@@ -282,7 +282,7 @@ Vivarium은 자체 데이터베이스 기록, tmux 세션 메타데이터, `/pro
 | Aider | 터미널 대기 상태에서 검증됨. Headless 차단: 검증 호스트에 API 키 없음. Aider에는 upstream에 구조화 출력과 세션 ID가 없습니다. |
 | 기타 모든 터미널 CLI | `cmd = "..."`와 함께 `[agents.<name>]`를 추가합니다(generic 어댑터: L1 리소스 제어만). |
 
-위 표의 "검증"은 실제 CLI 자체의 프로토콜을 Vivarium 어댑터 파서로 확인했다는 뜻입니다. Vivarium이 provider 세션 ID를 추적하거나 provider 세션을 직접 재개하는 기능은 아직 없으며 v0.2 이후로 계획되어 있습니다.
+위 표의 "검증"은 실제 CLI 자체의 프로토콜을 Vivarium 어댑터 파서로 확인했다는 뜻입니다. Vivarium이 provider 세션 ID를 추적하거나 provider 세션을 직접 재개하는 기능은 아직 없습니다.
 
 모든 에이전트는 동일한 허용, 빌드 게이트, 압박 처리, 스냅샷, 깨끗한 중지를 적용받습니다. 모든 에이전트에 대해 Vivarium은 tmux 창을 읽습니다. 인식된 승인 프롬프트는 `WaitingInput`으로 표시되고, 한동안 활동이 없으면 `Idle`로 표시됩니다. 어떤 에이전트든 자체 훅으로 `vivarium event`를 사용해 상태를 보고할 수 있습니다.
 

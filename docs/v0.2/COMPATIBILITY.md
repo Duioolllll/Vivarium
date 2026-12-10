@@ -49,6 +49,23 @@ v0.1 공개 인터페이스를 golden fixture로 고정한다. 이후 변경이 
 | 2026-12-11 (결정, 구현 대기) | **admission fail-closed (D98).** v0.1은 Vivarium slice의 한도나 사용량을 읽지 못하면 호스트 메모리 기준으로 승인했다. v0.2는 이 경우 신규 실행을 승인하지 않고 대기시킨다. 실행 중인 작업은 종료하지 않는다 | 영향: cgroup 파일을 읽을 수 없는 환경에서 v0.1이면 실행되던 작업이 v0.2에서는 대기한다. doctor와 대기 사유에 `domain_metrics_unavailable`이 표시된다. 측정이 정상으로 돌아오면 자동으로 다시 평가한다. v0.1 고정 테스트 `unreadable_cgroup_uses_host_bounds_for_headroom_and_admission`의 기대값이 바뀐다 (exec3a) |
 | 2026-12-11 (결정, 구현 대기) | **`ExecutionMode` 역직렬화 검증 (D97).** 정상 조합의 JSON 형식은 그대로다. 잘못된 조합은 거절한다 | 영향: 잘못된 조합을 담은 요청이나 저장 데이터는 오류가 된다. 저장 데이터는 변환하거나 삭제하지 않는다. v0.1에는 이 타입이 없으므로 v0.1 사용자에게는 영향이 없다 (pbfix) |
 
+## 업그레이드 전 백업과 복원
+
+테스트로 확인한 범위: `backup_restore_v6_state_survives_upgrade` (v0.1 v6 DB 픽스처, 데몬이 멈춘 상태에서 복사).
+
+1. daemon을 멈춘다: `systemctl --user stop vivarium.service`. 서비스로 설치하지 않았다면 `vivarium daemon` 프로세스를 끝낸다. `vivarium stop <id>`는 에이전트를 멈추는 명령이라 여기에 해당하지 않는다.
+2. 다음 파일을 두 위치 밖의 날짜별 백업 디렉터리에 복사한다.
+   - `$XDG_STATE_HOME/vivarium/vivarium.sqlite3`. `-wal`·`-shm` 파일이 있으면 함께 복사한다.
+   - `$XDG_CONFIG_HOME/vivarium/vivarium.toml`
+3. 새 버전으로 업그레이드하고 daemon을 시작한다. 시작할 때 DB가 제자리에서 앞으로 마이그레이션된다(현재 `user_version` 11). v0.1의 agents·events·history 행은 그대로 남는다.
+4. 복원하려면 daemon을 멈추고, 백업 파일을 원래 경로에 덮어쓴 뒤 daemon을 다시 시작한다.
+
+검증하지 않은 것:
+- 업그레이드를 시도한 뒤에 만든 백업에서 복원하는 경우
+- daemon이 실행 중일 때 복사한 경우
+
+다운그레이드는 위 "변경 기록"의 2026-12-10 항목대로 지원 여부가 아직 정해지지 않았다. 필요하면 업그레이드 전 백업을 복원하고, 그 백업을 v0.1로 실행한다.
+
 ## `vivarium exec` 지원 상태와 systemd 버전 (D95, D96)
 
 - `vivarium exec` Standalone × InPlaceExec × {Stdio, Tty}: **1단계 완료, 완전 지원 아님.** 실제 systemd/cgroup 끝단 테스트(D93 격리 환경)가 통과하기 전까지 지원 상태로 표시하지 않는다.

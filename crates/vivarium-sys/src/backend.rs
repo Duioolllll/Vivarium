@@ -760,8 +760,14 @@ impl ResourceDomainBackend for LinuxBackend {
 
     fn admission_snapshot(
         &self,
-        _domains: &[DomainId],
+        domains: &[DomainId],
     ) -> Result<Vec<AdmissionDomainSnapshot>, PlatformError> {
+        // Honour the requested scope (trait contract): a non-empty list
+        // returns only those domains (the synthetic host snapshot only
+        // when "/" was requested); empty keeps the legacy full walk.
+        let scoped = |domain: &DomainId| {
+            domains.is_empty() || domains.iter().any(|d| d == domain)
+        };
         let mut snapshots: Vec<AdmissionDomainSnapshot> = cgroup::admission_memory_limits(
             self.manager_group_path().as_deref(),
             self.slice_name(),
@@ -772,15 +778,18 @@ impl ResourceDomainBackend for LinuxBackend {
                 &vivarium_core::admission::AdmissionDomainSnapshot::from_cgroup_limit(limit),
             )
         })
+        .filter(|snapshot| scoped(&snapshot.domain))
         .collect();
-        let host = procfs::host_memory()?;
-        snapshots.push(AdmissionDomainSnapshot {
-            domain: DomainId("/".to_owned()),
-            control: MemoryControl::Max,
-            limit_bytes: None,
-            current_bytes: Metric::Value(host.total.saturating_sub(host.available)),
-            a_bytes: Metric::Value(i128::from(host.available)),
-        });
+        if scoped(&DomainId("/".to_owned())) {
+            let host = procfs::host_memory()?;
+            snapshots.push(AdmissionDomainSnapshot {
+                domain: DomainId("/".to_owned()),
+                control: MemoryControl::Max,
+                limit_bytes: None,
+                current_bytes: Metric::Value(host.total.saturating_sub(host.available)),
+                a_bytes: Metric::Value(i128::from(host.available)),
+            });
+        }
         Ok(snapshots)
     }
 
@@ -1596,6 +1605,38 @@ mod contract_tests {
         fs::write(root.join("memory.max"), "max\n").unwrap();
         fs::write(root.join("cpu.weight"), "heavy\n").unwrap();
         assert!(read_core_limits(root).is_err());
+    }
+
+    #[test]
+    fn admission_snapshot_honours_requested_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        // A request naming only a bogus domain comes back empty — the
+        // requested list scopes the result (trait contract), it is not
+        // a hint the backend may ignore for a full walk plus host.
+        let bogus = backend
+            .resources()
+            .admission_snapshot(&[DomainId("/vvtest-no-such-domain".to_owned())])
+            .unwrap();
+        assert!(
+            bogus.is_empty(),
+            "bogus-only request must scope to empty, got {} snapshots",
+            bogus.len()
+        );
+        // Requesting "/" yields exactly the host snapshot.
+        let host_only = backend
+            .resources()
+            .admission_snapshot(&[DomainId("/".to_owned())])
+            .unwrap();
+        assert_eq!(host_only.len(), 1);
+        assert_eq!(host_only[0].domain.as_str(), "/");
+        // Empty request keeps the legacy full walk (host present).
+        let all = backend.resources().admission_snapshot(&[]).unwrap();
+        assert!(all.iter().any(|s| s.domain.as_str() == "/"));
     }
 
     #[test]

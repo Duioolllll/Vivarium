@@ -296,6 +296,7 @@ fn inherited_sigign_is_reset_for_workload() {
         });
     }
     let mut supervisor = command.spawn().unwrap();
+    drop(command); // close parent stdio copies or EOF never arrives
     slot.go();
     let got =
         String::from_utf8(read_to_eof_deadline(&mut out_read, Duration::from_secs(10))).unwrap();

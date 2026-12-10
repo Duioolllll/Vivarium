@@ -592,7 +592,7 @@ fn read_until(file: &File, needle: &str, timeout: Duration) -> String {
 
 #[test]
 fn exec2_daemon_absent_exits_75() {
-    let fx = Fixture::new();
+    let mut fx = Fixture::new();
     std::fs::remove_file(fx.daemon.socket.clone()).ok();
     fx.daemon.stop.store(true, Ordering::Relaxed);
     let _ = UnixStream::connect(&fx.daemon.socket);
@@ -619,7 +619,7 @@ fn exec2_stdio_cat_echo_and_clean_exit() {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    let stdout = File::from_raw_fd(child.stdout.take().unwrap().into_raw_fd());
+    let stdout = unsafe { File::from_raw_fd(child.stdout.take().unwrap().into_raw_fd()) };
     let payload = b"hello\x00binary\xffworld";
     stdin.write_all(payload).unwrap();
     let got = read_exact(&stdout, payload.len(), Duration::from_secs(10));
@@ -663,14 +663,43 @@ fn exec2_stdio_reconnect_after_daemon_restart() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let stdout = File::from_raw_fd(child.stdout.take().unwrap().into_raw_fd());
+    let stdout = unsafe { File::from_raw_fd(child.stdout.take().unwrap().into_raw_fd()) };
     let text = read_until(&stdout, "started", Duration::from_secs(10));
     assert!(text.contains("started"), "{text}");
     fx.daemon.restart();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(7), "{output:?}");
-    let out = String::from_utf8_lossy(&output.stdout).replace('\r', "");
-    assert!(out.contains("done"), "stdout after restart: {out}");
+    // Drain the taken stdout File until the client exits (its
+    // wait_with_output stdout would be empty by construction).
+    let mut rest = String::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(_) => break,
+            None => {
+                let mut pfd = libc::pollfd {
+                    fd: stdout.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pfd, 1, 100) } > 0 {
+                    let mut buf = [0u8; 4096];
+                    let mut reader = &stdout;
+                    match reader.read(&mut buf) {
+                        Ok(0) => {}
+                        Ok(n) => rest.push_str(&String::from_utf8_lossy(&buf[..n])),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => {}
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "client never exited after restart: {rest:?}"
+                );
+            }
+        }
+    }
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(7), "{status:?}");
+    assert!(rest.contains("done"), "stdout after restart: {rest}");
 }
 
 const TTY_WORKLOAD: &str = r#"import os, shutil, signal, sys
@@ -742,6 +771,7 @@ read_until("echo:hello")
 print("ECHO_OK", flush=True)
 os.write(master, b"\x03")
 rc = proc.wait(timeout=15)
+print(out.decode(errors="replace"), flush=True)
 print(f"HARNESS_RC={rc}", flush=True)
 "#;
 

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -245,7 +245,7 @@ impl LineReader {
                 bytes.extend_from_slice(&line);
                 return Ok((line.len(), std::mem::take(&mut self.pending_fds)));
             }
-            if self.buffer.len() as u64 > MAX_LINE {
+            if self.buffer.len() as u64 >= MAX_LINE {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid JSON-RPC frame length",

@@ -25,14 +25,13 @@ use vivarium_core::admission::Job;
 use vivarium_core::runtime_model::{
     ExecutionMode, IoMode, Launch as LaunchKindModel, Placement, RpcErrorCode,
 };
-use vivarium_core::MIB;
 use vivarium_core::{AgentId, Metric, Priority};
 use vivarium_sys::spawn::{Go, Ready, SpawnSpec};
 
-use super::{exec_params_hash, exec_refusal_detail, public_error, random_hex, Engine, TERM_GRACE};
+use super::{exec_refusal_detail, public_error, random_hex, Engine, TERM_GRACE};
 use crate::integration::{load_config, Paths};
 use crate::rpc::{Reply, RpcError};
-use crate::store::{NewReservation, OwnershipFields, ReservationRecord, RESERVATION_TTL_DEFAULT_S};
+use crate::store::{OwnershipFields, ReservationRecord};
 use vivarium_core::runtime_model::ReservationState;
 
 pub(super) const PTY_HOLD_DEFAULT_S: u64 = 30;
@@ -97,13 +96,13 @@ struct WorkerStart {
 }
 
 #[derive(Deserialize)]
-struct WorkerRef {
+pub(super) struct WorkerRef {
     worker_id: String,
     lease: String,
 }
 
 #[derive(Deserialize)]
-struct WorkerSignal {
+pub(super) struct WorkerSignal {
     worker_id: String,
     lease: String,
     signal: SignalArg,
@@ -478,10 +477,13 @@ impl<B: super::Backend> Engine<B> {
         let boot_id = vivarium_sys::ownership::boot_id().map_err(|e| public_error(e.into()))?;
         let slot_dir = slot_dir_for(&self.paths.runtime, &agent.0);
         let _ = std::fs::remove_dir_all(&slot_dir);
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create_dir_all(&slot_dir)
+        std::fs::create_dir_all(&slot_dir)
             .map_err(|_| RpcError::domain("cannot create spawn slot"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&slot_dir, std::fs::Permissions::from_mode(0o700));
+        }
         let pty = request.io_mode == "pty";
         let (master_file, slave_file) = if pty {
             let (master, slave) =
@@ -528,15 +530,15 @@ impl<B: super::Backend> Engine<B> {
         command.args(&argv).current_dir(&request.worktree);
         if pty {
             let slave = slave_file.expect("pty slave");
-            let clone = |f: &File| {
-                Stdio::from(
-                    f.try_clone()
-                        .map_err(|_| RpcError::domain("pty slave clone")),
-                )
+            let slave_clone = || {
+                slave
+                    .try_clone()
+                    .map(Stdio::from)
+                    .map_err(|_| RpcError::domain("pty slave clone"))
             };
             command
-                .stdin(clone(&slave)?)
-                .stdout(clone(&slave)?)
+                .stdin(slave_clone()?)
+                .stdout(slave_clone()?)
                 .stderr(Stdio::from(slave));
             let master_fd = master_file.as_ref().unwrap().as_raw_fd();
             // SAFETY: dup2 in the forked child is async-signal-safe;
@@ -1426,7 +1428,3 @@ fn reap_child(worker: &mut SpawnWorker) {
         }
     }
 }
-
-// Keep HashMap import used for the Engine fields' type in this module.
-#[allow(dead_code)]
-type _WorkerMap = HashMap<String, SpawnWorker>;

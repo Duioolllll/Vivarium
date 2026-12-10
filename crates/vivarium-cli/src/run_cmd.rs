@@ -182,7 +182,7 @@ fn exit_with(value: &Value) -> i32 {
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&action.sa_mask);
+            libc::sigemptyset(&mut action.sa_mask);
             libc::sigaction(signal, &action, std::ptr::null_mut());
             libc::kill(libc::getpid(), signal);
         }
@@ -274,7 +274,7 @@ pub fn run(agent: String, mode: &str, command: Vec<OsString>) -> Result<i32> {
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("daemon worker.start reply lacks lease_token"))?
         .to_owned();
-    let session = Session {
+    let mut session = Session {
         paths,
         client: Some(client),
         worker_id,

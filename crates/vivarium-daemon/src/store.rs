@@ -2724,7 +2724,7 @@ mod tests {
                     .0
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap();
-                assert_eq!(version_after, 10);
+                assert_eq!(version_after, 11);
                 for table in ["provider_session_ids", "agent_restarts"] {
                     let exists: bool = store
                         .0
@@ -2832,7 +2832,7 @@ mod tests {
                     .0
                     .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap();
-                assert_eq!(version_after, 10, "from version {version}");
+                assert_eq!(version_after, 11, "from version {version}");
 
                 if store.session_id_for_launch(11).unwrap().is_none() {
                     assert_eq!(store.latest_session_id(&agent_id).unwrap(), None);
@@ -3497,7 +3497,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            10
+            11
         );
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": "test", "provider": "test-agent", "repo": "/repo",
@@ -3617,7 +3617,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 10);
+            assert_eq!(version, 11);
             // v0.1 rows are intact.
             assert_eq!(
                 store.agent(&AgentId("old-agent".into())).unwrap().id.0,
@@ -3679,7 +3679,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 10);
+            assert_eq!(version, 11);
             let fields = store
                 .ownership_fields(&AgentId("owned-agent".into()))
                 .unwrap()

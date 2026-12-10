@@ -62,6 +62,8 @@
 ### Phase 2 — Headless 런타임 (B 중심, C)
 
 - `vivarium exec` (Stdio fd 전달), Pty 모드, `vivarium run --mode stdio|pty`
+  - [x] exec 첫 단계: Standalone × InPlaceExec × {Stdio, Tty} (v02/p2-exec1, 2026-12-10). 실 cgroup e2e BLOCKED (slice 이름 고정)
+  - [ ] DaemonSpawn(SCM_RIGHTS), `run --mode pty`, Nested exec, 재연결(R-6)
 - 클라이언트 재연결, 시그널 전달, 종료 코드·시그널 재현, 데몬 부재 시 75
 - Placement 인터페이스와 세 전략 (D44, PL-1~PL-8), INV-6 레그 4종, adopt 재검증
   - [x] probe + §2.1 선택 + dirfd/inode 고정 (v02/p2-placement, 2026-12-10). 읽을 수 없는 `cgroup.type`·조상 한도는 fail-closed 거절

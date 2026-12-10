@@ -18,10 +18,10 @@ use vivarium_core::runtime_model::{CLI_DAEMON_UNAVAILABLE_EXIT_CODE, CLI_REFUSAL
 use vivarium_daemon::{Client, Paths, RpcError};
 
 fn random_hex(bytes: usize) -> Result<String> {
-    let mut buffer = vec![0u8; bytes];
-    getrandom::getrandom(&mut buffer)
-        .map_err(|_| anyhow::anyhow!("cannot generate random bytes"))?;
-    Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
+    // Shared entropy/formatting with vivarium-sys; this call site's
+    // error text ("cannot generate random bytes") is unchanged.
+    vivarium_sys::random_hex_bytes(bytes)
+        .map_err(|_| anyhow::anyhow!("cannot generate random bytes"))
 }
 
 fn hex(bytes: &[u8]) -> String {

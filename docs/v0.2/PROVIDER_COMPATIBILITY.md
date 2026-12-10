@@ -1,11 +1,11 @@
 # Provider 호환성
 
-상태: **조사 완료, 검증 전** (2026-12-09)
+상태: **조사 완료, 검증 결과 §7 (2026-12-11)**
 
 이 문서는 두 열을 구분한다.
 
 - **조사상 가능 수준:** 공식 문서·소스·로컬 `--help`로 확인한, 도달할 수 있는 최대 수준
-- **검증된 수준:** 실제 실행 테스트(V-5)를 통과한 수준. 아직 v0.2 검증 전이므로 지금은 비어 있다
+- **검증된 수준:** 실제 실행 테스트(V-5)를 통과한 수준. §2·§7에 기록한다.
 
 검증되지 않은 provider는 README와 CLI에서 정식 지원으로 표시하지 않는다 (P-3, N-15).
 
@@ -33,7 +33,7 @@ L3는 provider 속성이 아니라 (provider × 하네스) 조합의 속성이�
 | Aider | 0.86.2 Linux (설치됨) | 0.86.2 (2026-02-12) | L1 + 부분 L2 (구조화 출력·세션 ID 없음, upstream 미지원) | L1 부분(0.86.2, 대기 화면 기준) · L2 BLOCKED(API 키 없음). 2026-12-11, §7 | 최선 |
 | Cursor CLI (`cursor-agent`) | 2026.12.04 Linux (설치됨) | 설치 스크립트 2026.12.04 | L2 (문서상, `--help` 미확인) | L1 부분(2026.12.04, 대기 화면 기준) · L2 BLOCKED(미인증). 2026-12-11, §7 | 최선 |
 | Qwen Code | 0.29.7 Linux (설치됨) | 0.29.7 (2026-12-08) | L2 | L1 부분(0.29.7, 대기 화면 기준) · L2 BLOCKED(미인증). 2026-12-11, §7 | 최선 |
-| 사용자 정의 CLI | — | — | L1 | 미검증 | **필수** (L1) |
+| 사용자 정의 CLI | — | — | L1 | L1(generic 어댑터). L2는 upstream 선언이 없으므로 unsupported | **필수** (L1) |
 | `gh copilot` 확장 (구) | 없음 | 2025-10-25 퇴역 (DOCS) | 대상 아님 | — | — |
 
 Release Gate 열 (D73): **필수** = 이 수준을 검증해야 v0.2 릴리스. **최선** = 가능한 범위까지 구현·검증하고, 검증된 항목만 표시. 최종 표는 "실행 가능(L1 launch)"과 "정식 Provider Integration(L2 항목별 verified)"을 별도 열로 나눈다. 실제 AI 호출은 provider당 10회 이내 (D76).
@@ -46,9 +46,9 @@ Release Gate 열 (D73): **필수** = 이 수준을 검증해야 v0.2 릴리스. 
 |---|---|---|---|---|---|---|---|---|
 | headless 진입 | `exec` (LOCAL) | `-p` (LOCAL) | `-p` (SOURCE) / B | `run` (LOCAL) | `-p` (DOCS) | `--message --yes-always` (SOURCE) | `-p` (DOCS) | `-p` (SOURCE) |
 | 구조화 출력 | `exec --json` JSONL (LOCAL); app-server JSON-RPC (experimental) | `--output-format json\|stream-json`, `--input-format stream-json` (LOCAL) | `-o json\|stream-json` (SOURCE) | `run --format json` (LOCAL) | `--output-format json` JSONL + 스키마 파일 (LOCAL/DOCS) | U | `json\|stream-json` (DOCS) | `json\|stream-json` (SOURCE) |
-| 세션 ID 얻는 곳 | `thread.started.thread_id` 이벤트 (DOCS) | 출력의 `session_id`, `--session-id` 지정 (LOCAL) | `init` 이벤트, `--session-id` (SOURCE) | 서버 할당, `-s` 지정·생성 (LOCAL) | `--session-id`/`--name` (DOCS) | U (파일 기록만) | `session_id` 이벤트 (DOCS) | `--session-id`, 이벤트 (SOURCE) |
-| headless 재개 | `exec resume <id>\|--last` (LOCAL) | `-p --resume <id>` / `-c` (LOCAL) | `-r` (LOCAL), `-p`와 조합 ? | `run -s <id>` / `-c` (LOCAL) | `-p --resume=<id>` ? | 부분 (`--restore-chat-history`) | `--resume` ? | `--resume <id> -p` (SOURCE) |
-| 턴 종료 신호 (W-5) | JSONL `turn.completed` ?; notify 훅 (v0.1 사용 중) | `Stop` 훅, stream `result` (DOCS) | hooks (SOURCE) | 이벤트 (DOCS) | 이벤트 스키마 (LOCAL) | U | stream 이벤트 ? | 훅 (SOURCE) |
+| 세션 ID 얻는 곳 | `thread.started.thread_id` 이벤트 (LOCAL) | 출력의 `session_id`, `--session-id` 지정 (LOCAL) | `init` 이벤트, `--session-id` (SOURCE) | 서버 할당, `-s` 지정·생성 (LOCAL) | `session.start`의 `data.sessionId`, `result.sessionId` (LOCAL) | U (파일 기록만) | `session_id` 이벤트 (DOCS) | `--session-id`, 이벤트 (SOURCE) |
+| headless 재개 | `exec resume <id>\|--last` (LOCAL) | `-p --resume <id>` / `-c` (LOCAL) | `-r` (LOCAL), `-p`와 조합 ? | `run -s <id>` / `-c` (LOCAL) | `-p --resume=<id>` (LOCAL) | 부분 (`--restore-chat-history`) | `--resume` ? | `--resume <id> -p` (SOURCE) |
+| 턴 종료 신호 (W-5) | JSONL `turn.completed` (LOCAL); notify 훅 (v0.1 사용 중) | stream `result` (LOCAL), `Stop` 훅 (DOCS) | hooks (SOURCE) | 이벤트 (DOCS) | 이벤트 스키마 (LOCAL) | U | stream 이벤트 ? | 훅 (SOURCE) |
 | 승인 대기 관찰 | app-server `requestApproval` (exec에는 없음) | `PermissionRequest`/`Notification` 훅 (DOCS) | ACP `request_permission` (SOURCE) | API 권한 이벤트 (DOCS) | 훅 (DOCS) | U | ACP ? | `PermissionRequest`/`Notification` 훅 (SOURCE) |
 | 프로토콜 취소 | app-server `turn/interrupt` (DOCS) | SDK interrupt (DOCS) | ACP `cancel` (SOURCE) | API (DOCS) | ? | U | ? | ? |
 | 시그널 처리 | ? | SIGTERM → 143 + SessionEnd 훅 (DOCS) | SIGINT/SIGTERM → AbortController (SOURCE) | SIGINT/SIGTERM → 세션·작업 취소 (SOURCE) | ? | ? | ? | ? |
@@ -59,14 +59,14 @@ Release Gate 열 (D73): **필수** = 이 수준을 검증해야 v0.2 릴리스. 
 
 | Provider | 문제 | adapter 처리 |
 |---|---|---|
-| Codex | app-server가 daemon으로 남을 수 있음 | app-server 모드는 `--no-daemon` 고정 (cgroup 밖으로 새지 않게). 기본 L2 경로는 `exec --json` |
+| Codex | app-server가 daemon으로 남을 수 있음 | app-server 모드는 어댑터에 아직 없다(**v0.2 미구현**). 기본 L2 경로는 `exec --json`이며 검증된 형태만 translate()가 소비한다(세션 재개는 CR7). |
 | Claude Code | `--bare`는 훅을 끈다 → 상태 신호가 사라짐. `--bg` 백그라운드 세션 | `--bare` 금지(상태 훅이 필요할 때), `--bg` 금지. 자동 업데이트는 `DISABLE_AUTOUPDATER` 권장 |
 | Gemini CLI | WSL에서 PATH의 `gemini`가 Windows npm shim (`/mnt/c/...`)이라 Linux 프로세스가 아님 → cgroup 제어 불가 | 감지 단계에서 `/mnt/` 아래 실행 파일과 Windows shim을 `unavailable: windows binary`로 표시. Linux 설치 필요 |
-| OpenCode | 공유 백그라운드 서비스에 붙으면 실제 작업이 그 서비스(다른 cgroup)에서 돎 | `--standalone` 강제 (사설 서버가 워크로드 cgroup 안에 생김) |
-| Copilot | 이 호스트는 Windows shim만 | Gemini와 같음 |
-| Aider | 기본값으로 자동 커밋·dirty 커밋을 함 → 외부 worktree에서 사용자 변경을 커밋할 수 있음 | 외부 worktree에서는 `--no-auto-commits --no-dirty-commits`를 강제하고, 사용자가 켜려면 전역 설정에 명시해야 함 |
+| OpenCode | 공유 백그라운드 서비스에 붙으면 실제 작업이 그 서비스(다른 cgroup)에서 돎 | `--standalone`은 향후 headless 경로에서 강제할 예정이며 현재 어댑터는 주입하지 않는다(**v0.2 미구현**) |
+| Copilot | Linux 설치 완료(§2). Windows interop 경로는 Gemini와 같음 | Gemini와 같음 |
+| Aider | 기본값으로 자동 커밋·dirty 커밋을 함 → 외부 worktree에서 사용자 변경을 커밋할 수 있음 | 외부 worktree 강제 플래그는 opt-in(`with_no_auto_commits`)만 제공되며 기본값으로 강제하지 않는다(제품 결정 필요). |
 | Cursor | `--force`와 편집 의미가 문서마다 다름 | 실측 전까지 L1만 |
-| 공통 | MCP 서버, LSP, 셸 도구 같은 자식 프로세스 | 전부 워크로드 cgroup 안 (L1이 보장). 자식이 `setsid`로 떨어져도 cgroup에서 못 나감 |
+| 공통 | MCP 서버, LSP, 셸 도구 같은 자식 프로세스 | 대기 상태에서는 전부 워크로드 cgroup 안에 있음을 확인했다(§7). 턴 중 도구·MCP 자식은 확인하지 않았다(AI 호출 0회 원칙). 자식이 `setsid`로 떨어져도 cgroup에서 못 나감 |
 | 공통 | Windows 실행 파일 (`/mnt/c/...`, `.exe`) | Vivarium이 제어할 수 없는 프로세스. 실행은 허용하되 `cgroup_control = unavailable`로 표시하거나, 전역 설정에서 거절 (기본: 거절하고 이유를 알려 줌 — 제어를 조용히 약하게 하지 않음) |
 
 ## 5. 사용자 정의 CLI (P-5)
@@ -75,7 +75,7 @@ Vivarium이 임의의 CLI에 대해 가정하는 것은 OS 계약뿐이다: 실�
 
 - 선언 없음 → L1만 (`generic` adapter, 모든 L2 capability = `unsupported`).
 - PTY 출력 긁기로 상태를 추정하는 것은 v0.1 Terminal 모드의 낮은 신뢰도 신호로만 남긴다 (`source = "pane_heuristic"`로 표시).
-- 사용자가 선언을 더 하고 싶으면 전역 설정의 `[agents.<name>]`에 `adapter = "generic"`과 함께 `mode`, `args`만 둔다. 구조화 이벤트 같은 L2 선언을 사용자 설정으로 여는 기능은 v0.2 범위 밖이다 (근거 없이 L2를 표시할 위험).
+- 사용자 정의 CLI는 전역 설정 `[agents.<name>] cmd = "…"`만으로 등록한다. `adapter`, `mode`, `args` 키는 **v0.2 미구현**이며 현재 설정에 넣으면 거부된다. 구조화 이벤트 같은 L2 선언을 사용자 설정으로 여는 기능은 v0.2 범위 밖이다 (근거 없이 L2를 표시할 위험).
 
 ## 6. 검증 계획 (V-5)
 
@@ -91,8 +91,8 @@ provider마다 지원 수준별 테스트를 돌리고 이 문서의 "검증된 
 
 ### 이 호스트의 선행 조건
 
-- Gemini CLI와 Copilot CLI는 **Linux용 설치가 필요하다.** 지금은 Windows shim뿐이라 L1부터 BLOCKED. 설치(npm, 사용자 범위)는 사용자 승인 뒤 한다.
-- Aider, Cursor, Qwen은 설치되어 있지 않다. 선택 범위이므로 설치 여부는 사용자 결정.
+- Gemini CLI와 Copilot CLI의 Linux 설치는 완료되었다(D75, 2026-12-10). 이 절의 초기 조건은 §2·§7 결과로 대체되었다.
+- Aider, Cursor, Qwen도 설치 완료(§2). 선택 범위 검증 결과는 §7 참조.
 
 ## 7. 검증 결과 (2026-12-11)
 

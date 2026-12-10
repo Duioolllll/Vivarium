@@ -1,6 +1,6 @@
 # Vivarium Platform Backend 설계 (D71)
 
-상태: **설계 확정안 — 구현 아님**. 근거 결정 D71(2026-12-10), ARCHITECTURE §2(Placement), §3(소유권). 이 문서는 SP-5 Part B 산출물이며 이 태스크에서는 Rust 코드를 바꾸지 않는다. 인벤토리 수치는 `inventory.py`(SP-5 증거 디렉터리)가 이 브랜치 HEAD의 `crates/*/src`를 스캔해 만든 값이며 전체 목록은 [부록](#부록-전체-인벤토리-fileline) §에 그대로 실었다.
+상태: **trait·Linux·가짜 구현 완료(운영 경로 연결은 D99/CR-PB1 후속)**. 근거 결정 D71(2026-12-10), ARCHITECTURE §2(Placement), §3(소유권). 이 문서는 SP-5 Part B 산출물에서 출발했다. 인벤토리 수치는 `inventory.py`(SP-5 증거 디렉터리)가 이 브랜치 HEAD의 `crates/*/src`를 스캔해 만든 값이며 전체 목록은 [부록](#부록-전체-인벤토리-fileline) §에 그대로 실었다.
 
 ## 1. 현재 구조와 제약
 
@@ -8,8 +8,8 @@
 
 | 계층 | 현재 위치 | 내용 |
 |---|---|---|
-| `vivarium-core` | `crates/vivarium-core/src/lib.rs:216` `trait Platform` | daemon이 필요로 하는 호스트 연산. 구현은 sys가 한다 (`platform.rs:838 impl Platform for LinuxPlatform`). |
-| `vivarium-daemon` | `crates/vivarium-daemon/src/engine.rs:49` `trait Backend` | `platform()` + worktree/checkpoint + `launch/verify/register/exited`. 실제 구현은 CLI의 `Linux`(`crates/vivarium-cli/src/linux.rs:12`, `:23 impl Backend`)가 sys `LinuxPlatform`(`crates/vivarium-sys/src/platform.rs:28`)을 감싼다. |
+| `vivarium-core` | `crates/vivarium-core/src/lib.rs:218` `trait Platform` | daemon이 필요로 하는 호스트 연산. 구현은 sys가 한다 (`backend/adapter.rs:188 impl Platform for CorePlatformAdapter<LinuxBackend>`). |
+| `vivarium-daemon` | `crates/vivarium-daemon/src/engine.rs:61` `trait Backend` | `platform()` + worktree/checkpoint + `launch/verify/register/exited`. 실제 구현은 CLI의 `Linux`(`crates/vivarium-cli/src/linux.rs:12`, `:23 impl Backend`)가 sys `LinuxPlatform`(`crates/vivarium-sys/src/platform.rs:28`)을 감싼다. |
 | `vivarium-sys` | `cgroup.rs`, `procfs.rs`, `ownership.rs`, `tmux.rs`, `platform.rs`, `doctor.rs`, `worktree.rs` | Linux 구현 본체. `lib.rs:10`이 `LinuxPlatform`을 re-export한다. |
 | `vivarium-cli` | `linux.rs`, `gate.rs`, `init/service.rs`, `main.rs` | Backend 구현체, 빌드 gate(`wait4`/`prctl`), `CommandExt::exec`, systemd unit 설치. |
 
@@ -302,17 +302,17 @@ impl PlatformBackend for FakeBackend { /* 전부 in-memory, 결정적 */ }
 
 | 1층 메서드 | v0.1 대응 코드 | 비고 |
 |---|---|---|
-| `create_domain` / `apply_limits` | `platform.rs:221 launch_agent`, `cgroup.rs:182 create_layout`, `cgroup.rs:470 apply_limits` | scope는 systemd slice 아래 cgroup mkdir + procs 이동. 쓰기 후 재읽기. |
-| `usage` | `cgroup.rs:419 usage`, `platform.rs:504 admission_usage` | `memory.current` 등. |
-| `admission_snapshot` | `cgroup.rs:87 admission_memory_limits`, `doctor.rs:25 report_with_timeout` | 조상 워크 + 호스트 `MemAvailable`. |
-| `host_memory` / `pressure` | `procfs.rs:119 host_memory`, `procfs.rs:125 host_psi` | `/proc/meminfo`, `/proc/pressure/*`(호스트). |
-| `pressure_sample` (§2.11) | `cgroup.rs:419 usage`의 확장: 도메인별 `memory.current`/`memory.max`/`memory.high`/`memory.events` + `<domain>/memory.pressure` | 항목별 `Unavailable` 명시. `memory.reclaim`은 `cgroup.rs:445 reclaim`. |
-| `reclaim` / `freeze` / `kill_tree` | `cgroup.rs:445 reclaim`, `cgroup.rs:455 freeze`, `platform.rs:1317 signal_children` + `cgroup.kill` | graceful→SIGTERM→재검증→kill→재검증 순서 유지. |
-| `identity` / `is_same_process` | `procfs.rs:149 process`, `ownership.rs:121 record_matches`, `ownership.rs:58 boot_id`, `ownership.rs:402 pidfd_open` | pidfd는 이 구현 내부에서만. |
-| `placement.probe` | SP-5 `probe.py` 의미론 + `doctor.rs` 탐색 + `platform.rs:825`의 `systemctl show Delegate` | §2.6 검사 10종과 §2.1 선택 알고리즘. scope 호출자는 Nested-or-refuse. |
+| `create_domain` / `apply_limits` | `platform/`의 launch_agent, `cgroup.rs`의 create_layout·apply_limits | scope는 systemd slice 아래 cgroup mkdir + procs 이동. 쓰기 후 재읽기. |
+| `usage` | `cgroup.rs` usage, `platform/`의 admission_usage | `memory.current` 등. |
+| `admission_snapshot` | `cgroup.rs`의 admission_memory_limits, `doctor.rs` | 조상 워크 + 호스트 `MemAvailable`. |
+| `host_memory` / `pressure` | `procfs.rs`의 host_memory·host_psi | `/proc/meminfo`, `/proc/pressure/*`(호스트). |
+| `pressure_sample` (§2.11) | `cgroup.rs` usage의 확장: 도메인별 `memory.current`/`memory.max`/`memory.high`/`memory.events` + `<domain>/memory.pressure` | 항목별 `Unavailable` 명시. `memory.reclaim`은 `cgroup.rs` reclaim. |
+| `reclaim` / `freeze` / `kill_tree` | `cgroup.rs` reclaim, `cgroup.rs` freeze, `platform/`의 signal_children + `cgroup.kill` | graceful→SIGTERM→재검증→kill→재검증 순서 유지. |
+| `identity` / `is_same_process` | `procfs.rs` process, `ownership.rs` record_matches·boot_id·pidfd_open | pidfd는 이 구현 내부에서만. |
+| `placement.probe` | SP-5 `probe.py` 의미론 + `doctor.rs` 탐색 + `platform/`의 `systemctl show Delegate` | §2.6 검사 10종과 §2.1 선택 알고리즘. scope 호출자는 Nested-or-refuse. |
 | `placement.prepare` | SP-3/SP-5 실측 순서(move→enable→limit→readback) | EBUSY 회피 순서 포함. |
-| `terminal.*` | `tmux.rs:66 create`, `tmux.rs:268 capture`, `tmux.rs:313 pane_entrypoint` | `systemd-run` scope 래핑(tmux.rs:80)은 launch 쪽으로. |
-| `launch.spawn` | `architecture`의 Terminal 레그 + `platform.rs:736 prepare_build`(build cgroup) | DaemonSpawn/InPlaceExec은 v0.2 신규 경로. |
+| `terminal.*` | `tmux.rs`의 create·capture·pane_entrypoint | `systemd-run` scope 래핑(tmux.rs)은 launch 쪽으로. |
+| `launch.spawn` | `architecture`의 Terminal 레그 + `platform/`의 prepare_build(build cgroup) | DaemonSpawn/InPlaceExec은 v0.2 신규 경로. |
 
 ## 5. 마이그레이션 단계 (v0.1 동작 byte-for-byte 유지)
 
@@ -361,7 +361,7 @@ v0.3에서 추가되는 것은 sys 안의 `backend/macos_*.rs`와 진입점 선�
 
 ## 부록: 전체 인벤토리 (file:line)
 
-아래는 `inventory.py` 산출물 그대로다(헤딩 깊이만 조정). 한 줄 = 한 항목, `src`만 대상이며 doc-comment 줄은 `(doc)` 표시. `cfg_os` 0건이 D71 검증 기준 ②의 현재 상태다.
+아래는 `inventory.py` 산출물 그대로다(헤딩 깊이만 조정). 이 인벤토리는 2026-12-10 SP-5 시점(D100 분할 전) 스냅샷이며 현재 파일·줄 수와 다를 수 있다. 한 줄 = 한 항목, `src`만 대상이며 doc-comment 줄은 `(doc)` 표시. `cfg_os` 0건이 D71 검증 기준 ②의 현재 상태다.
 
 Total src hits (one category per line): 671
 By crate: vivarium-core=44, vivarium-daemon=270, vivarium-cli=82, vivarium-sys=275

@@ -1,13 +1,13 @@
 # Vivarium v0.2 구현 계획
 
-상태: **설계 검토 대기**. 이 계획은 사용자가 설계를 승인한 뒤 시작한다.
+상태: **Phase 2 완료, Phase 3 예정**. 이 문서는 진행 기록으로 유지한다.
 
 ## 1. 진행 원칙
 
 - 단일 릴리스 범위, 단계별 구현. 각 Phase는 **종료 조건**을 통과해야 다음으로 넘어간다.
 - 작업 브랜치: `feat/v0.2` (통합 브랜치, `origin/main` `e363c1b`에서 시작). 워커는 각자 독립 worktree·브랜치에서 일하고 PM이 `feat/v0.2`로 합친다. main 병합, upstream PR, 릴리스는 사용자 승인 뒤 (V-10).
 - 하네스 통합 코드(T3 Code, Orca 쪽)는 Vivarium 저장소가 아니라 각 하네스의 **별도 통합 브랜치**(로컬 clone)에서 한다 (I-4).
-- 워커 동시 실행 수: 실행 시점 `MemAvailable`로 정한다 (D60). 무거운 작업은 모두 `memgate`로 예약 (D79) — build lock은 빌드끼리의 직렬화일 뿐 메모리 안전 보장이 아니다. 현재 호스트 7.6 GiB 중 가용 약 5.7 GiB → 구현 워커 최대 3, 조사·리뷰 워커는 빌드하지 않으므로 추가 가능. Rust 빌드는 memgate로만 직렬화한다(동시 1개, `CARGO_BUILD_JOBS=2`, 예약 1100 MiB, 공유 target). memgate 대기 중에 build lock을 잡는 방식(`flock` + memgate)은 교착을 두 번 일으켜 폐지했다 (2026-12-10). 공유 target은 worktree마다 같은 산출물 해시를 쓰고 mtime으로 신선도를 판단하므로, 다른 worktree의 소스로 만든 테스트 바이너리가 실행될 수 있다(2026-12-10 관찰: A가 없는 트리에서 A의 core 테스트 수가 나옴). 그래서 모든 cargo 빌드·테스트·clippy는 같은 memgate 작업 안에서 그 worktree의 추적 파일을 먼저 touch한다 (`git ls-files -z -- crates Cargo.toml Cargo.lock | xargs -0 touch`). 이 규칙 없이 얻은 테스트 수는 완료 근거로 쓰지 않는다.
+- 워커 동시 실행 수: 실행 시점 `MemAvailable`로 정한다 (D60). 무거운 작업은 모두 `memgate`로 예약 (D79) — build lock은 빌드끼리의 직렬화일 뿐 메모리 안전 보장이 아니다. 현재 호스트 7.6 GiB 중 가용 약 5.7 GiB → 구현 워커 최대 3, 조사·리뷰 워커는 빌드하지 않으므로 추가 가능. Rust 빌드는 memgate로만 직렬화한다(동시 1개, `CARGO_BUILD_JOBS=2`, 예약 800 MiB, 공유 target). memgate 대기 중에 build lock을 잡는 방식(`flock` + memgate)은 교착을 두 번 일으켜 폐지했다 (2026-12-10). 공유 target은 worktree마다 같은 산출물 해시를 쓰고 mtime으로 신선도를 판단하므로, 다른 worktree의 소스로 만든 테스트 바이너리가 실행될 수 있다(2026-12-10 관찰: A가 없는 트리에서 A의 core 테스트 수가 나옴). 그래서 모든 cargo 빌드·테스트·clippy는 같은 memgate 작업 안에서 그 worktree의 추적 파일을 먼저 touch한다 (`git ls-files -z -- crates Cargo.toml Cargo.lock | xargs -0 touch`). 이 규칙 없이 얻은 테스트 수는 완료 근거로 쓰지 않는다.
 - 완료 판정은 테스트·타입체크·lint·재현 가능한 실험으로만 한다. 같은 검증에 2~3회 실패하면 PM이 인수하고 설계를 다시 본다 (V-7).
 - 워커 지시 형식(O-0): `TASK_ID | OBJECTIVE | FILES | SYMBOLS | INVARIANTS | ACCEPTANCE_TESTS | OUTPUT_SCHEMA`, 반환 `STATUS | PATCH_SUMMARY | TESTS | EVIDENCE | RISKS | BLOCKERS`.
 
@@ -19,9 +19,9 @@
 |---|---|---|
 | PM (Claude) | 명세 통합, 아키텍처 결정, 인터페이스 계약, 분배, 통합, 최종 검증 | `docs/v0.2/*`, 계약 타입 (`core/lib.rs`의 새 타입) |
 | A 스케줄러 | A-1~A-10, K-3, K-5, K-10 | `core/admission.rs`, `core/pressure.rs`, `core/history.rs`, `core/config.rs`(스케줄러 키), `daemon/engine/gating.rs` |
-| B 런타임 | R-1~R-8, S-1~S-6, K-4 | `sys/platform.rs`, `sys/tmux.rs`, `sys/ownership.rs`, 새 `sys/supervise.rs`·`sys/pty.rs`·`sys/fdpass.rs`, `daemon/engine/work.rs`, `cli` `exec` 서브커맨드 |
+| B 런타임 | R-1~R-8, S-1~S-6, K-4 | `sys/platform/`, `sys/backend/`, `sys/tmux.rs`, `sys/ownership.rs`, `sys/supervise.rs`, `sys/spawn.rs`, `daemon/engine/work.rs`, `cli` `exec` 서브커맨드 |
 | C Provider | P-1~P-7, W-4·W-5 adapter 쪽 | 새 crate `vivarium-providers`, `cli/init` 감지 부분 |
-| D API·SDK | H-1~H-3, T-1~T-5, A-2 RPC 표면 | `daemon/rpc.rs`, 새 `daemon/api/*`, 새 `daemon/telemetry.rs`, `sdk/typescript`, `sdk/python`, `docs/v0.2/api/` |
+| D API·SDK | H-1~H-3, T-1~T-5, A-2 RPC 표면 | `daemon/rpc/`, `docs/v0.2/api/` (Phase 3에서 `daemon/api/*`·telemetry·SDK 확장 예정, **v0.2 미구현**) |
 | E 하네스 통합 | I-1~I-6 | T3 Code·Orca 로컬 clone의 통합 브랜치, `docs/v0.2/INTEGRATION.md` 검증 절 |
 | F GUI | G-1, G-2, K-9 | 하네스 clone의 UI 코드 (E와 같은 브랜치, 다른 디렉터리) |
 | G 복구·Docker·부채 | W-1~W-3, K-1, K-2, K-6~K-8, K-12 | `daemon/docker.rs`, `sys/worktree.rs`, `daemon/store.rs`(마이그레이션은 PM과 순서 조정) |
@@ -41,11 +41,11 @@
 - [x] INTEGRATION 초안 (하네스 조사 결과 반영)
 - [x] D44 Placement 방향 사용자 승인 (2026-12-09), PL-1~PL-9 반영
 - [ ] 기술적 타당성 스파이크 (Phase 1 시작 전, 각 1~2시간, 결과는 EVIDENCE):
-  - SP-1 fd 전달: `SCM_RIGHTS`로 받은 파이프·소켓·tty fd를 다른 세션의 자식에 주었을 때 바이너리 스트림, EOF, `SIGPIPE`, 종료 코드 전달이 맞는지 (합성 워크로드)
-  - SP-2 Pty: 데몬이 만든 PTY의 master를 클라이언트로 넘겨 중계할 때 `/dev/tty` 사용 CLI, SIGWINCH, ^C 동작
+  - [x] SP-1 fd 전달: `SCM_RIGHTS`로 받은 파이프·소켓·tty fd를 다른 세션의 자식에 주었을 때 바이너리 스트림, EOF, `SIGPIPE`, 종료 코드 전달이 맞는지 (합성 워크로드)
+  - [x] SP-2 Pty: 데몬이 만든 PTY의 master를 클라이언트로 넘겨 중계할 때 `/dev/tty` 사용 CLI, SIGWINCH, ^C 동작
   - SP-3 **통과 (2026-12-10, DECISIONS L3·D77)** 위임 scope 안 하위 cgroup: 테스트용 `systemd-run --user --scope -p Delegate=yes` scope를 직접 만들어 payload가 자기를 leaf로 옮기고 `subtree_control`에 `+memory +cpu`를 켜고 `memory.max`를 쓰는지, `systemctl --user daemon-reload`·scope 속성 변경 뒤에도 유지되는지 (실행 중 T3 scope는 건드리지 않음)
-  - SP-5 상한 있는 slice 아래에서 Standalone 거절(`parent_limit_escape`)과 Nested 도메인 계산이 맞는지 (테스트용 slice, `MemoryMax` 작게)
-  - SP-4 supervisor 종료 상태 파일과 데몬 재시작 뒤 회수
+  - [x] SP-5 상한 있는 slice 아래에서 Standalone 거절(`parent_limit_escape`)과 Nested 도메인 계산이 맞는지 (테스트용 slice, `MemoryMax` 작게)
+  - [x] SP-4 supervisor 종료 상태 파일과 데몬 재시작 뒤 회수
 - **종료 조건:** 사용자 설계 승인 + 열린 질문 Q1~Q4 답변 + SP-1~SP-4 결과가 설계를 뒤집지 않음 (뒤집으면 설계 수정 후 재승인)
 
 ### Phase 1 — 기반 (A, B 일부, C 계약, D 계약)
@@ -62,8 +62,8 @@
 ### Phase 2 — Headless 런타임 (B 중심, C)
 
 - `vivarium exec` (Stdio fd 전달), Pty 모드, `vivarium run --mode stdio|pty`
-  - [x] exec 첫 단계: Standalone × InPlaceExec × {Stdio, Tty} (v02/p2-exec1, 2026-12-10). 실 cgroup e2e BLOCKED (slice 이름 고정)
-  - [x] DaemonSpawn(SCM_RIGHTS), `run --mode stdio|pty`, 재연결(R-6) (v02/p2-exec2, 2026-12-11). 실 systemd e2e BLOCKED (T3 slice 상한). Nested exec는 미완
+  - [x] exec 첫 단계: Standalone × InPlaceExec × {Stdio, Tty} (v02/p2-exec1, 2026-12-10). 실 cgroup e2e는 이후 통과(flat/dash 14/14, EVIDENCE P2-e2e-exec·P2-slicefix)
+  - [x] DaemonSpawn(SCM_RIGHTS), `run --mode stdio|pty`, 재연결(R-6) (v02/p2-exec2, 2026-12-11). 실 systemd e2e는 이후 통과(flat/dash 14/14, EVIDENCE P2-e2e-exec·P2-slicefix). Nested exec는 미완
 - 클라이언트 재연결, 시그널 전달, 종료 코드·시그널 재현, 데몬 부재 시 75
 - Placement 인터페이스와 세 전략 (D44, PL-1~PL-8), INV-6 레그 4종, adopt 재검증
   - [x] probe + §2.1 선택 + dirfd/inode 고정 (v02/p2-placement, 2026-12-10). 읽을 수 없는 `cgroup.type`·조상 한도는 fail-closed 거절
@@ -117,7 +117,7 @@
 
 ### Phase 6 — 문서와 릴리스 검증
 
-- README(8개 언어 중 영어 원본 + 번역 3종 갱신), CLI 문서, 설계 문서(INV-6), API·SDK 문서, 통합 예제, 벤치마크 방법론, 호환성 표, 알려진 한계
+- README(영어 원본 + 번역 3종, 총 4개 파일), CLI 문서, 설계 문서(INV-6), API·SDK 문서, 통합 예제, 벤치마크 방법론, 호환성 표, 알려진 한계
 - 릴리스 검증(v0.1 D39와 같은 항목) → 사용자 최종 승인 → 태그·릴리스
 
 ## 4. Release Gate 대응표

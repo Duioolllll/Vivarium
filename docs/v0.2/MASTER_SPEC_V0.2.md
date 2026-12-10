@@ -1,6 +1,6 @@
 # Vivarium v0.2 통합 명세 (MASTER SPEC)
 
-상태: **설계 검토 대기 (Phase 0 산출물)** · 기준 커밋 `e363c1b` (v0.1 = `bf0d6a3`, tag `v0.1`)
+상태: **요구 사항 목록(구현 중)** · 최초 기준 커밋 `e363c1b` (v0.1 = `bf0d6a3`, tag `v0.1`)
 
 이 문서는 v0.2의 단일 요구 사항 목록이다. 아래 네 가지 출처를 하나로 합쳤다. 기존 요구 사항은 지우거나 줄이지 않았다. 출처끼리 겹치거나 충돌하는 부분은 §3에 해결 방안과 함께 적었다.
 
@@ -115,7 +115,7 @@ Vivarium을 특정 코딩 CLI용 자원 관리 도구에서 **어떤 AI 에이�
 |---|---|---|---|---|
 | H-1 | JSON-RPC 확장: API 버전·capability 조회, 워커 실행 요청, 승인·대기열 관리, 취소·종료, 상태 조회, 자원 정책 설정, 시스템·워커 자원 조회, 이벤트 구독, 세션 ID 매핑, 장애 복구·상태 재동기화 | N-7, O-10 | D | 필수 |
 | H-2 | 모든 변경 요청에 소유권 검증과 멱등성 | N-7 | D | 필수 |
-| H-3 | TypeScript SDK, Python SDK (얇은 클라이언트, 스케줄러 없음) | N-7 | D | 필수 |
+| H-3 | TypeScript SDK, Python SDK (얇은 클라이언트, 스케줄러 없음) (**v0.2 미구현**) | N-7 | D | 필수 |
 | T-1 | 텔레메트리는 데몬에서만 수집하고 GUI·CLI·하네스가 같은 데이터를 본다 | N-10 | D | 필수 |
 | T-2 | 공통 스키마: schema version, timestamp, sequence number, host id, resource scope, worker id, 측정 가능 여부 | N-10 | D | 필수 |
 | T-3 | 느리거나 끊긴 구독자가 스케줄러에 영향을 주지 않음. 재연결 뒤 전체 상태 재조회 | N-10 | D | 필수 |
@@ -126,26 +126,26 @@ Vivarium을 특정 코딩 CLI용 자원 관리 도구에서 **어떤 AI 에이�
 
 | ID | 요구 사항 | 출처 | 워커 | Gate |
 |---|---|---|---|---|
-| I-1 | T3 Code: 실제 소스로 provider 실행 경로와 워커 생명주기를 확인하고 Vivarium을 선택 가능한 Runtime Backend로 연결. 임의 명령 래핑이 된다고 가정하지 않음. 공식 연결점이 있으면 그것을 쓰고, 없으면 버전별 adapter나 최소 upstream 패치 제안 | O-12, N-8 | E | 필수 |
+| I-1 | T3 Code: 실제 소스로 provider 실행 경로와 워커 생명주기를 확인하고 Vivarium을 선택 가능한 Runtime Backend로 연결. 임의 명령 래핑이 된다고 가정하지 않음. 공식 연결점이 있으면 그것을 쓰고, 없으면 버전별 adapter나 최소 upstream 패치 제안 (**v0.2 미구현**) | O-12, N-8 | E | 필수 |
 | I-2 | Orca: 같은 방식 | N-8 | E | 필수 (§3 C9 조건) |
 | I-3 | 하네스가 가진 worktree·세션을 Vivarium이 중복 생성하거나 삭제하지 않음 | N-8, O-9 | E | 필수 |
 | I-4 | 통합은 독립 adapter나 별도 통합 브랜치에서. Upstream 변경과 PR은 사용자 승인 뒤 | N-8 | E | 필수 |
 | I-5 | 실행 중인 T3 Code 인스턴스와 DB를 바꾸지 않음 | O-12 | E | 필수 |
-| I-6 | T3 Code 통합은 확인된 버전에 대한 프로토콜 수준 통합 테스트(시작, 요청-응답, 스트리밍, stderr, 취소, 정상 종료, 비정상 종료, admission, 강제, worktree 보존, 데몬 복구)를 통과해야 완료 | O-12, O-16 | E | 필수 |
-| G-1 | T3 Code·Orca GUI에 실시간 Resource Monitor. 기존 디자인 시스템 유지, 기본 1초 갱신, 측정 불가 값은 unavailable, 예약과 실사용 구분 | N-9 | F | 필수 (§3 C9 조건) |
-| G-2 | 화면 구성: 실시간 카운터, CPU·메모리 시계열, 워커별 사용량, 대기열, admission 사유, 압박 상태, 장애·복구 이력, Vivarium 연결 상태, 지원하지 않는 기능 표시 | N-9 | F | 필수 |
+| I-6 | T3 Code 통합은 확인된 버전에 대한 프로토콜 수준 통합 테스트(시작, 요청-응답, 스트리밍, stderr, 취소, 정상 종료, 비정상 종료, admission, 강제, worktree 보존, 데몬 복구)를 통과해야 완료 (**v0.2 미구현**) | O-12, O-16 | E | 필수 |
+| G-1 | T3 Code·Orca GUI에 실시간 Resource Monitor. 기존 디자인 시스템 유지, 기본 1초 갱신, 측정 불가 값은 unavailable, 예약과 실사용 구분 (**v0.2 미구현**) | N-9 | F | 필수 (§3 C9 조건) |
+| G-2 | 화면 구성: 실시간 카운터, CPU·메모리 시계열, 워커별 사용량, 대기열, admission 사유, 압박 상태, 장애·복구 이력, Vivarium 연결 상태, 지원하지 않는 기능 표시 (**v0.2 미구현**) | N-9 | F | 필수 |
 
 ### 2.8 v0.1 이관 항목
 
 | ID | 요구 사항 | 출처 | 워커 | Gate |
 |---|---|---|---|---|
 | K-1 | Docker daemon identity: 소켓 경로가 아니라 daemon ID로 소유 판정 (D40). 원격 daemon, Docker Desktop VM, 교체 daemon의 같은 ID, custom cgroup parent, 복구 pin 뒤 이중 계산 | D40 | G | 필수 |
-| K-2 | Docker 잔여 MEDIUM: 읽을 수 없는 `cgroup.events`를 비어 있음으로 취급 (docker.rs:871/1450), 첫 레이아웃만 보는 probe (docker.rs:853/1416), dedup 중 일시적 socket 해석 실패로 인한 이중 계산 (docker.rs:867), 재시작 경합 | EVIDENCE | G | 필수 |
+| K-2 | Docker 잔여 MEDIUM: 읽을 수 없는 `cgroup.events`를 비어 있음으로 취급 (docker.rs의 cgroup.events 처리), 첫 레이아웃만 보는 probe (docker.rs의 레이아웃 probe), dedup 중 일시적 socket 해석 실패로 인한 이중 계산 (docker.rs의 dedup), 재시작 경합 | EVIDENCE | G | 필수 |
 | K-3 | WSL PATH shim 스캔 비용 (`/mnt/c` 수천 개 파일, 시작당 ~21 s). 게이트 정책과 실행 파일 해석을 바꾸지 않는 방식으로 (D37 조건 유지) | D37, README | A | 필수 |
 | K-4 | 시작 단계 취소 지연: `Starting` 중 stop이 진행 중인 단계(shim 설치 포함)를 끝까지 기다림. shim 스캔을 취소 가능하게 | D38c, README | B | 필수 |
 | K-5 | 용량 감소 뒤 남는 예약: 진단은 유지되나 정책 없음 (= A-10) | D38a | A | 필수 |
-| K-6 | REVIEW-2 LOW13 잔여: docker.rs ~513, rpc.rs ~715의 kill 뒤 blocking `wait()` | EVIDENCE | G | 필수 |
-| K-7 | LOW platform.rs:929: 시작 시 일시적 marker 읽기 오류가 시작 안 된 pane을 Running으로 올림 | EVIDENCE | G | 필수 |
+| K-6 | REVIEW-2 LOW13 잔여: docker.rs·rpc.rs의 kill 뒤 blocking `wait()` | EVIDENCE | G | 필수 |
+| K-7 | LOW sys/platform 관련: 시작 시 일시적 marker 읽기 오류가 시작 안 된 pane을 Running으로 올림 | EVIDENCE | G | 필수 |
 | K-8 | 설정 저장 TOCTOU(flock 안 쓰는 writer와의 짧은 창), 전역 설정 읽기의 심볼릭 링크 추적·크기 무제한 | EVIDENCE | G | 권장 |
 | K-9 | WaitingInput 데스크톱 알림 미구현 | README Known gaps | F | 권장 (GUI 알림으로 대체 가능) |
 | K-10 | Idle dev server 감지 미구현 (메모리 대응이 제한에서 바로 축출로) | README Known gaps | A | 권장 |
@@ -194,5 +194,5 @@ Vivarium을 특정 코딩 CLI용 자원 관리 도구에서 **어떤 AI 에이�
 
 1. **macOS (C4):** v0.2 Release Gate에서 빼고 v0.3로 옮겨도 되는가?
 2. **Orca (C9):** Orca가 Windows 앱이고 확장 지점이 없으면, Orca 통합을 "WSL 쪽 워커 실행 제어 + GUI는 BLOCKED"로 줄여도 되는가?
-3. **Release Gate의 provider 범위:** 필수는 Claude Code, Gemini CLI, 사용자 정의 CLI (N-15). Codex·OpenCode는 v0.1에서 이미 지원하므로 회귀 검증 대상. 나머지(Copilot, Aider, Cursor, Qwen)는 "조사 + 검증된 만큼 L1/L2 표시"로 두는 안.
+3. **Release Gate의 provider 범위:** 필수는 Codex·OpenCode·Claude Code·Gemini CLI·사용자 정의 CLI (D73). 나머지(Copilot, Aider, Cursor, Qwen)는 "조사 + 검증된 만큼 L1/L2 표시"로 두는 안.
 4. **실제 AI CLI 테스트 비용:** 실제 provider 호출은 사용량을 쓴다. 테스트 계정과 호출 상한(예: provider당 짧은 프롬프트 N회)을 정해 주어야 한다.

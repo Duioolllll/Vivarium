@@ -209,7 +209,7 @@ pub(super) fn remove_domain_pinned(
 pub(super) fn control_boundary_abs(backend: &LinuxBackend) -> Option<PathBuf> {
     backend
         .manager_group_path()
-        .map(|group| group.join(backend.slice_name()))
+        .and_then(|group| cgroup::slice_under(&group, backend.slice_name()))
 }
 
 pub(super) fn ensure_within_boundary(

@@ -1165,12 +1165,21 @@ impl<B: super::Backend> Engine<B> {
     }
 
     fn kill_phase(&self, worker: &SpawnWorker) {
-        // cgroup.kill stays inside the configured slice/scope only.
-        let slice_name = read_spec_slice(&worker.slot_dir);
-        let suffix = format!("{slice_name}/{}", vivarium_sys::tmux::unit(&worker.agent));
-        if worker.cgroup_rel.ends_with(&suffix) {
-            if let Some(abs) = vivarium_sys::cgroup::absolute(&worker.cgroup_rel) {
-                let _ = std::fs::write(abs.join("cgroup.kill"), "1");
+        // cgroup.kill stays inside the configured slice/scope only:
+        // the recorded cgroup must end with the nested slice path
+        // (systemd nesting for dashed slices) plus this unit.
+        let suffix = vivarium_sys::cgroup::slice_rel_path(&self.startup_slice).map(|rel| {
+            format!(
+                "{}/{}",
+                rel.display(),
+                vivarium_sys::tmux::unit(&worker.agent)
+            )
+        });
+        if let Some(suffix) = suffix {
+            if worker.cgroup_rel.ends_with(&suffix) {
+                if let Some(abs) = vivarium_sys::cgroup::absolute(&worker.cgroup_rel) {
+                    let _ = std::fs::write(abs.join("cgroup.kill"), "1");
+                }
             }
         }
         if let Some(pid) = read_started(&worker.slot_dir).or(worker.workload_pid) {
@@ -1180,18 +1189,6 @@ impl<B: super::Backend> Engine<B> {
             kill_pid(worker.supervisor_pid, libc::SIGKILL);
         }
     }
-}
-
-fn read_spec_slice(slot_dir: &Path) -> String {
-    // The slice name is not in the spec; recover it from the
-    // recorded cgroup path (…/<slice>/<unit>), defaulting to the
-    // daemon default when the row predates recording.
-    if let Ok(text) = std::fs::read_to_string(slot_dir.join(vivarium_sys::spawn::SPEC_FILE)) {
-        if let Ok(spec) = serde_json::from_str::<SpawnSpec>(&text) {
-            let _ = spec;
-        }
-    }
-    String::new()
 }
 
 fn wait_ready(slot_dir: &Path) -> Result<Ready, RpcError> {

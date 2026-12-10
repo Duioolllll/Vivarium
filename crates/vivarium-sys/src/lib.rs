@@ -5,6 +5,7 @@ pub mod cgroup;
 pub mod doctor;
 pub mod ownership;
 pub mod procfs;
+pub mod spawn;
 pub mod supervise;
 pub mod tmux;
 pub mod worktree;
@@ -89,6 +90,88 @@ pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
         ) == 0)
             .then_some(peer.uid)
     }
+}
+
+/// Send one small payload plus file descriptors with SCM_RIGHTS.
+pub fn send_rights(
+    fd: std::os::fd::RawFd,
+    rights: &[std::os::fd::RawFd],
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
+        iov_len: payload.len(),
+    };
+    // SAFETY: CMSG_SPACE is a pure size computation over the count.
+    let control_len = unsafe { libc::CMSG_SPACE(std::mem::size_of_val(rights) as u32) } as usize;
+    let mut control = vec![0u8; control_len];
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &mut iov;
+    header.msg_iovlen = 1;
+    header.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
+    header.msg_controllen = control.len();
+    // SAFETY: header/iov/control describe caller-owned buffers and fds.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&header);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(rights) as u32) as usize;
+        let data = libc::CMSG_DATA(cmsg).cast::<std::os::fd::RawFd>();
+        for (index, right) in rights.iter().enumerate() {
+            *data.add(index) = *right;
+        }
+        if libc::sendmsg(fd, &header, 0) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Receive one payload plus any SCM_RIGHTS descriptors attached to it.
+/// Returns (bytes read, received owned descriptors).
+pub fn recv_rights(
+    fd: std::os::fd::RawFd,
+    buffer: &mut [u8],
+    max_fds: usize,
+) -> io::Result<(usize, Vec<std::os::fd::OwnedFd>)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut iov = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: buffer.len(),
+    };
+    // SAFETY: CMSG_SPACE is a pure size computation over the count.
+    let control_len =
+        unsafe { libc::CMSG_SPACE((max_fds * std::mem::size_of::<std::os::fd::RawFd>()) as u32) }
+            as usize;
+    let mut control = vec![0u8; control_len];
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &mut iov;
+    header.msg_iovlen = 1;
+    header.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
+    header.msg_controllen = control.len();
+    // SAFETY: header/iov/control describe caller-owned buffers; any
+    // received descriptors become OwnedFd and close on drop.
+    let received = unsafe { libc::recvmsg(fd, &mut header, 0) };
+    if received == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut fds = Vec::new();
+    // SAFETY: kernel-filled control buffer; walk CMSG headers only.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&header);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let count = ((*cmsg).cmsg_len - libc::CMSG_LEN(0) as usize)
+                    / std::mem::size_of::<std::os::fd::RawFd>();
+                let data = libc::CMSG_DATA(cmsg).cast::<std::os::fd::RawFd>();
+                for index in 0..count {
+                    fds.push(OwnedFd::from_raw_fd(*data.add(index)));
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&header, cmsg);
+        }
+    }
+    Ok((received as usize, fds))
 }
 
 /// Poll one descriptor for readability/hangup. Returns whether any

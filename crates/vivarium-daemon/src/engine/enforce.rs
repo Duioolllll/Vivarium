@@ -332,6 +332,8 @@ impl<B: Backend> Engine<B> {
         self.reload_pending_history(now);
         vivarium_sys::reap_deferred_commands();
         self.reconcile_execs();
+        self.reconcile_spawns();
+        self.reconcile_spawns();
         self.reconcile_orphaned_starts();
         self.retry_pending_restore(now);
         self.update_gate_tracking();
@@ -405,10 +407,13 @@ impl<B: Backend> Engine<B> {
             self.refresh_agent_admission_usage();
             let sample = self.admission_sample(host, memory_psi);
             while self.workers.lifecycle_available() {
-                let Some(decision) = self
-                    .admission
-                    .retry_next_eligible(sample.clone(), |id| !self.flights.contains_key(id))
-                else {
+                let Some(decision) = self.admission.retry_next_eligible(sample.clone(), |id| {
+                    !self.flights.contains_key(id)
+                        && !self
+                            .spawns
+                            .values()
+                            .any(|w| w.pending.is_some() && &w.agent == id)
+                }) else {
                     break;
                 };
                 if !decision.admitted() {

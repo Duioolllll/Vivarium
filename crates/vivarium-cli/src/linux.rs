@@ -153,11 +153,9 @@ struct DaemonDoctor {
 
 fn local_admission_config() -> Result<AdmissionConfig> {
     let path = crate::init::save::config_path()?;
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(contents) => Some(contents),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
-    };
+    // Metadata-checked read: a FIFO/symlink config must refuse
+    // fast instead of blocking in read_to_string (onboarding test).
+    let contents = crate::init::save::read_optional(&path)?;
     Ok(Config::from_toml(contents.as_deref(), None)?.admission)
 }
 
@@ -167,34 +165,10 @@ fn local_slice_name() -> String {
     let Ok(path) = crate::init::save::config_path() else {
         return vivarium_core::config::DEFAULT_SLICE_NAME.to_owned();
     };
-    let contents = read_regular_config(&path);
+    let contents = crate::init::save::read_optional(&path).ok().flatten();
     Config::from_toml(contents.as_deref(), None)
         .map(|config| config.slice)
         .unwrap_or_else(|_| vivarium_core::config::DEFAULT_SLICE_NAME.to_owned())
-}
-
-/// Read the global config for the doctor's slice name without blocking:
-/// open non-blocking and without following a final symlink, and accept
-/// only a regular file of at most 1 MiB. Anything else (missing, FIFO,
-/// symlink, oversized, unreadable) yields `None`, so the doctor uses the
-/// default and `init`/`config` report the file themselves.
-fn read_regular_config(path: &Path) -> Option<String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    const MAX_BYTES: u64 = 1024 * 1024;
-    let file = std::fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    let info = file.metadata().ok()?;
-    if !info.is_file() || info.len() > MAX_BYTES {
-        return None;
-    }
-    let mut contents = String::new();
-    file.take(MAX_BYTES + 1).read_to_string(&mut contents).ok()?;
-    (contents.len() as u64 <= MAX_BYTES).then_some(contents)
 }
 
 pub(crate) fn doctor_report(probe: DoctorProbe) -> DoctorReport {

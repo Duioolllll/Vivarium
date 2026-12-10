@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -112,6 +112,9 @@ impl RpcError {
 #[derive(Debug)]
 pub(crate) enum Reply {
     Value(Value),
+    /// Value plus SCM_RIGHTS descriptors for the reply line
+    /// (PTY master fd for DaemonSpawn, ARCH §2.5).
+    ValueWithFds(Value, Vec<std::os::fd::OwnedFd>),
     Attach(Box<Command>, PathBuf),
     Follow(i64),
 }
@@ -188,6 +191,9 @@ pub(crate) enum Message {
         params: Value,
         deadline: Instant,
         reply: mpsc::Sender<Result<Reply, RpcError>>,
+        /// SCM_RIGHTS descriptors attached to this request line
+        /// (DaemonSpawn stdio fds, ARCH §2.4); empty for plain calls.
+        fds: Vec<std::os::fd::OwnedFd>,
     },
     Events {
         after: i64,
@@ -196,43 +202,84 @@ pub(crate) enum Message {
     Disconnect(u64),
 }
 
-fn read_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<usize> {
-    bytes.clear();
-    let size = reader.take(MAX_LINE).read_until(b'\n', bytes)?;
-    if size > 0 && !bytes.ends_with(b"\n") {
-        return Err(io::Error::new(
-            if (size as u64) < MAX_LINE {
-                io::ErrorKind::UnexpectedEof
-            } else {
-                io::ErrorKind::InvalidData
-            },
-            "invalid JSON-RPC frame length",
-        ));
-    }
-    Ok(size)
-}
-
-struct DeadlineReader {
+/// Line reader over recvmsg: collects SCM_RIGHTS descriptors sent
+/// with a request line and hands them to that line's dispatch.
+/// Socket timeouts apply per recvmsg; the frame deadline is
+/// recomputed so a partial line cannot renew it.
+pub(crate) struct LineReader {
     stream: UnixStream,
-    deadline: Option<Instant>,
+    buffer: Vec<u8>,
+    pending_fds: Vec<std::os::fd::OwnedFd>,
+    pub(crate) deadline: Option<Instant>,
 }
 
-impl Read for DeadlineReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // Socket timeouts apply to individual reads. Recompute the remaining
-        // time so a partial line cannot keep renewing the frame deadline.
-        let remaining = match self.deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::ErrorKind::TimedOut.into());
+pub(crate) const MAX_RECV_FDS: usize = 8;
+
+impl LineReader {
+    pub(crate) fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            buffer: Vec::new(),
+            pending_fds: Vec::new(),
+            deadline: None,
+        }
+    }
+
+    /// Read one newline-terminated line into `bytes`. Returns the
+    /// byte count (0 on clean EOF at a line boundary) and the
+    /// descriptors attached to this line's sends.
+    pub(crate) fn read_line(
+        &mut self,
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<(usize, Vec<std::os::fd::OwnedFd>)> {
+        bytes.clear();
+        loop {
+            if let Some(pos) = self.buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.buffer.drain(..=pos).collect();
+                if line.len() as u64 > MAX_LINE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid JSON-RPC frame length",
+                    ));
                 }
-                Some(remaining)
+                bytes.extend_from_slice(&line);
+                return Ok((line.len(), std::mem::take(&mut self.pending_fds)));
             }
-            None => None,
-        };
-        self.stream.set_read_timeout(remaining)?;
-        self.stream.read(buf)
+            if self.buffer.len() as u64 >= MAX_LINE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid JSON-RPC frame length",
+                ));
+            }
+            // Socket timeouts apply to individual receives. Recompute
+            // the remaining time so a partial line cannot keep
+            // renewing the frame deadline.
+            let remaining = match self.deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    Some(remaining)
+                }
+                None => None,
+            };
+            self.stream.set_read_timeout(remaining)?;
+            let mut chunk = [0u8; 16384];
+            let (size, fds) =
+                vivarium_sys::recv_rights(self.stream.as_raw_fd(), &mut chunk, MAX_RECV_FDS)?;
+            self.pending_fds.extend(fds);
+            if size == 0 {
+                if self.buffer.is_empty() {
+                    return Ok((0, std::mem::take(&mut self.pending_fds)));
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "invalid JSON-RPC frame length",
+                ));
+            }
+            self.buffer.extend_from_slice(&chunk[..size]);
+        }
     }
 }
 
@@ -240,6 +287,22 @@ fn write_line(stream: &mut UnixStream, value: &impl Serialize) -> Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
     stream.write_all(&bytes)?;
+    Ok(())
+}
+
+fn write_line_with_fds(
+    stream: &mut UnixStream,
+    value: &impl Serialize,
+    fds: &[std::os::fd::OwnedFd],
+) -> Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    if fds.is_empty() {
+        stream.write_all(&bytes)?;
+        return Ok(());
+    }
+    let rights: Vec<RawFd> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
+    vivarium_sys::send_rights(stream.as_raw_fd(), &rights, &bytes)?;
     Ok(())
 }
 
@@ -257,6 +320,7 @@ fn call(
     method: &str,
     params: Value,
     deadline: Instant,
+    fds: Vec<std::os::fd::OwnedFd>,
 ) -> Result<Reply, RpcError> {
     let (reply, wait) = mpsc::channel();
     let unavailable = || RpcError::new(-32603, "Scheduler unavailable");
@@ -272,6 +336,7 @@ fn call(
         params,
         deadline,
         reply,
+        fds,
     };
     loop {
         if Instant::now() >= deadline {
@@ -298,12 +363,18 @@ fn call(
 
 enum Response {
     Json(Value),
+    WithFds(Value, Vec<std::os::fd::OwnedFd>),
     Follow(Value, i64),
     Attach(Value, Box<Command>, PathBuf),
     None,
 }
 
-fn request(session: &mut Session<'_>, request: Value, individual: bool) -> Response {
+fn request(
+    session: &mut Session<'_>,
+    request: Value,
+    individual: bool,
+    fds: Vec<std::os::fd::OwnedFd>,
+) -> Response {
     let invalid = || Response::Json(error(Value::Null, RpcError::new(-32600, "Invalid Request")));
     let Some(mut fields) = request.as_object().cloned() else {
         return invalid();
@@ -330,7 +401,7 @@ fn request(session: &mut Session<'_>, request: Value, individual: bool) -> Respo
     }
     let params = fields.get("params").cloned().unwrap_or_else(|| json!({}));
     let reply = if params.is_object() || params.is_array() {
-        session.dispatch(method, params)
+        session.dispatch(method, params, fds)
     } else {
         Err(RpcError::invalid())
     };
@@ -339,6 +410,7 @@ fn request(session: &mut Session<'_>, request: Value, individual: bool) -> Respo
     }
     match reply {
         Ok(Reply::Value(value)) => Response::Json(result(id, value)),
+        Ok(Reply::ValueWithFds(value, fds)) => Response::WithFds(result(id, value), fds),
         Ok(Reply::Follow(after)) => Response::Follow(result(id, json!({"following":true})), after),
         Ok(Reply::Attach(command, tty)) => Response::Attach(id, command, tty),
         Err(problem) => Response::Json(error(id, problem)),
@@ -428,10 +500,19 @@ struct Session<'a> {
     slot: Slot,
     gate: GateState,
     timed_out: bool,
+    /// A DaemonSpawn worker is attached on this connection: it must
+    /// not idle-expire (the daemon applies client-loss policy only
+    /// on real disconnect).
+    attached: bool,
 }
 
 impl Session<'_> {
-    fn dispatch(&mut self, method: &str, params: Value) -> Result<Reply, RpcError> {
+    fn dispatch(
+        &mut self,
+        method: &str,
+        params: Value,
+        fds: Vec<std::os::fd::OwnedFd>,
+    ) -> Result<Reply, RpcError> {
         let classifying = Arc::ptr_eq(&self.slot.0, &self.limits.classifying);
         if (classifying || Arc::ptr_eq(&self.slot.0, &self.limits.stop)) && method != "stop" {
             return Err(overload(method));
@@ -465,8 +546,10 @@ impl Session<'_> {
                 }
                 thread::sleep(CAPACITY_RETRY.min(remaining));
             };
-        } else if matches!(method, "gate.acquire" | "events.follow" | "attach")
-            && !Arc::ptr_eq(&self.slot.0, &self.limits.long_lived)
+        } else if matches!(
+            method,
+            "gate.acquire" | "events.follow" | "attach" | "worker.start" | "worker.attach_client"
+        ) && !Arc::ptr_eq(&self.slot.0, &self.limits.long_lived)
         {
             self.slot = self
                 .limits
@@ -482,7 +565,12 @@ impl Session<'_> {
                 .acquire()
                 .ok_or_else(|| overload(method))?;
         }
-        let reply = call(self.scheduler, self.id, method, params, deadline);
+        let reply = call(self.scheduler, self.id, method, params, deadline, fds);
+        if matches!(method, "worker.start" | "worker.attach_client")
+            && matches!(&reply, Ok(Reply::Value(_)) | Ok(Reply::ValueWithFds(_, _)))
+        {
+            self.attached = true;
+        }
         if method == "gate.acquire"
             && self.gate == GateState::Idle
             && !matches!(&reply, Err(err) if err.code == BUSY)
@@ -538,6 +626,7 @@ pub(crate) fn connection(stream: UnixStream, client: u64, scheduler: Scheduler) 
             slot,
             gate: GateState::Idle,
             timed_out: false,
+            attached: false,
         },
         Instant::now(),
     )
@@ -545,7 +634,7 @@ pub(crate) fn connection(stream: UnixStream, client: u64, scheduler: Scheduler) 
 
 fn serve_connection(stream: UnixStream, mut session: Session<'_>, accepted: Instant) -> Result<()> {
     let result = serve_requests(stream, &mut session, accepted);
-    if session.gate != GateState::Idle {
+    if session.gate != GateState::Idle || session.attached {
         // Keep the slot while queuing cleanup so overload cannot accumulate
         // an unbounded number of waiting connection threads.
         let _ = session
@@ -567,17 +656,16 @@ fn serve_requests(
     } else {
         session.limits.first_request_timeout
     };
-    let mut reader = BufReader::new(DeadlineReader {
-        stream: stream.try_clone()?,
-        deadline: Some(accepted + first_request_timeout),
-    });
+    let mut reader = LineReader::new(stream.try_clone()?);
+    reader.deadline = Some(accepted + first_request_timeout);
     let mut bytes = Vec::new();
     loop {
-        match read_line(&mut reader, &mut bytes) {
-            Ok(0) => break,
-            Ok(_) => {
+        let line_fds: Vec<std::os::fd::OwnedFd>;
+        match reader.read_line(&mut bytes) {
+            Ok((0, _)) => break,
+            Ok((_, fds)) => {
+                line_fds = fds;
                 if reader
-                    .get_ref()
                     .deadline
                     .is_some_and(|deadline| Instant::now() >= deadline)
                 {
@@ -603,19 +691,24 @@ fn serve_requests(
         }
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Array(batch)) if !batch.is_empty() => {
+                let mut first = Some(line_fds);
                 let replies: Vec<_> = batch
                     .into_iter()
-                    .filter_map(|item| match request(session, item, false) {
-                        Response::Json(value) => Some(value),
-                        _ => None,
+                    .filter_map(|item| {
+                        let fds = first.take().unwrap_or_default();
+                        match request(session, item, false, fds) {
+                            Response::Json(value) => Some(value),
+                            _ => None,
+                        }
                     })
                     .collect();
                 if !replies.is_empty() {
                     write_line(&mut stream, &replies)?;
                 }
             }
-            Ok(value) => match request(session, value, true) {
+            Ok(value) => match request(session, value, true, line_fds) {
                 Response::Json(value) => write_line(&mut stream, &value)?,
+                Response::WithFds(value, fds) => write_line_with_fds(&mut stream, &value, &fds)?,
                 Response::None => {}
                 Response::Follow(ack, after) => {
                     write_line(&mut stream, &ack)?;
@@ -640,7 +733,7 @@ fn serve_requests(
         {
             break;
         }
-        reader.get_mut().deadline = if session.gate == GateState::Active {
+        reader.deadline = if session.gate == GateState::Active || session.attached {
             None
         } else {
             if !session.restore_ordinary_slot() {
@@ -846,6 +939,7 @@ fn start_client(
                 slot,
                 gate: GateState::Idle,
                 timed_out: false,
+                attached: false,
             };
             let _ = serve_connection(stream, session, admitted);
         })
@@ -863,10 +957,12 @@ fn same_user(stream: &UnixStream) -> bool {
 }
 
 pub struct Client {
-    reader: BufReader<DeadlineReader>,
+    reader: LineReader,
     stream: UnixStream,
     next_id: u64,
     response_timeout: Option<Duration>,
+    /// Descriptors carried by the most recent reply line.
+    last_reply_fds: Vec<std::os::fd::OwnedFd>,
 }
 
 fn client_response_timeout(value: Option<&str>) -> Option<Duration> {
@@ -895,25 +991,58 @@ impl Client {
     fn from_stream(stream: UnixStream) -> Result<Self> {
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         Ok(Self {
-            reader: BufReader::new(DeadlineReader {
-                stream: stream.try_clone()?,
-                deadline: None,
-            }),
+            reader: LineReader::new(stream.try_clone()?),
             stream,
             next_id: 1,
             response_timeout: client_response_timeout(
                 std::env::var("VIVARIUM_RPC_TIMEOUT_SECS").ok().as_deref(),
             ),
+            last_reply_fds: Vec::new(),
         })
     }
 
     pub fn call<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T> {
+        let (value, _fds) = self.call_inner(method, params, &[], false)?;
+        Ok(value)
+    }
+
+    /// Call with SCM_RIGHTS descriptors attached to the request
+    /// line (DaemonSpawn stdio fds).
+    pub fn call_with_fds<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Value,
+        fds: &[std::os::fd::OwnedFd],
+    ) -> Result<T> {
+        let (value, _dropped) = self.call_inner(method, params, fds, false)?;
+        Ok(value)
+    }
+
+    /// Call expecting SCM_RIGHTS descriptors on the reply line
+    /// (PTY master fd); returns them owned.
+    pub fn call_with_fd_reply(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Vec<std::os::fd::OwnedFd>)> {
+        self.call_inner(method, params, &[], true)
+    }
+
+    fn call_inner<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Value,
+        send_fds: &[std::os::fd::OwnedFd],
+        take_fds: bool,
+    ) -> Result<(T, Vec<std::os::fd::OwnedFd>)> {
         let id = self.next_id;
         self.next_id += 1;
-        let sent = write_line(
-            &mut self.stream,
-            &json!({"jsonrpc":"2.0","method":method,"params":params,"id":id}),
-        );
+        let request = json!({"jsonrpc":"2.0","method":method,"params":params,"id":id});
+        let sent = if send_fds.is_empty() {
+            write_line(&mut self.stream, &request)
+        } else {
+            write_line_with_fds(&mut self.stream, &request, send_fds)
+        };
         let response = if let Err(write_error) = sent {
             // An overloaded listener can send its refusal and close before
             // the first request reaches it. Check for that reply after EPIPE.
@@ -949,19 +1078,23 @@ impl Client {
         let value = response
             .get("result")
             .context("JSON-RPC response has no result")?;
-        Ok(serde_json::from_value(value.clone())?)
+        let decoded: T = serde_json::from_value(value.clone())?;
+        let fds = if take_fds {
+            std::mem::take(&mut self.last_reply_fds)
+        } else {
+            Vec::new()
+        };
+        Ok((decoded, fds))
     }
 
     fn read_reply(&mut self, timeout: Option<Duration>) -> Result<Value> {
-        let previous = self.stream.read_timeout()?;
-        self.reader.get_mut().deadline = timeout.map(|duration| {
+        self.reader.deadline = timeout.map(|duration| {
             let now = Instant::now();
             now.checked_add(duration)
                 .unwrap_or(now + CLIENT_RESPONSE_TIMEOUT)
         });
         let reply = self.read_response();
-        self.reader.get_mut().deadline = None;
-        self.stream.set_read_timeout(previous)?;
+        self.reader.deadline = None;
         if reply.as_ref().is_err_and(|err| {
             err.downcast_ref::<io::Error>().is_some_and(|err| {
                 matches!(
@@ -983,7 +1116,9 @@ impl Client {
 
     fn read_response(&mut self) -> Result<Value> {
         let mut line = Vec::new();
-        if read_line(&mut self.reader, &mut line)? == 0 {
+        let (size, fds) = self.reader.read_line(&mut line)?;
+        self.last_reply_fds = fds;
+        if size == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "connection to the vivarium daemon closed",
@@ -995,7 +1130,8 @@ impl Client {
 
     pub fn next_event(&mut self) -> Result<Option<Event>> {
         let mut line = Vec::new();
-        if read_line(&mut self.reader, &mut line)? == 0 {
+        let (size, _fds) = self.reader.read_line(&mut line)?;
+        if size == 0 {
             return Ok(None);
         }
         Ok(Some(serde_json::from_slice(&line)?))
@@ -1009,6 +1145,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
 
     #[test]
     fn classifies_accept_errors_by_errno() {
@@ -1158,18 +1295,14 @@ mod tests {
             io::ErrorKind::TimedOut
         );
 
-        let mut reader = BufReader::new(server);
+        let mut reader = LineReader::new(server);
         let mut request = Vec::new();
-        assert!(read_line(&mut reader, &mut request).unwrap() > 0);
+        assert!(reader.read_line(&mut request).unwrap().0 > 0);
         assert_eq!(
             serde_json::from_slice::<Value>(&request).unwrap()["method"],
             "ls"
         );
-        reader
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        assert_eq!(read_line(&mut reader, &mut request).unwrap(), 0);
+        assert_eq!(reader.read_line(&mut request).unwrap().0, 0);
     }
 
     #[test]
@@ -1277,6 +1410,7 @@ mod tests {
                 params: json!({}),
                 deadline: Instant::now() + Duration::from_secs(2),
                 reply,
+                fds: Vec::new(),
             })
             .unwrap();
 

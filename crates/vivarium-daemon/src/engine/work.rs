@@ -372,13 +372,14 @@ impl<B: Backend> Engine<B> {
                     params,
                     deadline,
                     reply,
+                    fds,
                 }) => {
                     // A stop or cleanup already accepted at ingress remains required
                     // even if the peer's reply deadline has passed.
                     if Instant::now() >= deadline && !crate::rpc::required(&method) {
                         let _ = reply.send(Err(RpcError::timeout()));
                     } else {
-                        self.dispatch_before(client, &method, params, reply, Some(deadline));
+                        self.dispatch_before(client, &method, params, reply, Some(deadline), fds);
                     }
                 }
                 Ok(Message::Events { after, reply }) => {
@@ -417,7 +418,7 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn dispatch(&mut self, client: u64, method: &str, params: Value, reply: Responder) {
-        self.dispatch_before(client, method, params, reply, None);
+        self.dispatch_before(client, method, params, reply, None, Vec::new());
     }
 
     fn dispatch_before(
@@ -427,6 +428,7 @@ impl<B: Backend> Engine<B> {
         params: Value,
         reply: Responder,
         deadline: Option<Instant>,
+        fds: Vec<std::os::fd::OwnedFd>,
     ) {
         // A workload can open its gate connection immediately after exec,
         // before the launch worker has handed the verified run back to us.
@@ -553,7 +555,7 @@ impl<B: Backend> Engine<B> {
                 }
             }
             _ => {
-                let _ = reply.send(self.handle(client, method, params));
+                let _ = reply.send(self.handle_with_fds(client, method, params, fds));
                 return;
             }
         };

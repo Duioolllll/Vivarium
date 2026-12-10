@@ -1,9 +1,11 @@
 mod config_cmd;
+mod exec_cmd;
 mod gate;
 mod init;
 mod linux;
 mod top;
 
+use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -48,6 +50,17 @@ enum Action {
         /// Relative cgroup CPU weight
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
         cpu_weight: Option<u32>,
+    },
+    /// Run a command in place under admission (same PID, no tmux)
+    Exec {
+        /// Configured agent (provider) name for admission
+        #[arg(long)]
+        agent: String,
+        /// External worktree the command runs in
+        #[arg(long)]
+        worktree: PathBuf,
+        #[arg(last = true, required = true, num_args = 1.., allow_hyphen_values = true)]
+        command: Vec<OsString>,
     },
     /// List agents
     Ls,
@@ -145,6 +158,16 @@ fn main() {
 }
 
 fn execute(action: Action) -> Result<i32> {
+    // Exec handles probe argv with no daemon/env at all, and admitted
+    // argv through its own 75/78 exits; never reaches generic paths.
+    if let Action::Exec {
+        agent,
+        worktree,
+        command,
+    } = action
+    {
+        return exec_cmd::run(agent, worktree, command);
+    }
     let action = match action {
         Action::Init(args) => return init::run(args),
         Action::Config { edit } => return config_cmd::run(edit),
@@ -608,5 +631,70 @@ mod tests {
         assert!(
             Cli::try_parse_from(["vivarium", "gate", "--class", "other", "--", "cargo"]).is_err()
         );
+    }
+
+    #[test]
+    fn parses_exec_with_byte_argv() {
+        use clap::Parser as _;
+        use std::os::unix::ffi::OsStringExt;
+        let cli = Cli::try_parse_from([
+            "vivarium",
+            "exec",
+            "--agent",
+            "codex",
+            "--worktree",
+            "/wt",
+            "--",
+            "/bin/echo",
+            "-n",
+            "",
+            "a b",
+        ])
+        .unwrap();
+        let Action::Exec {
+            agent,
+            worktree,
+            command,
+        } = cli.command
+        else {
+            panic!("expected exec");
+        };
+        assert_eq!(agent, "codex");
+        assert_eq!(worktree, PathBuf::from("/wt"));
+        assert_eq!(command.len(), 4);
+        assert_eq!(command[3], "a b");
+        // Non-UTF-8 after `--` survives as bytes.
+        let args: Vec<OsString> = vec![
+            "vivarium".into(),
+            "exec".into(),
+            "--agent".into(),
+            "codex".into(),
+            "--worktree".into(),
+            "/wt".into(),
+            "--".into(),
+            "/bin/echo".into(),
+            OsString::from_vec(vec![0xff, 0xfe]),
+        ];
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Action::Exec { command, .. } = cli.command else {
+            panic!("expected exec");
+        };
+        assert_eq!(command[1].as_encoded_bytes(), &[0xff, 0xfe][..]);
+        for missing in [
+            &["vivarium", "exec", "--worktree", "/wt", "--", "x"][..],
+            &["vivarium", "exec", "--agent", "codex", "--", "x"][..],
+            &["vivarium", "exec", "--agent", "codex", "--worktree", "/wt"][..],
+            &[
+                "vivarium",
+                "exec",
+                "--agent",
+                "codex",
+                "--worktree",
+                "/wt",
+                "--",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(missing.iter().copied()).is_err());
+        }
     }
 }

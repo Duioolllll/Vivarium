@@ -1036,6 +1036,7 @@ impl<B: Backend> Engine<B> {
             reason: None,
             throttle: Throttle::default(),
             stop_intent: None,
+            pending_restart: None,
         };
         let job = job(&agent, self.caps.delegated_memory);
         self.ensure_admission_capacity(&sample, job.expected_peak_bytes)?;

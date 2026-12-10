@@ -530,6 +530,7 @@ pub(super) fn row(dir: &Path) -> Agent {
         reason: None,
         throttle: Throttle::default(),
         stop_intent: None,
+        pending_restart: None,
     }
 }
 

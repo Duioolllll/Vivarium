@@ -16,9 +16,13 @@ use vivarium_core::runtime_model::{
 use vivarium_core::{
     AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, PlatformError, Priority,
 };
+use vivarium_providers::{RestartKind, ResumeUnsupported};
 use vivarium_sys::worktree::{CheckpointRegistration, RestoreOutcome, RestorePlan, RestoreUpdate};
 
 use crate::docker::Reservation;
+use crate::providers::{
+    restart_kind_from_name, restart_kind_name, PendingRestart, WorkFileStatus,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Agent {
@@ -59,6 +63,10 @@ pub(crate) struct Agent {
     // Set before stopping the workload so recovery can resume an interrupted stop.
     #[serde(default)]
     pub stop_intent: Option<StopIntent>,
+    // W-4 restart context for the next launch (set at eviction requeue
+    // and at user resume; consumed and cleared by the launch worker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_restart: Option<PendingRestart>,
 }
 
 impl Agent {
@@ -247,6 +255,17 @@ pub(crate) struct OwnershipFields {
     pub root_pid: Option<i64>,
     pub root_start_ticks: Option<i64>,
     pub cgroup: Option<String>,
+}
+
+/// One persisted W-4 restart decision (migration 10), keyed by the
+/// launch sequence it started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestartRecord {
+    pub agent: AgentId,
+    pub kind: RestartKind,
+    pub diagnostic: Option<ResumeUnsupported>,
+    pub work_file_status: WorkFileStatus,
+    pub resumed_session_id: Option<String>,
 }
 
 /// Creation parameters for [`Store::create_reservation`]. `id: None`
@@ -681,6 +700,34 @@ impl Store {
             tx.pragma_update(None, "user_version", 8)?;
             tx.commit()?;
         }
+        // v0.2 W-4 (migration 10; 9 is reserved for the paused A-6 work):
+        // per-launch provider session ids and restart decisions. Applies
+        // cleanly on a migration-8 database; IF NOT EXISTS keeps a reset
+        // user_version with the tables already present reopening fine.
+        if version < 10 {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS provider_session_ids (
+                     seq INTEGER PRIMARY KEY,
+                     agent TEXT NOT NULL,
+                     session_id TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS provider_session_ids_agent
+                     ON provider_session_ids (agent, seq);
+                 CREATE TABLE IF NOT EXISTS agent_restarts (
+                     seq INTEGER PRIMARY KEY,
+                     agent TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     diagnostic_json TEXT,
+                     work_file_status TEXT NOT NULL,
+                     resumed_session_id TEXT
+                 );
+                 CREATE INDEX IF NOT EXISTS agent_restarts_agent
+                     ON agent_restarts (agent, seq);",
+            )?;
+            tx.pragma_update(None, "user_version", 10)?;
+            tx.commit()?;
+        }
         Ok(Self(db))
     }
 
@@ -825,6 +872,125 @@ impl Store {
              WHERE agent = ?1",
             params![id.0, boot_id, cgroup_inode.map(|n| n as i64)],
         )?;
+        Ok(())
+    }
+
+    /// Record the provider session id for one launch (`seq` is the
+    /// `agent_launches` sequence of that run). Re-recording the same
+    /// launch replaces the id.
+    pub fn record_session_id(&self, seq: i64, agent: &AgentId, session_id: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO provider_session_ids (seq, agent, session_id)
+             VALUES (?1, ?2, ?3)",
+            params![seq, agent.0, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// The most recently recorded provider session id for an agent.
+    pub fn latest_session_id(&self, agent: &AgentId) -> Result<Option<String>> {
+        let id = self
+            .0
+            .query_row(
+                "SELECT session_id FROM provider_session_ids
+                 WHERE agent = ?1 ORDER BY seq DESC LIMIT 1",
+                [&agent.0],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    /// The provider session id recorded for one launch, if any.
+    pub fn session_id_for_launch(&self, seq: i64) -> Result<Option<String>> {
+        let id = self
+            .0
+            .query_row(
+                "SELECT session_id FROM provider_session_ids WHERE seq = ?1",
+                [seq],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    /// Persist the restart decision that started launch `seq`.
+    pub fn record_restart(
+        &self,
+        seq: i64,
+        agent: &AgentId,
+        kind: RestartKind,
+        diagnostic: Option<&ResumeUnsupported>,
+        work_files: WorkFileStatus,
+        resumed_session_id: Option<&str>,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO agent_restarts
+                 (seq, agent, kind, diagnostic_json, work_file_status, resumed_session_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                seq,
+                agent.0,
+                restart_kind_name(kind),
+                diagnostic.map(serde_json::to_string).transpose()?,
+                work_files.as_str(),
+                resumed_session_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The restart decision that started launch `seq`, if recorded.
+    pub fn restart_for_launch(&self, seq: i64) -> Result<Option<RestartRecord>> {
+        let row = self
+            .0
+            .query_row(
+                "SELECT agent, kind, diagnostic_json, work_file_status, resumed_session_id
+                 FROM agent_restarts WHERE seq = ?1",
+                [seq],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(agent, kind, diagnostic, work_files, resumed)| {
+            let kind = restart_kind_from_name(&kind)
+                .ok_or_else(|| anyhow::anyhow!("unknown restart kind in store: {kind}"))?;
+            let work_file_status = WorkFileStatus::from_name(&work_files).ok_or_else(|| {
+                anyhow::anyhow!("unknown work-file status in store: {work_files}")
+            })?;
+            let diagnostic = diagnostic
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            Ok(RestartRecord {
+                agent: AgentId(agent),
+                kind,
+                diagnostic,
+                work_file_status,
+                resumed_session_id: resumed,
+            })
+        })
+        .transpose()
+    }
+
+    /// Clear the pending-restart context once the launch worker has
+    /// consumed it. Guarded on `Starting`, like the other launch
+    /// receipt updates: anything else means the context was already
+    /// handled or superseded.
+    pub fn clear_pending_restart(&self, id: &AgentId) -> Result<()> {
+        let count = self.0.execute(
+            "UPDATE agents SET record = json_set(record, '$.pending_restart', json('null'))
+             WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
+            [&id.0],
+        )?;
+        anyhow::ensure!(count == 1, "agent is no longer starting");
         Ok(())
     }
 
@@ -2340,7 +2506,19 @@ mod tests {
                     .0
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap();
-                assert_eq!(version_after, 8);
+                assert_eq!(version_after, 10);
+                for table in ["provider_session_ids", "agent_restarts"] {
+                    let exists: bool = store
+                        .0
+                        .query_row(
+                            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                             WHERE type = 'table' AND name = ?1)",
+                            [table],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(exists, "migration 10 table {table}");
+                }
                 let has_unique_partial_index: bool = store
                     .0
                     .query_row(
@@ -2404,6 +2582,106 @@ mod tests {
                     assert_eq!(dedup.len(), 1);
                     assert_eq!(dedup[0].peak_bytes, 500);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn migration_10_applies_on_migration_8_and_9_shaped_databases() {
+        // Migration 9 is reserved for the paused A-6 work; migration 10
+        // must land cleanly on a current migration-8 DB and on a DB
+        // already stamped 9 with foreign tables present.
+        for version in [8_i64, 9_i64] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            {
+                let old = Connection::open(&path).unwrap();
+                old.execute_batch(
+                    "CREATE TABLE agents (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+                     CREATE TABLE agent_ownership (agent TEXT PRIMARY KEY);",
+                )
+                .unwrap();
+                if version == 9 {
+                    old.execute_batch("CREATE TABLE a6_reserved_marker (x TEXT);").unwrap();
+                }
+                old.pragma_update(None, "user_version", version).unwrap();
+            }
+            let agent_id = AgentId("w4-agent".into());
+            for _ in 0..2 {
+                let mut store = Store::open(&path).unwrap();
+                let version_after = store
+                    .0
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap();
+                assert_eq!(version_after, 10, "from version {version}");
+
+                if store.session_id_for_launch(11).unwrap().is_none() {
+                    assert_eq!(store.latest_session_id(&agent_id).unwrap(), None);
+                }
+                store.record_session_id(11, &agent_id, "sess-1").unwrap();
+                store.record_session_id(12, &agent_id, "sess-1").unwrap();
+                assert_eq!(
+                    store.session_id_for_launch(11).unwrap().as_deref(),
+                    Some("sess-1")
+                );
+                assert_eq!(
+                    store.latest_session_id(&agent_id).unwrap().as_deref(),
+                    Some("sess-1")
+                );
+                store
+                    .record_restart(
+                        12,
+                        &agent_id,
+                        RestartKind::SessionResume,
+                        None,
+                        WorkFileStatus::PreservedByCheckpoint,
+                        Some("sess-1"),
+                    )
+                    .unwrap();
+                store
+                    .record_restart(
+                        13,
+                        &agent_id,
+                        RestartKind::ProcessRerun,
+                        Some(&ResumeUnsupported::NotSupported("generic".into())),
+                        WorkFileStatus::Unknown,
+                        None,
+                    )
+                    .unwrap();
+                let resumed = store.restart_for_launch(12).unwrap().unwrap();
+                assert_eq!(resumed.agent, agent_id);
+                assert_eq!(resumed.kind, RestartKind::SessionResume);
+                assert_eq!(resumed.diagnostic, None);
+                assert_eq!(
+                    resumed.work_file_status,
+                    WorkFileStatus::PreservedByCheckpoint
+                );
+                assert_eq!(resumed.resumed_session_id.as_deref(), Some("sess-1"));
+                let rerun = store.restart_for_launch(13).unwrap().unwrap();
+                assert_eq!(rerun.kind, RestartKind::ProcessRerun);
+                assert_eq!(
+                    rerun.diagnostic,
+                    Some(ResumeUnsupported::NotSupported("generic".into()))
+                );
+                assert_eq!(rerun.work_file_status, WorkFileStatus::Unknown);
+                assert_eq!(rerun.resumed_session_id, None);
+                assert!(store.restart_for_launch(99).unwrap().is_none());
+
+                // Pending-restart clearing is guarded on Starting.
+                let agent: Agent = serde_json::from_value(serde_json::json!({
+                    "id": agent_id, "provider": "codex", "repo": "/repo",
+                    "state": "Starting", "priority": "interactive",
+                    "estimate": 100, "memory_max": 100,
+                    "pending_restart": {"work_files": "preserved_by_checkpoint"}
+                }))
+                .unwrap();
+                store.save(&agent, None).unwrap();
+                store.clear_pending_restart(&agent_id).unwrap();
+                assert_eq!(store.agent(&agent_id).unwrap().pending_restart, None);
+                let mut running = store.agent(&agent_id).unwrap();
+                running.state = AgentState::Running;
+                store.save(&running, None).unwrap();
+                assert!(store.clear_pending_restart(&agent_id).is_err());
             }
         }
     }
@@ -3000,7 +3278,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            8
+            10
         );
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": "test", "provider": "test-agent", "repo": "/repo",
@@ -3120,7 +3398,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 8);
+            assert_eq!(version, 10);
             // v0.1 rows are intact.
             assert_eq!(
                 store.agent(&AgentId("old-agent".into())).unwrap().id.0,
@@ -3182,7 +3460,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 8);
+            assert_eq!(version, 10);
             let fields = store
                 .ownership_fields(&AgentId("owned-agent".into()))
                 .unwrap()

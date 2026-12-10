@@ -92,7 +92,7 @@ pub struct OrphanReport {
     pub token_orphans: Vec<u32>,
 }
 
-pub(crate) fn boot_id() -> Result<String, PlatformError> {
+pub fn boot_id() -> Result<String, PlatformError> {
     let path = Path::new("/proc/sys/kernel/random/boot_id");
     Ok(fs::read_to_string(path)
         .map_err(|e| io_error(path, e))?

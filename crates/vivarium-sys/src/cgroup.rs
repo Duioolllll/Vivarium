@@ -17,7 +17,7 @@ use crate::procfs::{self, keyed_u64, metric};
 use crate::{io_error, other, unavailable};
 
 pub const MOUNT: &str = "/sys/fs/cgroup";
-pub(crate) const VIVARIUM_SLICE: &str = "vivarium.slice";
+pub const VIVARIUM_SLICE: &str = "vivarium.slice";
 pub(crate) const MANAGER: &str = "manager";
 pub(crate) const WORKLOAD: &str = "workload";
 pub(crate) const AGENT: &str = "agent";
@@ -177,6 +177,111 @@ pub(crate) fn inode(path: &Path) -> Result<u64, PlatformError> {
 
 pub(crate) fn move_process(group: &Path, pid: u32) -> Result<(), PlatformError> {
     write(&group.join("cgroup.procs"), pid.to_string(), false)
+}
+
+/// Inode of a cgroup given by its path relative to the cgroup root
+/// (e.g. `/user.slice/.../agent-x.scope`); `None` when absent or invalid.
+pub fn inode_of(group: &str) -> Option<u64> {
+    inode(&absolute(group)?).ok()
+}
+
+/// Whether a cgroup (root-relative path) exists and is populated;
+/// `None` when absent/unreadable, `Some(false)` when present but empty.
+pub fn populated_of(group: &str) -> Option<bool> {
+    let path = absolute(group)?;
+    populated(&path).ok()
+}
+
+/// True when any ancestor of `group` (including `group` itself, excluding
+/// the cgroup root) carries a finite `memory.max` or `memory.high`.
+fn has_finite_ancestor(root: &Path, group: &str) -> bool {
+    let finite = |dir: &Path| {
+        ["memory.max", "memory.high"].iter().any(|name| {
+            fs::read_to_string(dir.join(name)).map_or(false, |text| {
+                let text = text.trim();
+                text != "max" && text.parse::<u64>().is_ok()
+            })
+        })
+    };
+    let rel = group.strip_prefix('/').unwrap_or(group);
+    let mut path = root.to_path_buf();
+    if finite(&path.join(rel)) {
+        return true;
+    }
+    let mut current = Path::new(rel).to_path_buf();
+    while let Some(parent) = current.parent() {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        path = root.join(parent);
+        if finite(&path) {
+            return true;
+        }
+        current = parent.to_path_buf();
+    }
+    false
+}
+
+/// Standalone placement probe for `vivarium exec` (ARCH §2.1 step 4,
+/// §2.6): returns the frozen diagnostic code that refuses the caller, or
+/// `None` when Standalone placement may proceed. Checks, in order:
+/// cgroup v2 unified, Windows binary, systemd user manager present, and
+/// no finite ancestor limit the workload would escape by moving.
+pub fn standalone_refusal_code(pid: u32, program: &str) -> Option<&'static str> {
+    if !unified() {
+        return Some("cgroup_v1");
+    }
+    if is_windows_program(program) {
+        return Some("windows_binary");
+    }
+    if !systemd_user_present() {
+        return Some("no_systemd_user");
+    }
+    let group = procfs::evidence(pid).ok()??.cgroup.unwrap_or_default();
+    if has_finite_ancestor(Path::new(MOUNT), &group) {
+        return Some("parent_limit_escape");
+    }
+    None
+}
+
+fn systemd_user_present() -> bool {
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    Path::new("/run/user")
+        .join(crate::uid().to_string())
+        .join("bus")
+        .exists()
+}
+
+/// A Windows executable reached through WSL interop: a path under
+/// `/mnt/<drive>/`, or a readable file with an MZ/PE signature.
+fn is_windows_program(program: &str) -> bool {
+    let path = Path::new(program);
+    let mut components = path.components();
+    if matches!(components.next(), Some(Component::RootDir))
+        && matches!(components.next(), Some(Component::Normal(drive)) if drive.len() == 1)
+        && matches!(components.next(), Some(Component::Normal(_)))
+    {
+        return true;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    use std::io::Read;
+    let mut header = [0u8; 64];
+    if file.read_exact(&mut header).is_err() || header[..2] != *b"MZ" {
+        return false;
+    }
+    let pe_offset = u32::from_le_bytes(header[60..64].try_into().unwrap()) as u64;
+    if pe_offset == 0 || pe_offset > 4096 {
+        return false;
+    }
+    use std::io::{Seek, SeekFrom};
+    let mut signature = [0u8; 4];
+    file.seek(SeekFrom::Start(pe_offset)).is_ok()
+        && file.read_exact(&mut signature).is_ok()
+        && signature == *b"PE\0\0"
 }
 
 pub(crate) fn create_layout(
@@ -681,5 +786,58 @@ mod tests {
         };
         assert_eq!(limit.path, manager);
         assert_eq!(limit.remaining_bytes(), 750);
+    }
+
+    #[test]
+    fn finite_ancestor_walk_detects_limits_and_ignores_max() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let user = root.join("user.slice");
+        let leaf = user.join("user-1000.slice").join("app.scope");
+        fs::create_dir_all(&leaf).unwrap();
+        for dir in [&user, leaf.parent().unwrap(), &leaf] {
+            fs::write(dir.join("memory.max"), "max").unwrap();
+            fs::write(dir.join("memory.high"), "max").unwrap();
+        }
+        assert!(!has_finite_ancestor(
+            root,
+            "/user.slice/user-1000.slice/app.scope"
+        ));
+        fs::write(user.join("memory.max"), "1000").unwrap();
+        assert!(has_finite_ancestor(
+            root,
+            "/user.slice/user-1000.slice/app.scope"
+        ));
+        fs::write(user.join("memory.max"), "max").unwrap();
+        fs::write(leaf.join("memory.high"), "500").unwrap();
+        assert!(has_finite_ancestor(
+            root,
+            "/user.slice/user-1000.slice/app.scope"
+        ));
+        fs::write(leaf.join("memory.high"), "max").unwrap();
+        assert!(!has_finite_ancestor(
+            root,
+            "/user.slice/user-1000.slice/app.scope"
+        ));
+        assert!(!has_finite_ancestor(root, "/"));
+    }
+
+    #[test]
+    fn windows_program_detection_covers_mnt_and_pe() {
+        assert!(is_windows_program("/mnt/c/Windows/System32/cmd.exe"));
+        assert!(is_windows_program("/mnt/d/tools/x.exe"));
+        assert!(!is_windows_program("/mnt/tools/x.exe"));
+        assert!(!is_windows_program("/usr/bin/cat"));
+        let dir = tempfile::tempdir().unwrap();
+        let pe = dir.path().join("fake.exe");
+        let mut bytes = vec![0u8; 128];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        fs::write(&pe, &bytes).unwrap();
+        assert!(is_windows_program(pe.to_str().unwrap()));
+        let elf = dir.path().join("fake-elf");
+        fs::write(&elf, b"\x7fELF not a windows binary at all here").unwrap();
+        assert!(!is_windows_program(elf.to_str().unwrap()));
     }
 }

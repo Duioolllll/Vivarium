@@ -754,6 +754,59 @@ pub(crate) fn freeze(group: &Path, frozen: bool) -> Result<(), PlatformError> {
     }
 }
 
+/// Verify the kernel limits actually present in cgroup `dir` match
+/// the requested values (D3 read-back). `None` fields are unchecked.
+/// A knob left at `max` (unlimited) mismatches any requested cap.
+pub fn limits_match(
+    dir: &Path,
+    memory_max: Option<u64>,
+    memory_high: Option<u64>,
+    cpu_max: Option<(u64, u64)>,
+    cpu_weight: Option<u32>,
+) -> Result<(), PlatformError> {
+    fn knob(dir: &Path, name: &str) -> Result<String, PlatformError> {
+        Ok(read(&dir.join(name))?.trim().to_owned())
+    }
+    fn check_value(dir: &Path, name: &str, requested: Option<u64>) -> Result<(), PlatformError> {
+        if let Some(requested) = requested {
+            let actual = knob(dir, name)?;
+            let parsed: Option<u64> = if actual == "max" {
+                None
+            } else {
+                Some(actual.parse::<u64>().map_err(|_| {
+                    other(format!(
+                        "invalid {name} value {actual:?} in {}",
+                        dir.display()
+                    ))
+                })?)
+            };
+            if parsed != Some(requested) {
+                return Err(other(format!(
+                    "{name} mismatch in {}: requested {requested}, kernel has {actual}",
+                    dir.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+    check_value(dir, "memory.max", memory_max)?;
+    check_value(dir, "memory.high", memory_high)?;
+    if let Some((quota, period)) = cpu_max {
+        let actual = knob(dir, "cpu.max")?;
+        let mut parts = actual.split_whitespace();
+        let actual_quota = parts.next().unwrap_or_default();
+        let actual_period = parts.next().unwrap_or_default();
+        if actual_quota != quota.to_string() || actual_period != period.to_string() {
+            return Err(other(format!(
+                "cpu.max mismatch in {}: requested {quota} {period}, kernel has {actual}",
+                dir.display()
+            )));
+        }
+    }
+    check_value(dir, "cpu.weight", cpu_weight.map(u64::from))?;
+    Ok(())
+}
+
 pub(crate) fn apply_limits(group: &Path, limits: &Limits) -> Result<(), PlatformError> {
     if limits
         .cpu_weight
@@ -1174,5 +1227,35 @@ mod tests {
         let elf = dir.path().join("fake-elf");
         fs::write(&elf, b"\x7fELF not a windows binary at all here").unwrap();
         assert!(!is_windows_program(elf.to_str().unwrap()));
+    }
+
+    #[test]
+    fn limits_match_verifies_kernel_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = dir.path();
+        for (name, value) in [
+            ("memory.max", "805306368"),
+            ("memory.high", "805306368"),
+            ("cpu.max", "50000 100000"),
+            ("cpu.weight", "100"),
+        ] {
+            fs::write(group.join(name), format!("{value}\n")).unwrap();
+        }
+        limits_match(
+            group,
+            Some(805_306_368),
+            Some(805_306_368),
+            Some((50_000, 100_000)),
+            Some(100),
+        )
+        .unwrap();
+        // No requested limits always matches.
+        limits_match(group, None, None, None, None).unwrap();
+        // Mismatches: wrong bytes, unlimited kernel value, wrong cpu.
+        assert!(limits_match(group, Some(1024), None, None, None).is_err());
+        fs::write(group.join("memory.max"), "max\n").unwrap();
+        assert!(limits_match(group, Some(805_306_368), None, None, None).is_err());
+        assert!(limits_match(group, None, None, Some((60_000, 100_000)), None).is_err());
+        assert!(limits_match(group, None, None, None, Some(200)).is_err());
     }
 }

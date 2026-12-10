@@ -53,6 +53,7 @@ pub(super) struct PendingSpawn {
     pub request: WorkerStart,
     pub argv_hex: Vec<String>,
     pub slice_name: String,
+    pub limits: super::admission::RequestedLimits,
     pub stdin_fd: Option<OwnedFd>,
     pub stdout_fd: Option<OwnedFd>,
     pub stderr_fd: Option<OwnedFd>,
@@ -517,6 +518,7 @@ impl<B: super::Backend> Engine<B> {
             pending.stdin_fd,
             pending.stdout_fd,
             pending.stderr_fd,
+            &pending.limits,
         );
         match result {
             Ok((mut launched, _reply_fds)) => {

@@ -887,3 +887,85 @@ fn real_daemon_windows_refusal_and_daemon_absent_paths() {
     let _ = daemon.0.wait();
     std::mem::forget(daemon);
 }
+
+#[test]
+#[ignore = "real-cgroup: requires systemd --user; run --ignored under memgate inside a vvtest scope"]
+fn scope_check_reads_back_kernel_limits() {
+    // D3: inside a real scope, --vivarium-scope-check must refuse
+    // (exit 78, payload never runs) when the kernel memory.max does
+    // not match the requested limit, and exec the payload when the
+    // scope was created with the matching MemoryMax property.
+    let bin = env!("CARGO_BIN_EXE_vivarium");
+    let dir = tempdir().unwrap();
+    let marker = dir.path().join("ran.marker");
+    let slice = format!("vvtest-d123-check-{}.slice", std::process::id());
+    let created = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &slice,
+            "fail",
+            "2",
+            "MemoryMax",
+            "t",
+            "1073741824",
+            "MemorySwapMax",
+            "t",
+            "0",
+            "0",
+        ])
+        .status()
+        .unwrap();
+    assert!(created.success(), "create transient slice {slice}");
+    let run = |unit: &str, apply_property: bool| {
+        let mut cmd = Command::new("systemd-run");
+        cmd.args([
+            "--user",
+            "--quiet",
+            "--collect",
+            "--scope",
+            &format!("--slice={slice}"),
+            &format!("--unit={unit}"),
+            "--setenv=VIVARIUM_LIMIT_MEMORY_MAX=67108864",
+        ]);
+        if apply_property {
+            cmd.arg("--property=MemoryMax=67108864");
+            cmd.arg("--property=MemoryHigh=67108864");
+        }
+        cmd.args([
+            "--",
+            bin,
+            "--vivarium-scope-check",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("touch {}", marker.display()),
+        ]);
+        cmd.output().unwrap()
+    };
+    // Mismatch (no property): refuse before execve, no marker.
+    let out = run("vvtest-d123-check-mismatch.scope", false);
+    assert_eq!(
+        out.status.code(),
+        Some(78),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!marker.exists(), "payload must not run on limit mismatch");
+    // Match: payload runs.
+    let out = run("vvtest-d123-check-match.scope", true);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(marker.exists(), "payload must run when limits match");
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", &slice])
+        .status();
+}

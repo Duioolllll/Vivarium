@@ -77,9 +77,10 @@ fn exec_prepare_reply(
     io_mode: String,
     cgroup: String,
     slice: &str,
+    limits: &super::admission::RequestedLimits,
 ) -> Value {
     let agent = AgentId(agent_id.to_string());
-    json!({
+    let mut value = json!({
         "agent_id": agent_id,
         "reservation_id": reservation_id,
         "generation": generation,
@@ -93,7 +94,19 @@ fn exec_prepare_reply(
         "io_mode": io_mode,
         "placement": Placement::Standalone.as_str(),
         "launch": LaunchKindModel::InPlaceExec.as_str(),
-    })
+    });
+    // Additive + optional (D3): absent for providers without hard
+    // limits and absent from old daemon replies; old clients ignore.
+    if let Some(max) = limits.memory_max_bytes {
+        value["memory_max_bytes"] = json!(max);
+    }
+    if let Some((quota, period)) = limits.cpu_max {
+        value["cpu_max"] = json!([quota, period]);
+    }
+    if let Some(weight) = limits.cpu_weight {
+        value["cpu_weight"] = json!(weight);
+    }
+    value
 }
 
 /// InPlace identity check (ARCH §3): pid + start ticks + boot id must
@@ -151,6 +164,7 @@ pub(super) struct PreparedExec {
     evidence_ticks: u64,
     boot_id: String,
     signature: String,
+    limits: super::admission::RequestedLimits,
 }
 
 /// Lifecycle-lane preparation for exec.prepare (B5): all I/O
@@ -190,6 +204,12 @@ pub(super) fn prepare_exec<B: Backend>(
         }
     };
     let reserve = config.admission.floor_bytes(reserve).max(MIB);
+    // D3: provider hard limits travel to the CLI scope creator and
+    // are read back inside the scope before the payload execve.
+    let limits =
+        super::admission::requested_limits(&config, &request.agent, backend.platform().cpu_cores())
+            .map_err(public_error)?;
+    limits.ensure_covers(reserve)?;
     let sample = super::enforce::build_admission_sample(backend.platform());
     let memory = vivarium_core::admission::Admission::new(config.admission)
         .check_memory(&sample, Some(reserve));
@@ -213,6 +233,7 @@ pub(super) fn prepare_exec<B: Backend>(
         evidence_ticks: evidence.process.start_ticks,
         boot_id,
         signature: signature_string,
+        limits,
     })
 }
 
@@ -256,6 +277,7 @@ impl<B: Backend> Engine<B> {
             mut sample,
             evidence_ticks,
             boot_id,
+            limits,
             signature,
         } = prepared;
         if request.idempotency_key.is_empty()
@@ -331,6 +353,7 @@ impl<B: Backend> Engine<B> {
                     reserve,
                     sample,
                     now,
+                    &limits,
                 );
             }
         }
@@ -432,6 +455,7 @@ impl<B: Backend> Engine<B> {
             reserve,
             sample,
             now,
+            &limits,
         )
     }
 
@@ -450,6 +474,7 @@ impl<B: Backend> Engine<B> {
         reserve: u64,
         sample: vivarium_core::admission::AdmissionSample,
         now: i64,
+        limits: &super::admission::RequestedLimits,
     ) -> Result<Value, RpcError> {
         use vivarium_core::runtime_model::ReservationState;
         let agent_id = fields.agent.0.clone();
@@ -465,6 +490,7 @@ impl<B: Backend> Engine<B> {
                 request.io_mode.clone(),
                 fields.cgroup.clone().unwrap_or_default(),
                 &this.startup_slice,
+                limits,
             );
             value["state"] = json!("claimed");
             if holder_token.is_none() {
@@ -597,6 +623,7 @@ impl<B: Backend> Engine<B> {
                     request.io_mode.clone(),
                     updated.cgroup.clone().unwrap_or_default(),
                     &self.startup_slice,
+                    &limits,
                 );
                 value["state"] = json!("claimed");
                 Ok(value)

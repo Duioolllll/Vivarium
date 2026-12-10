@@ -10,7 +10,7 @@ use vivarium_core::config::{
     AdmissionConfig, AgentConfig, Config, ResourceSource, ResourceSources,
 };
 use vivarium_core::history::{active_bound, quantile, BinaryIdentity, CommandSignature};
-use vivarium_core::{AgentId, AgentState, Event};
+use vivarium_core::{AgentId, AgentState, Event, MIB};
 
 use super::{timestamp, Backend, Engine, Run};
 use crate::integration::binary_identity;
@@ -131,6 +131,54 @@ pub(super) fn cpu_quota(cores: f64, available: usize) -> Result<(u64, u64)> {
         "CPU max is below the cgroup minimum of 0.001 cores"
     );
     Ok(((cores * period).floor().max(1000.0) as u64, period as u64))
+}
+
+/// Per-agent hard limits requested from provider config (D3):
+/// applied to exec/DaemonSpawn scopes like the `run` path applies
+/// them via `Limits`. `None` fields are not requested.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RequestedLimits {
+    pub memory_max_bytes: Option<u64>,
+    pub cpu_max: Option<(u64, u64)>,
+    pub cpu_weight: Option<u32>,
+}
+
+impl RequestedLimits {
+    pub(super) fn any(&self) -> bool {
+        self.memory_max_bytes.is_some() || self.cpu_max.is_some() || self.cpu_weight.is_some()
+    }
+    /// Fail-closed validation shared by exec/spawn admission.
+    pub(super) fn ensure_covers(&self, reserve: u64) -> Result<(), RpcError> {
+        if let Some(max) = self.memory_max_bytes {
+            if max < reserve {
+                return Err(RpcError::domain(format!(
+                    "memory_max_mb ({max} bytes) is below the memory reserve ({reserve} bytes)"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn requested_limits(
+    config: &Config,
+    agent: &str,
+    cores_available: usize,
+) -> Result<RequestedLimits> {
+    let Some(provider) = config.agents.get(agent) else {
+        return Ok(RequestedLimits::default());
+    };
+    let cpu_max = provider
+        .cpu_max
+        .as_ref()
+        .and_then(|max| max.cores().ok())
+        .map(|cores| cpu_quota(cores, cores_available))
+        .transpose()?;
+    Ok(RequestedLimits {
+        memory_max_bytes: provider.memory_max_mb.map(|mb| mb * MIB),
+        cpu_max,
+        cpu_weight: provider.cpu_weight,
+    })
 }
 
 impl<B: Backend> Engine<B> {

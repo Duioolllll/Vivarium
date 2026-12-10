@@ -140,6 +140,43 @@ fn exec_prepare_refusal_creates_no_reservation() {
     assert!(engine.store.reservations().unwrap().is_empty());
 }
 
+#[test]
+fn exec_prepare_reply_memory_max_is_additive_optional() {
+    // D3: provider memory_max_mb travels in the reply only when
+    // configured; absent otherwise (old-reply shape parses fine).
+    for (config_text, expect) in [
+        (
+            "[agents.codex]\nmemory_reserve_mb=256\nmemory_max_mb=768\n",
+            Some(768 * 1024 * 1024),
+        ),
+        ("[agents.codex]\nmemory_reserve_mb=256\n", None),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        std::fs::write(&paths.config, config_text).unwrap();
+        let backend = FakePlatform::default();
+        let mut engine = Engine::new(backend.clone(), paths).unwrap();
+        let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+        let params = json!({
+            "agent": "codex",
+            "worktree": dir.path(),
+            "pid": sleeper.id(),
+            "program": "/bin/cat",
+            "io_mode": "stdio",
+            "idempotency_key": "exec-max-key",
+        });
+        let Reply::Value(prepared) = engine.handle(0, "exec.prepare", params).unwrap() else {
+            panic!("exec.prepare must return a value");
+        };
+        assert_eq!(prepared["memory_max_bytes"].as_u64(), expect, "{prepared}");
+        sleeper.kill().unwrap();
+        let _ = sleeper.wait();
+        backend.0.lock().unwrap().exec_ended = true;
+        engine.reconcile_execs();
+    }
+}
+
 fn exec_params(worktree: &Path, sleeper_pid: u32, key: &str, lease_token: Option<&str>) -> Value {
     let mut params = json!({
         "agent": "codex",

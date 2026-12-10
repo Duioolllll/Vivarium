@@ -134,6 +134,11 @@ while i < len(opts):
     elif a == "--unit":
         i += 1
     i += 1
+import json as _json
+_log = os.environ.get("FAKE_SYSTEMD_RUN_LOG")
+if _log:
+    with open(_log, "a") as fh:
+        fh.write(_json.dumps(sys.argv[1:]) + "\n")
 cmd = [c.replace("$$", "$") for c in cmd]
 os.execvpe(cmd[0], cmd, env)
 "#;
@@ -1049,4 +1054,171 @@ fn queued_spawn_does_not_block_fitting_run_backfill() {
     drop(in_write);
     let status = fx.wait_exited(&worker_id, &lease);
     assert_eq!(status["exit_code"], json!(0));
+}
+
+#[test]
+fn daemon_spawn_memory_max_property_and_readback() {
+    // D3: with memory_max_mb configured, the supervisor scope must
+    // be created with the MemoryMax property and the daemon must
+    // read it back before GO. The PATH shim does not apply
+    // properties, so read-back must fail closed (Err, no GO).
+    let mut fx = SpawnFixture::new();
+    std::fs::write(
+        &fx.paths().config,
+        "[agents.codex]\ncmd=\"cat\"\nmemory_reserve_mb=256\nmemory_max_mb=768\n",
+    )
+    .unwrap();
+    let log = fx._dir.path().join("systemd-run.log");
+    std::env::set_var("FAKE_SYSTEMD_RUN_LOG", &log);
+    let (in_read, _in_write) = cloexec_pipe();
+    let (out_read, out_write) = cloexec_pipe();
+    let err_write = out_write.try_clone().unwrap();
+    let reply = fx.start(
+        7,
+        vec![b"/bin/cat".to_vec()],
+        "stdio",
+        vec![
+            OwnedFd::from(in_read),
+            OwnedFd::from(out_write),
+            OwnedFd::from(err_write),
+        ],
+        json!({}),
+    );
+    std::env::remove_var("FAKE_SYSTEMD_RUN_LOG");
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    let err = reply.expect_err("read-back mismatch under the shim must refuse launch");
+    assert!(
+        err.message.contains("limits not applied"),
+        "unexpected error: {err:?} log={logged}"
+    );
+    assert!(
+        logged.contains("--property=MemoryMax=805306368"),
+        "{logged}"
+    );
+    assert!(
+        logged.contains("--property=MemoryHigh=805306368"),
+        "{logged}"
+    );
+    drop(out_read);
+}
+
+#[test]
+#[ignore = "real-cgroup: allocates past memory_max_mb under a real vvtest-* slice; run --ignored under memgate inside a vvtest scope"]
+fn daemon_spawn_memory_limit_enforced_real_cgroup() {
+    let _lock = SPAWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let slice_name = format!("vvtest-d123-{}.slice", std::process::id());
+    let created = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &slice_name,
+            "fail",
+            "2",
+            "MemoryMax",
+            "t",
+            "1073741824",
+            "MemorySwapMax",
+            "t",
+            "0",
+            "0",
+        ])
+        .status()
+        .unwrap();
+    assert!(created.success(), "create transient slice {slice_name}");
+    struct SliceCleanup(String);
+    impl Drop for SliceCleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("systemctl")
+                .args(["--user", "stop", &self.0])
+                .status();
+        }
+    }
+    let _cleanup = SliceCleanup(slice_name.clone());
+    std::fs::write(
+        &paths.config,
+        format!(
+            "slice = \"{slice_name}\"\n[agents.codex]\ncmd=\"cat\"\nmemory_reserve_mb=32\nmemory_max_mb=64\n"
+        ),
+    )
+    .unwrap();
+    let supervisor = dir.path().join("fake-supervisor.py");
+    std::fs::write(&supervisor, FAKE_SUPERVISOR_PY).unwrap();
+    std::fs::set_permissions(&supervisor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().supervisor_program = Some(supervisor);
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let (in_read, _in_write) = cloexec_pipe();
+    let (out_read, out_write) = cloexec_pipe();
+    let err_write = out_write.try_clone().unwrap();
+    let alloc_script =
+        "blob = bytearray(256 * 1024 * 1024)\nfor i in range(0, len(blob), 4096):\n    blob[i] = 1\nimport time; time.sleep(30)\n";
+    let params = json!({
+        "agent": "codex",
+        "worktree": dir.path(),
+        "pid": std::process::id(),
+        "argv_hex": hex_of(&[b"/usr/bin/python3".to_vec(), b"-c".to_vec(), alloc_script.as_bytes().to_vec()]),
+        "io_mode": "stdio",
+        "idempotency_key": "spawn-realmax-key",
+        "rows": 24,
+        "cols": 80,
+    });
+    let reply = engine
+        .handle_with_fds(
+            7,
+            "worker.start",
+            params,
+            vec![
+                OwnedFd::from(in_read),
+                OwnedFd::from(out_write),
+                OwnedFd::from(err_write),
+            ],
+            None,
+        )
+        .expect("spawn with 64MiB max must start (alloc happens after GO)");
+    let Reply::Value(started) = reply else {
+        panic!("expected value reply");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    let agent_id = started["agent_id"].as_str().unwrap().to_owned();
+    let fields = engine
+        .store
+        .ownership_fields(&AgentId(agent_id))
+        .unwrap()
+        .unwrap();
+    let group = vivarium_sys::cgroup::absolute(fields.cgroup.as_deref().unwrap_or_default())
+        .expect("spawn scope cgroup path");
+    let kernel_max = std::fs::read_to_string(group.join("memory.max"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(kernel_max, "67108864", "kernel enforced the configured max");
+    // The 256 MiB allocation must be OOM-killed inside the scope.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut exited = None;
+    while std::time::Instant::now() < deadline {
+        engine.reconcile_spawns();
+        if let Ok(Reply::Value(status)) = engine.handle(
+            0,
+            "worker.status",
+            json!({"worker_id": worker_id, "lease": lease}),
+        ) {
+            if status["state"].as_str() == Some("exited") {
+                exited = Some(status);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let status = exited.expect("worker must exit under the memory limit");
+    assert_eq!(status["signal"], json!(9), "OOM SIGKILL expected: {status}");
+    drop(out_read);
 }

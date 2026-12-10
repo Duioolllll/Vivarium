@@ -29,8 +29,63 @@ fn is_probe(command: &[OsString]) -> bool {
             .any(|probe| command[1].as_bytes() == *probe)
 }
 
+/// Hard limits requested by the daemon reply (D3), additive fields:
+/// absent in old daemon replies, which parse as no limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ScopeLimits {
+    memory_max_bytes: Option<u64>,
+    cpu_max: Option<(u64, u64)>,
+    cpu_weight: Option<u32>,
+}
+
+impl ScopeLimits {
+    fn any(&self) -> bool {
+        self.memory_max_bytes.is_some() || self.cpu_max.is_some() || self.cpu_weight.is_some()
+    }
+    fn from_reply(prepared: &Value) -> Self {
+        Self {
+            memory_max_bytes: prepared["memory_max_bytes"].as_u64(),
+            cpu_max: prepared["cpu_max"]
+                .as_array()
+                .and_then(|pair| Some((pair.first()?.as_u64()?, pair.get(1)?.as_u64()?))),
+            cpu_weight: prepared["cpu_weight"]
+                .as_u64()
+                .and_then(|w| u32::try_from(w).ok()),
+        }
+    }
+    fn from_env() -> Self {
+        let parse = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
+        Self {
+            memory_max_bytes: parse("VIVARIUM_LIMIT_MEMORY_MAX"),
+            cpu_max: match (
+                parse("VIVARIUM_LIMIT_CPU_QUOTA"),
+                parse("VIVARIUM_LIMIT_CPU_PERIOD"),
+            ) {
+                (Some(q), Some(p)) => Some((q, p)),
+                _ => None,
+            },
+            cpu_weight: parse("VIVARIUM_LIMIT_CPU_WEIGHT").and_then(|v: u64| u32::try_from(v).ok()),
+        }
+    }
+    fn clear_env() {
+        for name in [
+            "VIVARIUM_LIMIT_MEMORY_MAX",
+            "VIVARIUM_LIMIT_CPU_QUOTA",
+            "VIVARIUM_LIMIT_CPU_PERIOD",
+            "VIVARIUM_LIMIT_CPU_WEIGHT",
+        ] {
+            std::env::remove_var(name);
+        }
+    }
+}
+
 /// Build the `systemd-run --user --scope` argv (without the program).
-/// `--collect` removes the scope when the workload exits.
+/// `--collect` removes the scope when the workload exits. When hard
+/// limits were requested, the payload runs through this binary's
+/// `--vivarium-scope-check` step inside the new scope (same PID):
+/// it reads the kernel limits back from its own cgroup and refuses
+/// before the final execve on any mismatch (D3).
+#[allow(clippy::too_many_arguments)]
 fn scope_argv(
     unit: &str,
     slice: &str,
@@ -38,6 +93,8 @@ fn scope_argv(
     agent_id: &str,
     command: &[OsString],
     no_expand: bool,
+    wrapper: Option<&OsString>,
+    limits: &ScopeLimits,
 ) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec![
         "--user".into(),
@@ -49,16 +106,86 @@ fn scope_argv(
         format!("--setenv=VIVARIUM_OWNER_NONCE={owner_nonce}").into(),
         format!("--setenv=VIVARIUM_AGENT_ID={agent_id}").into(),
     ];
+    if let Some(max) = limits.memory_max_bytes {
+        argv.push(format!("--property=MemoryMax={max}").into());
+        argv.push(format!("--property=MemoryHigh={max}").into());
+        argv.push(format!("--setenv=VIVARIUM_LIMIT_MEMORY_MAX={max}").into());
+    }
+    if let Some((quota, period)) = limits.cpu_max {
+        argv.push(format!("--property=CPUQuota={quota}us").into());
+        argv.push(format!("--property=CPUQuotaPeriod={period}us").into());
+        argv.push(format!("--setenv=VIVARIUM_LIMIT_CPU_QUOTA={quota}").into());
+        argv.push(format!("--setenv=VIVARIUM_LIMIT_CPU_PERIOD={period}").into());
+    }
+    if let Some(weight) = limits.cpu_weight {
+        argv.push(format!("--property=CPUWeight={weight}").into());
+        argv.push(format!("--setenv=VIVARIUM_LIMIT_CPU_WEIGHT={weight}").into());
+    }
     if no_expand {
         argv.push("--expand-environment=no".into());
     }
     argv.push("--".into());
+    let payload: Vec<OsString> = match wrapper {
+        Some(exe) if limits.any() => {
+            let mut wrapped: Vec<OsString> =
+                vec![exe.clone(), "--vivarium-scope-check".into(), "--".into()];
+            wrapped.extend(command.iter().cloned());
+            wrapped
+        }
+        _ => command.to_vec(),
+    };
     argv.extend(
-        command
+        payload
             .iter()
             .map(|arg| vivarium_sys::systemd_run_escape_arg(arg, no_expand)),
     );
     argv
+}
+
+/// Hidden in-scope step (D3): runs as the scope's main process before
+/// the payload execve. Reads the kernel limits back from its own
+/// cgroup (`/proc/self/cgroup`) and refuses (exit 78, payload never
+/// runs) on any mismatch with the requested limits in the
+/// `VIVARIUM_LIMIT_*` environment. Intercepted in `main` before clap.
+pub(crate) fn scope_check_entrypoint() -> Option<Result<i32>> {
+    let mut args = std::env::args_os();
+    let _program = args.next()?;
+    if args.next()? != OsString::from("--vivarium-scope-check") {
+        return None;
+    }
+    let rest: Vec<OsString> = args.collect();
+    let payload: Vec<OsString> = match rest.first() {
+        Some(sep) if sep == "--" => rest[1..].to_vec(),
+        _ => rest,
+    };
+    if payload.is_empty() {
+        return Some(Err(anyhow::anyhow!("scope-check payload missing")));
+    }
+    Some(scope_check(&payload))
+}
+
+fn scope_check(payload: &[OsString]) -> Result<i32> {
+    let limits = ScopeLimits::from_env();
+    let cgroup_file = std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|error| anyhow::anyhow!("cannot read /proc/self/cgroup: {error}"))?;
+    let group = cgroup_file
+        .lines()
+        .find(|line| line.starts_with("0::"))
+        .map(|line| line[3..].trim_start_matches('/').to_owned())
+        .ok_or_else(|| anyhow::anyhow!("no unified cgroup for scope-check"))?;
+    let dir = std::path::Path::new(vivarium_sys::cgroup::MOUNT).join(group);
+    if let Err(error) = vivarium_sys::cgroup::limits_match(
+        &dir,
+        limits.memory_max_bytes,
+        limits.memory_max_bytes,
+        limits.cpu_max,
+        limits.cpu_weight,
+    ) {
+        eprintln!("vivarium: refused: limit_mismatch: {error}");
+        return Ok(CLI_REFUSAL_EXIT_CODE);
+    }
+    ScopeLimits::clear_env();
+    direct_exec(payload)
 }
 
 fn direct_exec(command: &[OsString]) -> Result<i32> {
@@ -168,6 +295,16 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
             .map(str::to_owned)
             .ok_or_else(|| anyhow::anyhow!("daemon exec.prepare reply lacks {field}"))
     };
+    let limits = ScopeLimits::from_reply(&prepared);
+    let wrapper = if limits.any() {
+        Some(
+            std::env::current_exe()
+                .map_err(|error| anyhow::anyhow!("cannot locate vivarium binary: {error}"))?
+                .into_os_string(),
+        )
+    } else {
+        None
+    };
     let argv = scope_argv(
         &text("unit")?,
         &text("slice")?,
@@ -175,6 +312,8 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
         &text("agent_id")?,
         &command,
         vivarium_sys::systemd_run_no_expand_supported(),
+        wrapper.as_ref(),
+        &limits,
     );
     vivarium_sys::tmux::reset_ignored_signals()?;
     let mut cmd = Command::new("systemd-run");
@@ -203,6 +342,8 @@ mod tests {
             "a1",
             &command,
             true,
+            None,
+            &ScopeLimits::default(),
         );
         assert!(argv.iter().any(|a| a == "--expand-environment=no"));
         let tail: Vec<&[u8]> = argv[10..].iter().map(|a| a.as_bytes()).collect();
@@ -251,6 +392,8 @@ mod tests {
             "a1",
             &command,
             false,
+            None,
+            &ScopeLimits::default(),
         );
         assert_eq!(
             argv[..9],
@@ -278,5 +421,80 @@ mod tests {
                 b"".as_slice(),
             ]
         );
+    }
+
+    #[test]
+    fn scope_argv_with_limits_wraps_scope_check() {
+        let command: Vec<OsString> = vec![OsString::from("/bin/echo"), OsString::from("hi")];
+        let limits = ScopeLimits {
+            memory_max_bytes: Some(768 * 1024 * 1024),
+            cpu_max: Some((50_000, 100_000)),
+            cpu_weight: Some(100),
+        };
+        let wrapper = OsString::from("/vivarium");
+        let argv = scope_argv(
+            "agent-a1.scope",
+            "vivarium.slice",
+            "noncehex",
+            "a1",
+            &command,
+            true,
+            Some(&wrapper),
+            &limits,
+        );
+        assert!(
+            argv.iter().any(|a| a == "--property=MemoryMax=805306368"),
+            "{argv:?}"
+        );
+        assert!(
+            argv.iter().any(|a| a == "--property=MemoryHigh=805306368"),
+            "{argv:?}"
+        );
+        assert!(
+            argv.iter().any(|a| a == "--property=CPUQuota=50000us"),
+            "{argv:?}"
+        );
+        assert!(
+            argv.iter()
+                .any(|a| a == "--property=CPUQuotaPeriod=100000us"),
+            "{argv:?}"
+        );
+        assert!(
+            argv.iter().any(|a| a == "--property=CPUWeight=100"),
+            "{argv:?}"
+        );
+        assert!(
+            argv.iter()
+                .any(|a| a == "--setenv=VIVARIUM_LIMIT_MEMORY_MAX=805306368"),
+            "{argv:?}"
+        );
+        let sep = argv.iter().position(|a| a == "--").unwrap();
+        let tail: Vec<&[u8]> = argv[sep + 1..].iter().map(|a| a.as_bytes()).collect();
+        assert_eq!(
+            tail,
+            [
+                b"/vivarium".as_slice(),
+                b"--vivarium-scope-check".as_slice(),
+                b"--".as_slice(),
+                b"/bin/echo".as_slice(),
+                b"hi".as_slice(),
+            ]
+        );
+    }
+
+    #[test]
+    fn limits_from_reply_absent_is_default_and_present_parses() {
+        // Old daemon reply without the additive fields: no limits,
+        // direct payload path unchanged.
+        assert_eq!(ScopeLimits::from_reply(&json!({})), ScopeLimits::default());
+        let limits = ScopeLimits::from_reply(&json!({
+            "memory_max_bytes": 805306368u64,
+            "cpu_max": [50_000u64, 100_000u64],
+            "cpu_weight": 100u64,
+        }));
+        assert_eq!(limits.memory_max_bytes, Some(805_306_368));
+        assert_eq!(limits.cpu_max, Some((50_000, 100_000)));
+        assert_eq!(limits.cpu_weight, Some(100));
+        assert!(limits.any());
     }
 }

@@ -155,6 +155,16 @@ enum GateClass {
 }
 
 fn main() {
+    if let Some(result) = exec_cmd::scope_check_entrypoint() {
+        match result {
+            Ok(0) => return,
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("vivarium: {error:#}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(result) = vivarium_sys::pane_entrypoint() {
         if result.is_err() {
             eprintln!("vivarium: cannot prepare the agent environment");

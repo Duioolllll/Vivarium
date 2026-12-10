@@ -3646,7 +3646,6 @@ fn capped_launch_disables_swap_only_when_delegated_with_swap() {
         assert_eq!(state.launch_limits[0].memory_swap_max, expected);
         assert!(state.launch_limits[0].memory_max.is_some());
     }
-
 }
 fn mock_agent_binary() -> PathBuf {
     // The test binary lives somewhere under the profile dir (deps/ in a
@@ -3665,9 +3664,12 @@ fn mock_agent_binary() -> PathBuf {
 }
 
 fn mock_session_turns(mock_state: &Path, session_id: &str) -> u64 {
-    let text =
-        std::fs::read_to_string(mock_state.join("sessions").join(format!("{session_id}.json")))
-            .unwrap();
+    let text = std::fs::read_to_string(
+        mock_state
+            .join("sessions")
+            .join(format!("{session_id}.json")),
+    )
+    .unwrap();
     serde_json::from_str::<serde_json::Value>(&text).unwrap()["turn_count"]
         .as_u64()
         .unwrap()
@@ -3771,7 +3773,11 @@ fn evicted_mock_agent_resumes_the_caller_provided_session() {
             .as_deref(),
         Some(session_id.as_str())
     );
-    let restart = engine.store.restart_for_launch(second_seq).unwrap().unwrap();
+    let restart = engine
+        .store
+        .restart_for_launch(second_seq)
+        .unwrap()
+        .unwrap();
     assert_eq!(restart.agent, id);
     assert_eq!(restart.kind, vivarium_providers::RestartKind::SessionResume);
     assert_eq!(restart.diagnostic, None);
@@ -3779,8 +3785,15 @@ fn evicted_mock_agent_resumes_the_caller_provided_session() {
         restart.work_file_status,
         crate::providers::WorkFileStatus::PreservedByCheckpoint
     );
-    assert_eq!(restart.resumed_session_id.as_deref(), Some(session_id.as_str()));
-    assert!(engine.store.restart_for_launch(first_seq).unwrap().is_none());
+    assert_eq!(
+        restart.resumed_session_id.as_deref(),
+        Some(session_id.as_str())
+    );
+    assert!(engine
+        .store
+        .restart_for_launch(first_seq)
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -3832,7 +3845,11 @@ fn evicted_agent_with_unsupported_resume_reruns_and_records_the_diagnostic() {
         assert_eq!(relaunched.launched_argvs[1], vec![binary]);
     }
     let second_seq = engine.get(&id).unwrap().launch.unwrap().seq;
-    let restart = engine.store.restart_for_launch(second_seq).unwrap().unwrap();
+    let restart = engine
+        .store
+        .restart_for_launch(second_seq)
+        .unwrap()
+        .unwrap();
     assert_eq!(restart.kind, vivarium_providers::RestartKind::ProcessRerun);
     assert_eq!(
         restart.diagnostic,
@@ -3845,7 +3862,10 @@ fn evicted_agent_with_unsupported_resume_reruns_and_records_the_diagnostic() {
         crate::providers::WorkFileStatus::PreservedByCheckpoint
     );
     assert_eq!(restart.resumed_session_id, None);
-    assert_eq!(engine.store.session_id_for_launch(second_seq).unwrap(), None);
+    assert_eq!(
+        engine.store.session_id_for_launch(second_seq).unwrap(),
+        None
+    );
     // Work files intact: the first run's session file is untouched
     // and the re-run made a fresh mock session instead of resuming.
     assert_eq!(std::fs::read(&captured_path).unwrap(), preserved_bytes);

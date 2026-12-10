@@ -25,9 +25,8 @@ use serde::{Deserialize, Serialize};
 use vivarium_core::runtime_model::IoMode;
 use vivarium_providers::{
     adapter as registry_adapter, validate_session_id, Capability, CapabilityKey, CapabilitySet,
-    DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter,
-    ProviderError, ProviderEvent, RestartKind, ResumePlan, ResumeRequest, ResumeUnsupported,
-    SessionIdSource,
+    DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter, ProviderError,
+    ProviderEvent, RestartKind, ResumePlan, ResumeRequest, ResumeUnsupported, SessionIdSource,
 };
 
 /// Select the adapter for a configured agent name (D50: selection by id,
@@ -184,7 +183,14 @@ pub(crate) fn decide_restart(
             } else {
                 match recorded_session_id {
                     Some(id)
-                        if plan.plan.argv.iter().filter(|arg| arg.as_str() == id).count() == 1 => {
+                        if plan
+                            .plan
+                            .argv
+                            .iter()
+                            .filter(|arg| arg.as_str() == id)
+                            .count()
+                            == 1 =>
+                    {
                         None
                     }
                     _ => Some(
@@ -327,7 +333,9 @@ pub(crate) fn generated_session_id() -> Option<String> {
 }
 
 fn captured(candidate: &str) -> Option<String> {
-    validate_session_id(candidate).ok().map(|()| candidate.to_string())
+    validate_session_id(candidate)
+        .ok()
+        .map(|()| candidate.to_string())
 }
 
 /// Session id from an environment variable, for
@@ -704,7 +712,11 @@ mod tests {
         assert_eq!(mock.session().source, SessionIdSource::CallerProvided);
         assert!(mock.session().can_resume);
         let with_id = mock
-            .build(&launch_request("/bin/agg", Path::new("/tmp"), Some("s-1".into())))
+            .build(&launch_request(
+                "/bin/agg",
+                Path::new("/tmp"),
+                Some("s-1".into()),
+            ))
             .unwrap();
         assert_eq!(with_id.argv, vec!["/bin/agg", "--session-id", "s-1"]);
         let without = mock
@@ -712,7 +724,11 @@ mod tests {
             .unwrap();
         assert_eq!(without.argv, vec!["/bin/agg"]);
         assert!(mock
-            .build(&launch_request("/bin/agg", Path::new("/tmp"), Some("-x".into())))
+            .build(&launch_request(
+                "/bin/agg",
+                Path::new("/tmp"),
+                Some("-x".into())
+            ))
             .is_err());
         let event = mock
             .translate(
@@ -722,10 +738,7 @@ mod tests {
             .unwrap();
         assert_eq!(event.session_id.as_deref(), Some("abc-123"));
         assert_eq!(session_id_from_event(&event).as_deref(), Some("abc-123"));
-        assert_eq!(
-            mock.translate(EventSource::Stdout, b"turn: started"),
-            None
-        );
+        assert_eq!(mock.translate(EventSource::Stdout, b"turn: started"), None);
     }
 
     #[test]
@@ -743,15 +756,12 @@ mod tests {
             None
         );
         assert_eq!(
-            session_id_from_environment(&SessionIdSource::CallerProvided, &|_| Some(
-                "s-1".into()
-            )),
+            session_id_from_environment(&SessionIdSource::CallerProvided, &|_| Some("s-1".into())),
             None
         );
         let field = SessionIdSource::StructuredOutputField("session_id".into());
         assert_eq!(
-            session_id_from_field(&field, &serde_json::json!({"session_id": "s-2"}))
-                .as_deref(),
+            session_id_from_field(&field, &serde_json::json!({"session_id": "s-2"})).as_deref(),
             Some("s-2")
         );
         assert_eq!(
@@ -772,7 +782,10 @@ mod tests {
 
     #[test]
     fn detection_for_is_stat_only() {
-        assert_eq!(detection_for("/nonexistent/definitely-not-here").executable, None);
+        assert_eq!(
+            detection_for("/nonexistent/definitely-not-here").executable,
+            None
+        );
         let exe = std::env::current_exe().unwrap();
         assert_eq!(detection_for(exe.to_str().unwrap()).executable, Some(exe));
         assert!(MockAdapter.session().can_resume);

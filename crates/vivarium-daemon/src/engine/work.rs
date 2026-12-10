@@ -1992,11 +1992,7 @@ fn launch<B: Backend>(
         store.clear_pending_restart(&agent.id)?;
         check_cancelled(token)?;
     } else if caller_provided {
-        match crate::providers::caller_provided_launch(
-            adapter.as_ref(),
-            &provider.cmd,
-            &worktree,
-        ) {
+        match crate::providers::caller_provided_launch(adapter.as_ref(), &provider.cmd, &worktree) {
             Some((built, id)) => {
                 argv = built;
                 run_session_id = Some(id);

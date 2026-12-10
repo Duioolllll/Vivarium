@@ -20,9 +20,7 @@ use vivarium_providers::{RestartKind, ResumeUnsupported};
 use vivarium_sys::worktree::{CheckpointRegistration, RestoreOutcome, RestorePlan, RestoreUpdate};
 
 use crate::docker::Reservation;
-use crate::providers::{
-    restart_kind_from_name, restart_kind_name, PendingRestart, WorkFileStatus,
-};
+use crate::providers::{restart_kind_from_name, restart_kind_name, PendingRestart, WorkFileStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Agent {
@@ -2602,7 +2600,8 @@ mod tests {
                 )
                 .unwrap();
                 if version == 9 {
-                    old.execute_batch("CREATE TABLE a6_reserved_marker (x TEXT);").unwrap();
+                    old.execute_batch("CREATE TABLE a6_reserved_marker (x TEXT);")
+                        .unwrap();
                 }
                 old.pragma_update(None, "user_version", version).unwrap();
             }

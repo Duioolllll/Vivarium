@@ -106,7 +106,7 @@ impl fmt::Display for IoMode {
 }
 
 /// A validated Placement × Launch × I/O combination (ARCHITECTURE §2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct ExecutionMode {
     /// Placement axis.
     pub placement: Placement,
@@ -114,6 +114,28 @@ pub struct ExecutionMode {
     pub launch: Launch,
     /// I/O axis.
     pub io_mode: IoMode,
+}
+
+impl<'de> Deserialize<'de> for ExecutionMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire {
+            placement: Placement,
+            launch: Launch,
+            io_mode: IoMode,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        validate_combination(wire.placement, wire.launch, wire.io_mode)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            placement: wire.placement,
+            launch: wire.launch,
+            io_mode: wire.io_mode,
+        })
+    }
 }
 
 impl ExecutionMode {
@@ -1910,6 +1932,52 @@ mod tests {
             }
         }
         assert_eq!((ok_count, err_count), (9, 15));
+    }
+
+    #[test]
+    fn execution_mode_deserialize_enforces_combination_matrix() {
+        // D97: every entry path that deserializes an ExecutionMode
+        // (RPC params via serde_json, DB/slot JSON recovery) goes
+        // through validate_combination — invalid combinations that
+        // previously parsed fine are refused, valid wire bytes are
+        // unchanged and round-trip byte-identically.
+        for placement in [Placement::Standalone, Placement::Nested, Placement::Adopt] {
+            for launch in [
+                Launch::Terminal,
+                Launch::InPlaceExec,
+                Launch::DaemonSpawn,
+                Launch::None,
+            ] {
+                for io in [IoMode::Tty, IoMode::Stdio] {
+                    let valid = validate_combination(placement, launch, io).is_ok();
+                    let wire = serde_json::json!({
+                        "placement": placement,
+                        "launch": launch,
+                        "io_mode": io,
+                    });
+                    let text = wire.to_string();
+                    let parsed: Result<ExecutionMode, _> = serde_json::from_str(&text);
+                    let parsed_value: Result<ExecutionMode, _> =
+                        serde_json::from_value(wire.clone());
+                    if valid {
+                        let mode = ExecutionMode::new(placement, launch, io).unwrap();
+                        assert_eq!(parsed.unwrap(), mode, "{placement} {launch} {io}");
+                        assert_eq!(parsed_value.unwrap(), mode);
+                        // Byte-identical round-trip on the canonical
+                        // struct wire format (declaration key order).
+                        let canonical = serde_json::to_string(&mode).unwrap();
+                        let again: ExecutionMode = serde_json::from_str(&canonical).unwrap();
+                        assert_eq!(serde_json::to_string(&again).unwrap(), canonical);
+                    } else {
+                        assert!(parsed.is_err(), "{placement} {launch} {io} must refuse");
+                        assert!(
+                            parsed_value.is_err(),
+                            "{placement} {launch} {io} must refuse via from_value"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

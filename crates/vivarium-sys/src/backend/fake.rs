@@ -575,6 +575,13 @@ impl PlacementProber for FakeBackend {
             host_oom_policy: None,
             fingerprint: None,
             forced_in_place_exec: ctx.tracks_pid,
+            accepts_vivarium_kill: ctx.accepts_vivarium_kill,
+            accepts_scope_termination: ctx.accepts_scope_termination,
+            probe_pid: ctx.pid,
+            probe_requested: ctx.requested,
+            probe_tracks_pid: ctx.tracks_pid,
+            probe_allow_parent_limit_escape: ctx.allow_parent_limit_escape,
+            probe_delegated_roots: ctx.delegated_roots.clone(),
         })
     }
 
@@ -584,11 +591,16 @@ impl PlacementProber for FakeBackend {
         limits: &DomainLimits,
     ) -> Result<PreparedPlacement, Vec<Diagnostic>> {
         if plan.kind == PlacementKind::Nested
-            && plan.oom_policy_stop_risk()
             && limits.memory_max_bytes.is_some()
+            && !(plan.accepts_vivarium_kill && plan.accepts_scope_termination)
         {
             return Err(vec![Diagnostic {
                 code: "hard_limit_not_accepted".to_owned(),
+            }]);
+        }
+        if plan.kind == PlacementKind::Adopt {
+            return Err(vec![Diagnostic {
+                code: "adopt_prepare_refused".to_owned(),
             }]);
         }
         let domain = plan
@@ -600,6 +612,11 @@ impl PlacementProber for FakeBackend {
                     code: "no_domain".to_owned(),
                 }]
             })?;
+        if !self.lock().domains.contains_key(&domain) {
+            return Err(vec![Diagnostic {
+                code: "invalid_domain".to_owned(),
+            }]);
+        }
         if *limits != DomainLimits::default() {
             let _ = self.apply_limits(&domain, limits);
         }
@@ -618,6 +635,11 @@ impl TerminalBackend for FakeBackend {
         &self,
         req: &CreateTerminalRequest,
     ) -> Result<TerminalSessionId, PlatformError> {
+        if !req.env.is_empty() {
+            return Err(PlatformError::Unavailable(
+                "terminal session env is not supported by this backend".to_owned(),
+            ));
+        }
         let pid = {
             let mut state = self.lock();
             let pid = state.next_pid;
@@ -666,6 +688,16 @@ impl TerminalBackend for FakeBackend {
 
 impl LaunchBackend for FakeBackend {
     fn spawn(&self, req: &SpawnRequest) -> Result<LaunchedWorkload, PlatformError> {
+        if matches!(req.kind, LaunchKind::Terminal) && !req.env.is_empty() {
+            return Err(PlatformError::Unavailable(
+                "terminal session env is not supported by this backend".to_owned(),
+            ));
+        }
+        if matches!(req.kind, LaunchKind::DaemonSpawn) && !req.owner_nonce_hex.is_empty() {
+            return Err(PlatformError::Unavailable(
+                "daemon spawn does not accept an owner nonce".to_owned(),
+            ));
+        }
         match req.kind {
             LaunchKind::Terminal | LaunchKind::DaemonSpawn => {
                 let pid = {
@@ -696,6 +728,12 @@ impl LaunchBackend for FakeBackend {
     }
 
     fn exec_in_place(&self, req: &SpawnRequest) -> Result<(), PlatformError> {
+        if req.kind != LaunchKind::InPlaceExec {
+            return Err(PlatformError::Other(format!(
+                "exec_in_place requires InPlaceExec kind, got {:?}",
+                req.kind
+            )));
+        }
         // The fake cannot replace the test process image; it records
         // the intent deterministically instead of exec'ing.
         self.lock().exec_intents.push(req.clone());

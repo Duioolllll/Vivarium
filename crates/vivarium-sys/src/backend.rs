@@ -234,6 +234,11 @@ pub struct PlacementContext {
     /// `placement.delegated_roots` (D63, default empty): absolute
     /// cgroup paths recognized as delegated outside systemd.
     pub delegated_roots: Vec<PathBuf>,
+    /// D77 termination consent carried from the harness capabilities:
+    /// the harness accepts Vivarium killing a Nested workload.
+    pub accepts_vivarium_kill: bool,
+    /// D77: the harness accepts scope termination of a Nested workload.
+    pub accepts_scope_termination: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -250,6 +255,18 @@ pub struct PlacementPlan {
     pub fingerprint: Option<vivarium_core::runtime_model::PlacementFingerprint>,
     /// §2.1 step 2: the harness tracks PIDs, so launch is InPlaceExec.
     pub forced_in_place_exec: bool,
+    /// D77 consent stamped from the probe context (never trusted from
+    /// a caller-supplied plan alone: `prepare` re-checks it, and the
+    /// fingerprint re-verification re-probes with these inputs).
+    pub accepts_vivarium_kill: bool,
+    pub accepts_scope_termination: bool,
+    /// Probe inputs stamped by the prober so `prepare` can re-probe
+    /// and diff the §2.12 fingerprint instead of trusting this plan.
+    pub probe_pid: u32,
+    pub probe_requested: Option<PlacementKind>,
+    pub probe_tracks_pid: bool,
+    pub probe_allow_parent_limit_escape: bool,
+    pub probe_delegated_roots: Vec<PathBuf>,
 }
 
 impl PlacementPlan {
@@ -381,25 +398,65 @@ fn finite(text: &str) -> Option<u64> {
     }
 }
 
-fn read_core_limits(abs: &Path) -> DomainLimits {
-    let read = |name: &str| fs::read_to_string(abs.join(name)).ok();
-    let cpu_max = read("cpu.max").and_then(|text| {
-        let mut parts = text.split_whitespace();
-        let quota = parts.next()?;
-        let period: u64 = parts.next()?.parse().ok()?;
-        (quota != "max")
-            .then(|| quota.parse().ok())
-            .flatten()
-            .map(|q| (q, period))
-    });
-    DomainLimits {
-        memory_high_bytes: read("memory.high").and_then(|t| finite(&t)),
-        memory_max_bytes: read("memory.max").and_then(|t| finite(&t)),
-        memory_swap_max_bytes: read("memory.swap.max").and_then(|t| finite(&t)),
-        cpu_max,
-        cpu_weight: read("cpu.weight").and_then(|t| t.trim().parse().ok()),
-        pids_max: read("pids.max").and_then(|t| finite(&t)),
+fn read_core_limits(abs: &Path) -> Result<DomainLimits, PlatformError> {
+    // Absent knob file (controller inactive) reads as unset; any other
+    // read failure or unparseable content is an Err, never silently
+    // merged into None (= unlimited) (item 4).
+    fn read_knob(abs: &Path, name: &str) -> Result<Option<String>, PlatformError> {
+        match fs::read_to_string(abs.join(name)) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_error(&abs.join(name), error)),
+        }
     }
+    fn finite_knob(abs: &Path, name: &str) -> Result<Option<u64>, PlatformError> {
+        match read_knob(abs, name)? {
+            None => Ok(None),
+            Some(text) => match text.trim() {
+                "max" => Ok(None),
+                value => value
+                    .parse()
+                    .map(Some)
+                    .map_err(|_| other(format!("{name} has invalid value {value:?}"))),
+            },
+        }
+    }
+    let cpu_max = match read_knob(abs, "cpu.max")? {
+        None => None,
+        Some(text) => {
+            let mut parts = text.split_whitespace();
+            let quota = parts.next().ok_or_else(|| other("cpu.max is empty"))?;
+            let period: u64 = parts
+                .next()
+                .ok_or_else(|| other("cpu.max has no period"))?
+                .parse()
+                .map_err(|_| other("cpu.max period is invalid"))?;
+            if quota == "max" {
+                None
+            } else {
+                let quota: u64 = quota
+                    .parse()
+                    .map_err(|_| other("cpu.max quota is invalid"))?;
+                Some((quota, period))
+            }
+        }
+    };
+    let cpu_weight = match read_knob(abs, "cpu.weight")? {
+        None => None,
+        Some(text) => Some(
+            text.trim()
+                .parse()
+                .map_err(|_| other(format!("cpu.weight is invalid: {:?}", text.trim())))?,
+        ),
+    };
+    Ok(DomainLimits {
+        memory_high_bytes: finite_knob(abs, "memory.high")?,
+        memory_max_bytes: finite_knob(abs, "memory.max")?,
+        memory_swap_max_bytes: finite_knob(abs, "memory.swap.max")?,
+        cpu_max,
+        cpu_weight,
+        pids_max: finite_knob(abs, "pids.max")?,
+    })
 }
 
 fn domain_abs(domain: &DomainId) -> Result<PathBuf, PlatformError> {
@@ -437,7 +494,7 @@ fn apply_limits_pinned(
     cgroup::apply_limits(&dir.path(), &limits_to_core(limits))?;
     Ok(EffectiveLimits {
         requested: limits.clone(),
-        effective: read_core_limits(&dir.path()),
+        effective: read_core_limits(&dir.path())?,
         bound_by: None,
     })
 }
@@ -466,10 +523,18 @@ fn kill_tree_pinned(dir: &cgroup::Dir, abs: &Path) -> Result<KillOutcome, Platfo
     Ok(KillOutcome { descendants_left })
 }
 
-fn remove_domain_pinned(dir: &cgroup::Dir, abs: &Path, slice: &str) -> Result<(), PlatformError> {
+fn remove_domain_pinned(
+    dir: &cgroup::Dir,
+    abs: &Path,
+    boundary: &Path,
+) -> Result<(), PlatformError> {
     dir.verify_unchanged(abs)?;
-    if !abs.components().any(|c| c.as_os_str() == slice) {
-        return Err(unavailable("remove_domain refused for unmanaged domain"));
+    if !abs.starts_with(boundary) {
+        return Err(unavailable(format!(
+            "remove_domain refused: {} is outside control boundary {}",
+            abs.display(),
+            boundary.display()
+        )));
     }
     if cgroup::populated(&dir.path()).unwrap_or(false) {
         return Err(other("domain is populated"));
@@ -492,6 +557,44 @@ fn remove_domain_pinned(dir: &cgroup::Dir, abs: &Path, slice: &str) -> Result<()
     fs::remove_dir(&child).map_err(|e| io_error(&child, e))
 }
 
+/// The Linux backend's control boundary: the configured slice cgroup
+/// under the user manager group (D93 slice + manager group). Trait
+/// write/kill ops may only act at or below this path.
+fn control_boundary_abs(backend: &LinuxBackend) -> Option<PathBuf> {
+    backend
+        .manager_group_path()
+        .map(|group| group.join(backend.slice_name()))
+}
+
+fn ensure_within_boundary(backend: &LinuxBackend, abs: &Path) -> Result<(), PlatformError> {
+    let boundary = control_boundary_abs(backend).ok_or_else(|| {
+        unavailable("no control boundary (systemd user manager unavailable)")
+    })?;
+    if abs.starts_with(&boundary) {
+        Ok(())
+    } else {
+        Err(unavailable(format!(
+            "domain {} is outside control boundary {}",
+            abs.display(),
+            boundary.display()
+        )))
+    }
+}
+
+/// Roll back a partially created domain directory after a create
+/// failure. A successful rollback returns the original error; a
+/// failed rollback is reported combined with it instead of being
+/// swallowed (an orphaned domain must be visible, never silent).
+fn rollback_created_dir(path: &Path, err: PlatformError) -> PlatformError {
+    match fs::remove_dir(path) {
+        Ok(()) => err,
+        Err(rollback) => other(format!(
+            "{err}; rollback of {} failed: {rollback}",
+            path.display()
+        )),
+    }
+}
+
 fn create_domain_at(
     parent_abs: &Path,
     name: &str,
@@ -508,14 +611,10 @@ fn create_domain_at(
     fs::create_dir(&pinned_child).map_err(|e| io_error(&pinned_child, e))?;
     let child = match pinned_domain(&pinned_child) {
         Ok(child) => child,
-        Err(err) => {
-            let _ = fs::remove_dir(&pinned_child);
-            return Err(err);
-        }
+        Err(err) => return Err(rollback_created_dir(&pinned_child, err)),
     };
     if let Err(err) = cgroup::apply_limits(&child.path(), &limits_to_core(limits)) {
-        let _ = fs::remove_dir(&pinned_child);
-        return Err(err);
+        return Err(rollback_created_dir(&pinned_child, err));
     }
     Ok(parent_abs.join(name))
 }
@@ -529,25 +628,35 @@ fn pressure_sample_at(abs: &Path, domain: &DomainId) -> DomainPressureSample {
     let number = |name: &str| read(name).and_then(|t| t.trim().parse().ok());
     let events = read("memory.events").unwrap_or_default();
     let event = |key: &str| procfs::metric(procfs::keyed_u64(&events, key));
+    // Either limit file unreadable (or unparseable) makes the effective
+    // limit Unavailable: the readable one alone must never masquerade as
+    // the binding limit. Both present and "max" keeps the documented
+    // Value(u64::MAX) unlimited sentinel.
+    enum LimitRead {
+        Unlimited,
+        Finite(u64),
+        Unavailable,
+    }
+    let limit_read = |text: &str| match text.trim() {
+        "max" => LimitRead::Unlimited,
+        value => match value.parse() {
+            Ok(bytes) => LimitRead::Finite(bytes),
+            Err(_) => LimitRead::Unavailable,
+        },
+    };
     let effective_limit = match (read("memory.max"), read("memory.high")) {
-        (None, None) => Metric::Unavailable,
-        (max, high) => {
-            let limits: Vec<u64> = [max, high]
-                .into_iter()
-                .flatten()
-                .filter_map(|t| finite(&t))
-                .collect();
-            if limits.is_empty() {
-                let any_file = read("memory.max").is_some() || read("memory.high").is_some();
-                if any_file {
-                    Metric::Value(u64::MAX) // both read back "max": unlimited
-                } else {
+        (Some(max), Some(high)) => {
+            match (limit_read(&max), limit_read(&high)) {
+                (LimitRead::Unavailable, _) | (_, LimitRead::Unavailable) => {
                     Metric::Unavailable
                 }
-            } else {
-                Metric::Value(*limits.iter().min().unwrap())
+                (LimitRead::Unlimited, LimitRead::Unlimited) => Metric::Value(u64::MAX),
+                (LimitRead::Finite(a), LimitRead::Unlimited) => Metric::Value(a),
+                (LimitRead::Unlimited, LimitRead::Finite(b)) => Metric::Value(b),
+                (LimitRead::Finite(a), LimitRead::Finite(b)) => Metric::Value(a.min(b)),
             }
         }
+        _ => Metric::Unavailable,
     };
     DomainPressureSample {
         domain: domain.clone(),
@@ -610,6 +719,7 @@ impl ResourceDomainBackend for LinuxBackend {
             Some(parent) => domain_abs(parent)?,
             None => PathBuf::from(cgroup::MOUNT),
         };
+        ensure_within_boundary(self, &parent)?;
         let path = create_domain_at(&parent, &req.name, &req.limits)?;
         Ok(DomainId(cgroup::relative(&path)?))
     }
@@ -620,6 +730,7 @@ impl ResourceDomainBackend for LinuxBackend {
         limits: &DomainLimits,
     ) -> Result<EffectiveLimits, PlatformError> {
         let abs = domain_abs(domain)?;
+        ensure_within_boundary(self, &abs)?;
         let dir = pinned_domain(&abs)?;
         apply_limits_pinned(&dir, &abs, limits)
     }
@@ -649,8 +760,14 @@ impl ResourceDomainBackend for LinuxBackend {
 
     fn admission_snapshot(
         &self,
-        _domains: &[DomainId],
+        domains: &[DomainId],
     ) -> Result<Vec<AdmissionDomainSnapshot>, PlatformError> {
+        // Honour the requested scope (trait contract): a non-empty list
+        // returns only those domains (the synthetic host snapshot only
+        // when "/" was requested); empty keeps the legacy full walk.
+        let scoped = |domain: &DomainId| {
+            domains.is_empty() || domains.iter().any(|d| d == domain)
+        };
         let mut snapshots: Vec<AdmissionDomainSnapshot> = cgroup::admission_memory_limits(
             self.manager_group_path().as_deref(),
             self.slice_name(),
@@ -661,15 +778,18 @@ impl ResourceDomainBackend for LinuxBackend {
                 &vivarium_core::admission::AdmissionDomainSnapshot::from_cgroup_limit(limit),
             )
         })
+        .filter(|snapshot| scoped(&snapshot.domain))
         .collect();
-        let host = procfs::host_memory()?;
-        snapshots.push(AdmissionDomainSnapshot {
-            domain: DomainId("/".to_owned()),
-            control: MemoryControl::Max,
-            limit_bytes: None,
-            current_bytes: Metric::Value(host.total.saturating_sub(host.available)),
-            a_bytes: Metric::Value(i128::from(host.available)),
-        });
+        if scoped(&DomainId("/".to_owned())) {
+            let host = procfs::host_memory()?;
+            snapshots.push(AdmissionDomainSnapshot {
+                domain: DomainId("/".to_owned()),
+                control: MemoryControl::Max,
+                limit_bytes: None,
+                current_bytes: Metric::Value(host.total.saturating_sub(host.available)),
+                a_bytes: Metric::Value(i128::from(host.available)),
+            });
+        }
         Ok(snapshots)
     }
 
@@ -692,6 +812,7 @@ impl ResourceDomainBackend for LinuxBackend {
 
     fn reclaim(&self, domain: &DomainId, bytes: u64) -> Result<Metric<u64>, PlatformError> {
         let abs = domain_abs(domain)?;
+        ensure_within_boundary(self, &abs)?;
         let dir = match pinned_domain(&abs) {
             Ok(dir) => dir,
             Err(err) if is_placement_changed(&err) => return Err(err),
@@ -702,12 +823,14 @@ impl ResourceDomainBackend for LinuxBackend {
 
     fn freeze(&self, domain: &DomainId, frozen: bool) -> Result<(), PlatformError> {
         let abs = domain_abs(domain)?;
+        ensure_within_boundary(self, &abs)?;
         let dir = pinned_domain(&abs)?;
         freeze_pinned(&dir, &abs, frozen)
     }
 
     fn kill_tree(&self, domain: &DomainId) -> Result<KillOutcome, PlatformError> {
         let abs = domain_abs(domain)?;
+        ensure_within_boundary(self, &abs)?;
         let dir = pinned_domain(&abs)?;
         kill_tree_pinned(&dir, &abs)
     }
@@ -718,8 +841,11 @@ impl ResourceDomainBackend for LinuxBackend {
 
     fn remove_domain(&self, domain: &DomainId) -> Result<(), PlatformError> {
         let abs = domain_abs(domain)?;
+        let boundary = control_boundary_abs(self).ok_or_else(|| {
+            unavailable("no control boundary (systemd user manager unavailable)")
+        })?;
         let dir = pinned_domain(&abs)?;
-        remove_domain_pinned(&dir, &abs, self.slice_name())
+        remove_domain_pinned(&dir, &abs, &boundary)
     }
 
     fn manager_domain(&self) -> Result<Option<DomainId>, PlatformError> {
@@ -797,14 +923,22 @@ impl PlacementProber for LinuxBackend {
         // read-only. Both policy inputs come from the caller-loaded
         // trusted global config (`placement.allow_parent_limit_escape`,
         // `placement.delegated_roots`; D61/D63) via the context.
-        placement::probe_with_source(
+        let mut plan = placement::probe_with_source(
             &placement::ProbeSource::real(),
             ctx.pid,
             ctx.requested,
             ctx.tracks_pid,
             ctx.allow_parent_limit_escape,
             &ctx.delegated_roots,
-        )
+        )?;
+        plan.accepts_vivarium_kill = ctx.accepts_vivarium_kill;
+        plan.accepts_scope_termination = ctx.accepts_scope_termination;
+        plan.probe_pid = ctx.pid;
+        plan.probe_requested = ctx.requested;
+        plan.probe_tracks_pid = ctx.tracks_pid;
+        plan.probe_allow_parent_limit_escape = ctx.allow_parent_limit_escape;
+        plan.probe_delegated_roots = ctx.delegated_roots.clone();
+        Ok(plan)
     }
 
     fn prepare(
@@ -817,13 +951,25 @@ impl PlacementProber for LinuxBackend {
                 code: code.to_owned(),
             }]
         };
-        // §2.11/D77: a Nested leaf may not carry memory.max under an
-        // OOMPolicy=stop harness (the kill would stop the harness).
-        if plan.kind == PlacementKind::Nested
-            && plan.oom_policy_stop_risk()
-            && limits.memory_max_bytes.is_some()
-        {
-            return Err(diag("hard_limit_not_accepted"));
+        // §2.11/D77: a Nested leaf may carry memory.max only with the
+        // harness's full termination consent, whatever its OOMPolicy
+        // (the previous stop-risk-only gate let OOMPolicy=continue or
+        // unset slip through without consent).
+        if plan.kind == PlacementKind::Nested && limits.memory_max_bytes.is_some() {
+            let caps = vivarium_core::runtime_model::HarnessCapabilities {
+                accepts_vivarium_kill: plan.accepts_vivarium_kill,
+                accepts_scope_termination: plan.accepts_scope_termination,
+                ..vivarium_core::runtime_model::HarnessCapabilities::default()
+            };
+            if let Err(diagnostic) = caps.check_nested_memory_max() {
+                let code = diagnostic.code().to_owned();
+                return Err(diag(&code));
+            }
+        }
+        // Adopt is observe-only (§2.1): prepare must never write
+        // limits onto an already-running adopted workload's domain.
+        if plan.kind == PlacementKind::Adopt {
+            return Err(diag("adopt_prepare_refused"));
         }
         if plan.kind == PlacementKind::Nested {
             // Nested prepare (creating `<host>/vivarium/workload` inside
@@ -832,11 +978,45 @@ impl PlacementProber for LinuxBackend {
             // writes to a real cgroup here yet.
             return Err(diag("nested_prepare_not_implemented"));
         }
+        // §2.12/D80: re-probe and diff the fingerprint before writing
+        // anything; a changed ancestor limit (or chain) since probe
+        // time refuses placement_changed:<field> instead of silently
+        // applying limits under a stale plan.
+        if let Some(fingerprint) = &plan.fingerprint {
+            let now = placement::fingerprint_now(
+                &placement::ProbeSource::real(),
+                plan.probe_pid,
+                &plan.probe_delegated_roots,
+                plan.probe_allow_parent_limit_escape,
+            )?;
+            if let Some(field) = fingerprint.diff(&now).first() {
+                return Err(diag(&format!("placement_changed:{}", field.as_str())));
+            }
+        }
         let domain = plan
             .accounting_domain
             .clone()
             .or_else(|| plan.control_boundary.clone())
             .ok_or_else(|| diag("no_domain"))?;
+        // Pin-verify the domain even for default limits: a stale plan
+        // naming a nonexistent/replaced domain must not return Ok.
+        {
+            let abs = domain_abs(&domain).map_err(|_| diag("invalid_domain"))?;
+            let dir = pinned_domain(&abs).map_err(|err| {
+                if is_placement_changed(&err) {
+                    diag("placement_changed:inode")
+                } else {
+                    diag("invalid_domain")
+                }
+            })?;
+            dir.verify_unchanged(&abs).map_err(|err| {
+                if is_placement_changed(&err) {
+                    diag("placement_changed:inode")
+                } else {
+                    diag("invalid_domain")
+                }
+            })?;
+        }
         if *limits != DomainLimits::default() {
             // Write + read-back on the dirfd-pinned domain (D80): a
             // directory replaced after the open refuses with
@@ -877,9 +1057,13 @@ impl TerminalBackend for LinuxBackend {
     ) -> Result<TerminalSessionId, PlatformError> {
         // v0.1 terminal creation is inseparable from launch: the pane,
         // its scope and the GO file (cwd/argv) are created together by
-        // launch_agent_with_registration. `env` pairs beyond the
-        // inherited daemon environment/PATH handling of that path are
-        // not applied (v0.1 launch has no env parameter).
+        // launch_agent_with_registration, which has no env parameter.
+        // Refuse env outright instead of silently dropping it.
+        if !req.env.is_empty() {
+            return Err(unavailable(
+                "terminal session env is not supported by this backend",
+            ));
+        }
         let record = self.launch_agent_with_registration(
             &req.agent,
             &req.cwd,
@@ -924,6 +1108,11 @@ impl LaunchBackend for LinuxBackend {
     fn spawn(&self, req: &SpawnRequest) -> Result<LaunchedWorkload, PlatformError> {
         match req.kind {
             LaunchKind::Terminal => {
+                if !req.env.is_empty() {
+                    return Err(unavailable(
+                        "terminal session env is not supported by this backend",
+                    ));
+                }
                 let record = self.launch_agent_with_registration(
                     &req.agent,
                     &req.cwd,
@@ -940,6 +1129,11 @@ impl LaunchBackend for LinuxBackend {
                 })
             }
             LaunchKind::DaemonSpawn => {
+                if !req.owner_nonce_hex.is_empty() {
+                    return Err(unavailable(
+                        "daemon spawn does not accept an owner nonce",
+                    ));
+                }
                 if req.command.first().is_some_and(String::is_empty) || req.command.is_empty() {
                     return Err(other("empty workload command"));
                 }
@@ -970,11 +1164,22 @@ impl LaunchBackend for LinuxBackend {
                         }
                     });
                 }
-                let child = command
+                let mut child = command
                     .spawn()
                     .map_err(|e| io_error(Path::new(&req.command[0]), e))?;
-                let identity = identity_of(child.id())?
-                    .ok_or_else(|| other("spawned workload exited immediately"))?;
+                let identity = match identity_of(child.id()) {
+                    Ok(Some(identity)) => identity,
+                    Ok(None) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(other("spawned workload exited immediately"));
+                    }
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(err);
+                    }
+                };
                 Ok(LaunchedWorkload {
                     identity,
                     domain: req.domain.clone(),
@@ -988,6 +1193,12 @@ impl LaunchBackend for LinuxBackend {
     }
 
     fn exec_in_place(&self, req: &SpawnRequest) -> Result<(), PlatformError> {
+        if req.kind != LaunchKind::InPlaceExec {
+            return Err(other(format!(
+                "exec_in_place requires InPlaceExec kind, got {:?}",
+                req.kind
+            )));
+        }
         if req.command.is_empty() {
             return Err(other("empty workload command"));
         }
@@ -1097,6 +1308,8 @@ mod contract_tests {
             tracks_pid: false,
             allow_parent_limit_escape: false,
             delegated_roots: Vec::new(),
+            accepts_vivarium_kill: false,
+            accepts_scope_termination: false,
         }) {
             Ok(plan) => {
                 assert!(plan.kind != PlacementKind::Nested || plan.fingerprint.is_some());
@@ -1351,6 +1564,301 @@ mod contract_tests {
         backend.resources().remove_domain(&id).unwrap();
     }
 
+    fn nested_plan(kill: bool, scope: bool) -> PlacementPlan {
+        PlacementPlan {
+            kind: PlacementKind::Nested,
+            host_domain: Some(DomainId("/".to_owned())),
+            control_boundary: Some(DomainId("/vivarium".to_owned())),
+            admission_domains: Vec::new(),
+            accounting_domain: Some(DomainId("/vivarium/workload".to_owned())),
+            host_oom_policy: Some("continue".to_owned()),
+            fingerprint: None,
+            forced_in_place_exec: false,
+            accepts_vivarium_kill: kill,
+            accepts_scope_termination: scope,
+            probe_pid: std::process::id(),
+            probe_requested: Some(PlacementKind::Nested),
+            probe_tracks_pid: false,
+            probe_allow_parent_limit_escape: false,
+            probe_delegated_roots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pressure_sample_one_unreadable_limit_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let domain = DomainId("/fake".to_owned());
+        // Finite max, high file missing: must be Unavailable, never the
+        // finite max masquerading as the effective limit.
+        fs::write(root.join("memory.max"), "1048576\n").unwrap();
+        fs::write(root.join("memory.current"), "100\n").unwrap();
+        fs::write(root.join("memory.events"), "").unwrap();
+        let sample = pressure_sample_at(root, &domain);
+        assert_eq!(sample.effective_limit_bytes, Metric::Unavailable);
+        // Unlimited max + missing high: still Unavailable, not Value(MAX).
+        fs::write(root.join("memory.max"), "max\n").unwrap();
+        let sample = pressure_sample_at(root, &domain);
+        assert_eq!(sample.effective_limit_bytes, Metric::Unavailable);
+        // Both present and unlimited: documented Value(MAX) sentinel.
+        fs::write(root.join("memory.high"), "max\n").unwrap();
+        let sample = pressure_sample_at(root, &domain);
+        assert_eq!(sample.effective_limit_bytes, Metric::Value(u64::MAX));
+        // Both finite: the smaller wins.
+        fs::write(root.join("memory.max"), "2048\n").unwrap();
+        fs::write(root.join("memory.high"), "1024\n").unwrap();
+        let sample = pressure_sample_at(root, &domain);
+        assert_eq!(sample.effective_limit_bytes, Metric::Value(1024));
+    }
+
+    #[test]
+    fn read_core_limits_propagates_errors_instead_of_unlimited() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Absent knobs read as unset (controller inactive), not errors.
+        let limits = read_core_limits(root).unwrap();
+        assert_eq!(limits.memory_max_bytes, None);
+        // "max" is unlimited; a finite value round-trips.
+        fs::write(root.join("memory.max"), "max\n").unwrap();
+        fs::write(root.join("memory.high"), "2048\n").unwrap();
+        let limits = read_core_limits(root).unwrap();
+        assert_eq!(limits.memory_max_bytes, None);
+        assert_eq!(limits.memory_high_bytes, Some(2048));
+        // Garbage content is an error, never silently unlimited.
+        fs::write(root.join("memory.max"), "garbage\n").unwrap();
+        assert!(read_core_limits(root).is_err());
+        fs::write(root.join("memory.max"), "max\n").unwrap();
+        fs::write(root.join("cpu.weight"), "heavy\n").unwrap();
+        assert!(read_core_limits(root).is_err());
+    }
+
+    #[test]
+    fn admission_snapshot_honours_requested_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        // A request naming only a bogus domain comes back empty — the
+        // requested list scopes the result (trait contract), it is not
+        // a hint the backend may ignore for a full walk plus host.
+        let bogus = backend
+            .resources()
+            .admission_snapshot(&[DomainId("/vvtest-no-such-domain".to_owned())])
+            .unwrap();
+        assert!(
+            bogus.is_empty(),
+            "bogus-only request must scope to empty, got {} snapshots",
+            bogus.len()
+        );
+        // Requesting "/" yields exactly the host snapshot.
+        let host_only = backend
+            .resources()
+            .admission_snapshot(&[DomainId("/".to_owned())])
+            .unwrap();
+        assert_eq!(host_only.len(), 1);
+        assert_eq!(host_only[0].domain.as_str(), "/");
+        // Empty request keeps the legacy full walk (host present).
+        let all = backend.resources().admission_snapshot(&[]).unwrap();
+        assert!(all.iter().any(|s| s.domain.as_str() == "/"));
+    }
+
+    #[test]
+    fn prepare_refuses_nested_memory_max_without_full_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let limits = DomainLimits {
+            memory_max_bytes: Some(1024 * 1024),
+            ..DomainLimits::default()
+        };
+        for (kill, scope) in [(false, false), (true, false), (false, true)] {
+            let err = backend
+                .placement()
+                .prepare(&nested_plan(kill, scope), &limits)
+                .unwrap_err();
+            assert_eq!(
+                err.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+                vec!["hard_limit_not_accepted"],
+                "consent kill={kill} scope={scope} must refuse a Nested memory.max"
+            );
+            #[cfg(feature = "fake-backend")]
+            {
+                use crate::backend::fake::FakeBackend;
+                let fake = FakeBackend::new();
+                let ferr = fake
+                    .placement()
+                    .prepare(&nested_plan(kill, scope), &limits)
+                    .unwrap_err();
+                assert_eq!(
+                    ferr.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+                    vec!["hard_limit_not_accepted"],
+                    "fake consent kill={kill} scope={scope}"
+                );
+            }
+        }
+        // Full consent passes the D77 gate (then hits the existing
+        // not-implemented refusal, as before).
+        let err = backend
+            .placement()
+            .prepare(&nested_plan(true, true), &limits)
+            .unwrap_err();
+        assert_eq!(
+            err.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+            vec!["nested_prepare_not_implemented"]
+        );
+    }
+
+    fn spawn_request(kind: LaunchKind) -> SpawnRequest {
+        SpawnRequest {
+            domain: DomainId("/".to_owned()),
+            agent: AgentId("vvtest-item7".to_owned()),
+            owner_nonce_hex: String::new(),
+            cwd: std::env::temp_dir(),
+            command: vec!["/bin/true".to_owned()],
+            env: Vec::new(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn exec_in_place_rejects_wrong_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let err = backend
+            .launch()
+            .exec_in_place(&spawn_request(LaunchKind::Terminal))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("InPlaceExec"),
+            "kind mismatch must be refused by kind, got: {err}"
+        );
+    }
+
+    #[test]
+    fn adopt_prepare_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let mut plan = nested_plan(false, false);
+        plan.kind = PlacementKind::Adopt;
+        plan.fingerprint = None;
+        let err = backend
+            .placement()
+            .prepare(&plan, &DomainLimits::default())
+            .unwrap_err();
+        assert_eq!(
+            err.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+            vec!["adopt_prepare_refused"]
+        );
+    }
+
+    #[cfg(feature = "fake-backend")]
+    #[test]
+    fn fake_env_and_kind_refusals() {
+        use crate::backend::fake::FakeBackend;
+        let fake = FakeBackend::new();
+        let mut req = spawn_request(LaunchKind::Terminal);
+        req.env = vec![("VVTEST_X".to_owned(), "1".to_owned())];
+        let err = fake.launch().spawn(&req).unwrap_err();
+        assert!(err.to_string().contains("env"), "spawn env must refuse: {err}");
+        let err = fake
+            .launch()
+            .exec_in_place(&spawn_request(LaunchKind::DaemonSpawn))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("InPlaceExec"),
+            "fake exec_in_place kind must refuse: {err}"
+        );
+        let session_err = fake
+            .terminal()
+            .create_session(&CreateTerminalRequest {
+                agent: AgentId("vvtest-item7".to_owned()),
+                owner_nonce_hex: "00".repeat(32),
+                cwd: std::env::temp_dir(),
+                command: vec!["true".to_owned()],
+                env: vec![("VVTEST_X".to_owned(), "1".to_owned())],
+            })
+            .unwrap_err();
+        assert!(
+            session_err.to_string().contains("env"),
+            "create_session env must refuse: {session_err}"
+        );
+    }
+
+    #[test]
+    fn prepare_rejects_plan_naming_nonexistent_domain() {
+        // Even with default limits, prepare must pin-verify the plan
+        // domain instead of blindly accepting a stale plan.
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let mut plan = nested_plan(false, false);
+        plan.kind = PlacementKind::Standalone;
+        plan.accounting_domain = Some(DomainId("/vvtest-nonexistent-domain".to_owned()));
+        plan.control_boundary = None;
+        plan.fingerprint = None;
+        let err = backend
+            .placement()
+            .prepare(&plan, &DomainLimits::default())
+            .unwrap_err();
+        assert_eq!(
+            err.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+            vec!["invalid_domain"]
+        );
+    }
+
+    #[test]
+    fn trait_ops_refuse_domains_outside_control_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LinuxBackend::with_pane_executable(
+            dir.path().join("p"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let root = DomainId("/".to_owned());
+        let limits = DomainLimits {
+            memory_max_bytes: Some(1024 * 1024),
+            ..DomainLimits::default()
+        };
+        let err = backend.resources().apply_limits(&root, &limits).unwrap_err();
+        assert!(
+            err.to_string().contains("outside control boundary"),
+            "apply_limits(/) must refuse by boundary, got: {err}"
+        );
+        let err = backend.resources().kill_tree(&root).unwrap_err();
+        assert!(
+            err.to_string().contains("outside control boundary"),
+            "kill_tree(/) must refuse by boundary, got: {err}"
+        );
+        let err = backend
+            .resources()
+            .create_domain(&CreateDomainRequest {
+                parent: None,
+                name: "vvtest-boundary".to_owned(),
+                limits: DomainLimits::default(),
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("outside control boundary"),
+            "create_domain at cgroup root must refuse by boundary, got: {err}"
+        );
+    }
+
     /// Dirfd-pinned write/kill refusal on a temp-dir fake cgroup tree:
     /// the domain directory is replaced between the pinned open and the
     /// write, and every writing operation must refuse with
@@ -1499,8 +2007,26 @@ mod contract_tests {
             let abs = fake_domain(dir.path());
             let pinned = pinned_domain(&abs).unwrap();
             replace_domain(&abs);
-            assert_placement_changed(&remove_domain_pinned(&pinned, &abs, cgroup::VIVARIUM_SLICE));
+            assert_placement_changed(&remove_domain_pinned(&pinned, &abs, &dir.path().join(cgroup::VIVARIUM_SLICE)));
             assert!(abs.is_dir(), "replacement directory must survive");
+        }
+
+        #[test]
+        fn remove_refuses_domain_outside_boundary_even_with_slice_component() {
+            // The old check only asked whether some component equals the
+            // slice name; a lookalike tree elsewhere must now refuse by
+            // real path prefix and survive untouched.
+            let dir = tempfile::tempdir().unwrap();
+            let other_root = dir.path().join("other");
+            let abs = fake_domain(&other_root);
+            let pinned = pinned_domain(&abs).unwrap();
+            let boundary = dir.path().join(cgroup::VIVARIUM_SLICE);
+            let err = remove_domain_pinned(&pinned, &abs, &boundary).unwrap_err();
+            assert!(
+                err.to_string().contains("outside control boundary"),
+                "got: {err}"
+            );
+            assert!(abs.is_dir(), "outside-boundary domain must survive");
         }
 
         #[test]
@@ -1515,8 +2041,48 @@ mod contract_tests {
                 .join("agent-a.scope");
             fs::create_dir_all(&abs).unwrap();
             let pinned = pinned_domain(&abs).unwrap();
-            remove_domain_pinned(&pinned, &abs, cgroup::VIVARIUM_SLICE).unwrap();
+            remove_domain_pinned(&pinned, &abs, &dir.path().join(cgroup::VIVARIUM_SLICE)).unwrap();
             assert!(!abs.exists());
+        }
+
+        #[test]
+        fn create_domain_at_rolls_back_on_apply_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path().join(cgroup::VIVARIUM_SLICE);
+            fs::create_dir(&parent).unwrap();
+            // cpu_weight 0 fails cgroup::apply_limits validation.
+            let limits = DomainLimits {
+                cpu_weight: Some(0),
+                ..DomainLimits::default()
+            };
+            let err = create_domain_at(&parent, "agent-rollback.scope", &limits).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid cgroup CPU limit"),
+                "got: {err}"
+            );
+            assert!(
+                !parent.join("agent-rollback.scope").exists(),
+                "partially created domain must be rolled back"
+            );
+        }
+
+        #[test]
+        fn rollback_created_dir_reports_failed_rollback() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("stuck");
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("child"), "x").unwrap();
+            let err = rollback_created_dir(&path, other("original failure"));
+            let text = err.to_string();
+            assert!(text.contains("original failure"), "{text}");
+            assert!(text.contains("rollback"), "rollback failure must be reported: {text}");
+            assert!(path.is_dir(), "failed rollback leaves the dir for diagnosis");
+            // Successful rollback returns the original error unchanged.
+            let empty = dir.path().join("empty");
+            fs::create_dir(&empty).unwrap();
+            let err = rollback_created_dir(&empty, other("original failure"));
+            assert_eq!(err.to_string(), "original failure");
+            assert!(!empty.exists());
         }
 
         #[test]

@@ -46,7 +46,7 @@ v0.1 공개 인터페이스를 golden fixture로 고정한다. 이후 변경이 
 | 2026-12-10 | 없음 (최초 고정, `feat/v0.2` @ `9b8f226`에서 통과) | — |
 | 2026-12-10 | **오류 문구 앞에 접두어가 붙음.** v0.1 `cgroup was replaced at {path}` → v0.2 `placement_changed:inode: cgroup was replaced at {path}` (`crates/vivarium-sys/src/cgroup.rs`, Placement 병합 `36b4d2d`). 종료 코드와 RPC 코드는 같음 | 원래 문구는 접두어 뒤에 그대로 남는다. 따라서 부분 문자열로 비교하는 도구는 영향이 없고, 문구 전체가 같아야 하는 비교만 깨진다. D84 fixture는 오류 코드만 고정하므로 이 변경을 잡지 못했다 (리뷰 `p2-compat-lifecycle`). 오류 문구 fixture 보강은 후속 작업 |
 | 2026-12-10 | **다운그레이드(v0.2 → v0.1): 지원 여부 미정. 현재 동작만 기록.** v0.1 바이너리는 v0.2 DB(`user_version=10`)를 오류 없이 연다. 다만 v0.2 전용 상태를 조용히 버리거나 무시한다: `pending_restart`, slot의 v0.2 필드, exec 예약 추적, `agent_ownership` 갱신. v0.2 전용 설정 키(`slice`, `admission.on_capacity_lost`, `scheduler.aging_s`)가 있는 설정 파일은 v0.1이 거부한다 (`deny_unknown_fields`) | 지원할지, "미지원"으로 명시할지는 사용자 결정 대기. 결정 전까지 다운그레이드는 권장하지 않는다 |
-| 2026-12-11 (결정, 구현 대기) | **admission fail-closed (D98).** v0.1은 Vivarium slice의 한도나 사용량을 읽지 못하면 호스트 메모리 기준으로 승인했다. v0.2는 이 경우 신규 실행을 승인하지 않고 대기시킨다. 실행 중인 작업은 종료하지 않는다 | 영향: cgroup 파일을 읽을 수 없는 환경에서 v0.1이면 실행되던 작업이 v0.2에서는 대기한다. doctor와 대기 사유에 `domain_metrics_unavailable`이 표시된다. 측정이 정상으로 돌아오면 자동으로 다시 평가한다. v0.1 고정 테스트 `unreadable_cgroup_uses_host_bounds_for_headroom_and_admission`의 기대값이 바뀐다 (exec3a) |
+| 2026-12-11 (구현: exec3a `ed4d1f8`) | **admission fail-closed (D98).** v0.1은 Vivarium slice의 한도나 사용량을 읽지 못하면 호스트 메모리 기준으로 승인했다. v0.2는 이 경우 신규 실행을 승인하지 않고 대기시킨다. 실행 중인 작업은 종료하지 않는다 | 영향: cgroup 파일을 읽을 수 없는 환경에서 v0.1이면 실행되던 작업이 v0.2에서는 대기한다. doctor와 대기 사유에 `domain_metrics_unavailable`이 표시된다. 측정이 정상으로 돌아오면 자동으로 다시 평가한다. v0.1 고정 테스트 `unreadable_cgroup_uses_host_bounds_for_headroom_and_admission`의 기대값이 바뀐다 (exec3a) |
 | 2026-12-11 (결정, 구현 대기) | **`ExecutionMode` 역직렬화 검증 (D97).** 정상 조합의 JSON 형식은 그대로다. 잘못된 조합은 거절한다 | 영향: 잘못된 조합을 담은 요청이나 저장 데이터는 오류가 된다. 저장 데이터는 변환하거나 삭제하지 않는다. v0.1에는 이 타입이 없으므로 v0.1 사용자에게는 영향이 없다 (pbfix) |
 
 ## 업그레이드 전 백업과 복원
@@ -69,7 +69,7 @@ v0.1 공개 인터페이스를 golden fixture로 고정한다. 이후 변경이 
 ## `vivarium exec` 지원 상태와 systemd 버전 (D95, D96)
 
 - `vivarium exec` Standalone × InPlaceExec × {Stdio, Tty}: **1단계 완료, 완전 지원 아님.** 실제 systemd/cgroup 끝단 테스트(D93 격리 환경)가 통과하기 전까지 지원 상태로 표시하지 않는다.
-- **알려진 결함 (2026-12-11 리뷰, 1단계 코드):** `exec.prepare`가 `T - H` 상한만 확인한다. admission 공식 `A - H - Σmax(0, R_i - U_i) ≥ R_new`와 pressure 차단은 확인하지 않는다. 따라서 메모리를 초과 예약할 수 있다. exec3에서 고칠 때까지 실제 작업에 쓰지 않는다.
+- **해결됨 (exec3a `ed4d1f8`):** 1단계 코드의 `exec.prepare`는 `T - H` 상한만 확인했다. 이제 exec도 `run`과 같은 admission 판정(공식 `A - H - Σmax(0, R_i - U_i) ≥ R_new`, H, pressure 차단, 측정 불가 시 fail-closed)을 거친다. 맞지 않으면 대기열에 들어가고, 같은 키와 lease로 다시 요청하면 재평가된다. 끝난 예약의 재요청은 실행 허가를 받지 못한다.
 - `systemd-run --scope`의 명령줄 환경변수 확장:
 
 | systemd 버전 | 확장 동작 | argv 보존 방식 | 검증 |
@@ -79,3 +79,4 @@ v0.1 공개 인터페이스를 golden fixture로 고정한다. 이후 변경이 
 | < 254 | 확장 여부 미확인 | `$$`가 그대로 남을 위험 | **미검증** |
 | 2026-12-10 | D93: slice 이름 설정화. 기본값 `vivarium.slice` 불변, 신뢰된 전역 설정 `slice` 키로만 변경 가능(저장소 설정은 `can only be set in the global config` 거부). tmux.rs의 `--slice=vivarium.slice` 리터럴 핀을 `--slice={slice}` 포맷 핀으로 교체하고 기본값은 cgroup.rs 상수 핀으로 유지 | 사용자 승인 D93; additive 키라 기존 v0.1 설정 파싱은 불변 |
 | 2026-12-11 | D61/D63: 배치 정책 키 추가. `placement.allow_parent_limit_escape`(기본 `false`)와 `placement.delegated_roots`(기본 빈 목록). 신뢰된 전역 설정에서만 설정할 수 있고, 저장소 설정은 `can only be set in the global config`로 거부한다. `delegated_roots` 항목은 `/` 아래의 정규화된 절대 cgroup 경로여야 하고, 중복은 거부하며 최대 32개다 | 추가 키라 v0.1 설정 파싱은 그대로다. 기본값이면 동작도 그대로다 |
+| 2026-12-11 | **lease 토큰을 해시로 저장 (M-9, exec3a `ed4d1f8`).** `reservations.lease_token_hash`에 SHA-256 digest를 저장한다. 이전 v0.2 빌드가 평문으로 저장한 행은 DB를 열 때 한 번 다시 해시한다. 64자인 행은 건너뛰므로 같은 작업을 반복해도 결과가 같다. `user_version`은 바뀌지 않는다(11) | `reservations` 테이블은 v0.2에만 있어 v0.1 사용자에게는 영향이 없다. 재해시 뒤에는 이전 v0.2 빌드가 lease를 확인하지 못한다 (v0.2 내부 다운그레이드 미지원) |

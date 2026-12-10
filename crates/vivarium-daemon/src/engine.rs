@@ -37,6 +37,7 @@ use vivarium_sys::worktree::{
 use crate::integration::{
     binary_identity, executable, load_config, prepare_command, retire_shims, Paths, RETIRED_SHIMS,
 };
+use crate::providers::{PendingRestart, WorkFileStatus};
 use crate::rpc::{Message, Reply, RpcError, Socket};
 use crate::store::{Agent, FinishedSample, StopIntent, Store, Throttle};
 use work::{skip_busy, Busy, Flight, Workers};
@@ -600,6 +601,14 @@ impl<B: Backend> Engine<B> {
             }
         }
         for mut agent in agents.into_iter().filter(|a| a.ownership.is_none()) {
+            if agent.state == AgentState::Evicted && agent.pending_restart.is_none() {
+                // Rows from before W-4 carry no eviction work-file
+                // context; record it as unknown rather than guessing.
+                agent.pending_restart = Some(PendingRestart {
+                    work_files: WorkFileStatus::Unknown,
+                });
+                self.put(agent.clone(), None)?;
+            }
             if let Some(pending) = self.store.pending_restore(&agent.id)? {
                 if let Err(err) = self.recover_restore(&agent, pending.target, &pending.plan) {
                     eprintln!("vivarium: cannot finish restore for {}: {err:#}", agent.id);
@@ -1036,6 +1045,7 @@ impl<B: Backend> Engine<B> {
             reason: None,
             throttle: Throttle::default(),
             stop_intent: None,
+            pending_restart: None,
         };
         let job = job(&agent, self.caps.delegated_memory);
         self.ensure_admission_capacity(&sample, job.expected_peak_bytes)?;
@@ -1168,6 +1178,18 @@ impl<B: Backend> Engine<B> {
             agent.estimate = agent_reserve(&agent, self.caps.delegated_memory);
             job(&agent, self.caps.delegated_memory)
         });
+        if intent.state == AgentState::Evicted {
+            // W-4: the re-admission launch decides session-resume vs
+            // process re-run; only the work-file status (from the
+            // eviction checkpoint) is recorded here.
+            agent.pending_restart = Some(PendingRestart {
+                work_files: if intent.checkpoint.is_some() {
+                    WorkFileStatus::PreservedByCheckpoint
+                } else {
+                    WorkFileStatus::Unknown
+                },
+            });
+        }
         self.change_with_history(
             agent,
             intent.state,
@@ -1280,6 +1302,13 @@ impl<B: Backend> Engine<B> {
         if agent.state != AgentState::Queued {
             self.next_generation(id);
             agent.stop_intent = None;
+            // W-4: a user restart is not a checkpoint recovery. Keep an
+            // eviction context already recorded for this restart.
+            if agent.pending_restart.is_none() {
+                agent.pending_restart = Some(PendingRestart {
+                    work_files: WorkFileStatus::NotApplicable,
+                });
+            }
             self.change(agent, AgentState::Queued, "user_resume", None)?;
             agent = self.get(id)?;
         } else if identified {

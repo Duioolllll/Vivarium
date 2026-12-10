@@ -60,6 +60,11 @@ struct FakeState {
     pressure_ticks: usize,
     block_launch: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     build_populated: Option<bool>,
+    // W-4 e2e: actually exec the launch argv (mock-agent binary) and
+    // record every argv for assertions.
+    exec_argv: bool,
+    mock_state_dir: Option<PathBuf>,
+    launched_argvs: Vec<Vec<String>>,
 }
 
 impl FakeState {
@@ -285,9 +290,32 @@ impl Backend for FakePlatform {
         state.ownership.insert(record.agent.clone(), record.clone());
         state.started += 1;
         state.launch_limits.push(spec.limits.clone());
+        state.launched_argvs.push(spec.argv.to_vec());
+        let exec = state
+            .exec_argv
+            .then(|| (spec.argv.to_vec(), state.mock_state_dir.clone()));
         let block = state.block_launch.take();
         let fail = state.fail_after_launch;
         drop(state);
+        if let Some((argv, mock_state_dir)) = exec {
+            let mut command = Command::new(&argv[0]);
+            command
+                .args(&argv[1..])
+                .current_dir(spec.worktree)
+                .stdin(std::process::Stdio::null());
+            if let Some(dir) = &mock_state_dir {
+                command.env("VIVARIUM_MOCK_STATE_DIR", dir);
+            }
+            match command.output() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => bail!(
+                    "exec fixture argv {argv:?} exited {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+                Err(err) => bail!("exec fixture argv {argv:?} failed to spawn: {err}"),
+            }
+        }
         if let Some((started, release)) = block {
             started.send(())?;
             release.recv_timeout(Duration::from_secs(10))?;
@@ -530,6 +558,7 @@ pub(super) fn row(dir: &Path) -> Agent {
         reason: None,
         throttle: Throttle::default(),
         stop_intent: None,
+        pending_restart: None,
     }
 }
 
@@ -3617,4 +3646,232 @@ fn capped_launch_disables_swap_only_when_delegated_with_swap() {
         assert_eq!(state.launch_limits[0].memory_swap_max, expected);
         assert!(state.launch_limits[0].memory_max.is_some());
     }
+}
+fn mock_agent_binary() -> PathBuf {
+    // The test binary lives somewhere under the profile dir (deps/ in a
+    // plain target dir, build/<crate>/<hash>/ in the shared one); the
+    // mock-agent binary built via the dev-dependency sits in the
+    // profile dir. Walk ancestors until it shows up.
+    let exe = std::env::current_exe().expect("current exe");
+    let mut dir = exe.parent().expect("exe dir");
+    loop {
+        let candidate = dir.join("vivarium-mock-agent");
+        if candidate.is_file() {
+            return candidate;
+        }
+        dir = dir.parent().expect("profile dir ancestor");
+    }
+}
+
+fn mock_session_turns(mock_state: &Path, session_id: &str) -> u64 {
+    let text = std::fs::read_to_string(
+        mock_state
+            .join("sessions")
+            .join(format!("{session_id}.json")),
+    )
+    .unwrap();
+    serde_json::from_str::<serde_json::Value>(&text).unwrap()["turn_count"]
+        .as_u64()
+        .unwrap()
+}
+
+fn mock_agent_fixture(
+    dir: &TempDir,
+    provider: &str,
+) -> (Engine<FakePlatform>, FakePlatform, AgentId, PathBuf) {
+    let paths = paths(dir);
+    paths.prepare().unwrap();
+    let binary = mock_agent_binary();
+    std::fs::write(
+        &paths.config,
+        format!(
+            "[agents.{provider}]\ncmd = {:?}\n[gate.build]\nmatch=[]\n",
+            binary.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let mock_state = dir.path().join("mock-state");
+    let backend = FakePlatform::default();
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.exec_argv = true;
+        state.mock_state_dir = Some(mock_state.clone());
+    }
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut agent = row(dir.path());
+    agent.provider = provider.into();
+    agent.ownership = None;
+    agent.state = AgentState::Queued;
+    engine.put(agent.clone(), None).unwrap();
+    engine.enqueue(&agent).unwrap();
+    engine.await_work();
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
+    (engine, backend, agent.id, mock_state)
+}
+
+#[test]
+fn evicted_mock_agent_resumes_the_caller_provided_session() {
+    let dir = TempDir::new().unwrap();
+    let binary = mock_agent_binary();
+    let binary = binary.to_str().unwrap().to_string();
+    let (mut engine, backend, id, mock_state) = mock_agent_fixture(&dir, "mock");
+
+    // First launch: Vivarium generated the id and the adapter's
+    // build passed --session-id <id> as argv elements.
+    let launched = backend.0.lock().unwrap().launched_argvs.clone();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(launched[0][0], binary);
+    assert_eq!(launched[0][1], "--session-id");
+    let session_id = launched[0][2].clone();
+    assert!(vivarium_providers::validate_session_id(&session_id).is_ok());
+    assert_eq!(mock_session_turns(&mock_state, &session_id), 1);
+    let first_seq = engine.get(&id).unwrap().launch.unwrap().seq;
+    assert_eq!(
+        engine
+            .store
+            .session_id_for_launch(first_seq)
+            .unwrap()
+            .as_deref(),
+        Some(session_id.as_str())
+    );
+
+    std::fs::write(dir.path().join("work.txt"), "v1").unwrap();
+    engine.start_eviction(&id).unwrap();
+    engine.await_work();
+    let evicted = engine.get(&id).unwrap();
+    assert_eq!(evicted.state, AgentState::Evicted);
+    assert_eq!(
+        evicted.pending_restart.unwrap().work_files,
+        crate::providers::WorkFileStatus::PreservedByCheckpoint
+    );
+    assert!(engine.store.has_snapshot(&id, 1).unwrap());
+
+    engine.tick().unwrap();
+    engine.await_work();
+    {
+        let relaunched = backend.0.lock().unwrap();
+        assert_eq!(relaunched.started, 2);
+        assert_eq!(
+            relaunched.launched_argvs[1],
+            vec![binary, "--resume".to_string(), session_id.clone()]
+        );
+    }
+    assert_eq!(mock_session_turns(&mock_state, &session_id), 2);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("work.txt")).unwrap(),
+        "v1"
+    );
+    let second = engine.get(&id).unwrap();
+    let second_seq = second.launch.unwrap().seq;
+    assert_ne!(second_seq, first_seq);
+    assert_eq!(second.pending_restart, None);
+    assert_eq!(
+        engine
+            .store
+            .session_id_for_launch(second_seq)
+            .unwrap()
+            .as_deref(),
+        Some(session_id.as_str())
+    );
+    let restart = engine
+        .store
+        .restart_for_launch(second_seq)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restart.agent, id);
+    assert_eq!(restart.kind, vivarium_providers::RestartKind::SessionResume);
+    assert_eq!(restart.diagnostic, None);
+    assert_eq!(
+        restart.work_file_status,
+        crate::providers::WorkFileStatus::PreservedByCheckpoint
+    );
+    assert_eq!(
+        restart.resumed_session_id.as_deref(),
+        Some(session_id.as_str())
+    );
+    assert!(engine
+        .store
+        .restart_for_launch(first_seq)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn evicted_agent_with_unsupported_resume_reruns_and_records_the_diagnostic() {
+    let dir = TempDir::new().unwrap();
+    let binary = mock_agent_binary();
+    let binary = binary.to_str().unwrap().to_string();
+    let (mut engine, backend, id, mock_state) = mock_agent_fixture(&dir, "custom");
+
+    // Generic adapter: exact v0.1 argv, no session capture.
+    let launched = backend.0.lock().unwrap().launched_argvs.clone();
+    assert_eq!(launched[0], vec![binary.clone()]);
+    let first_seq = engine.get(&id).unwrap().launch.unwrap().seq;
+    assert_eq!(engine.store.session_id_for_launch(first_seq).unwrap(), None);
+
+    // Simulate an id captured from the run (a future source): the
+    // mock generated its own session file on the first launch.
+    let sessions = mock_state.join("sessions");
+    let mut files: Vec<_> = std::fs::read_dir(&sessions)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let captured_path = files.pop().unwrap();
+    let captured_id = captured_path
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let preserved_bytes = std::fs::read(&captured_path).unwrap();
+    engine
+        .store
+        .record_session_id(first_seq, &id, &captured_id)
+        .unwrap();
+    std::fs::write(dir.path().join("work.txt"), "v1").unwrap();
+
+    engine.start_eviction(&id).unwrap();
+    engine.await_work();
+    assert_eq!(engine.get(&id).unwrap().state, AgentState::Evicted);
+    assert!(engine.store.has_snapshot(&id, 1).unwrap());
+
+    engine.tick().unwrap();
+    engine.await_work();
+    {
+        let relaunched = backend.0.lock().unwrap();
+        assert_eq!(relaunched.started, 2);
+        assert_eq!(relaunched.launched_argvs[1], vec![binary]);
+    }
+    let second_seq = engine.get(&id).unwrap().launch.unwrap().seq;
+    let restart = engine
+        .store
+        .restart_for_launch(second_seq)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restart.kind, vivarium_providers::RestartKind::ProcessRerun);
+    assert_eq!(
+        restart.diagnostic,
+        Some(vivarium_providers::ResumeUnsupported::NotSupported(
+            "generic".into()
+        ))
+    );
+    assert_eq!(
+        restart.work_file_status,
+        crate::providers::WorkFileStatus::PreservedByCheckpoint
+    );
+    assert_eq!(restart.resumed_session_id, None);
+    assert_eq!(
+        engine.store.session_id_for_launch(second_seq).unwrap(),
+        None
+    );
+    // Work files intact: the first run's session file is untouched
+    // and the re-run made a fresh mock session instead of resuming.
+    assert_eq!(std::fs::read(&captured_path).unwrap(), preserved_bytes);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("work.txt")).unwrap(),
+        "v1"
+    );
+    assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 2);
 }

@@ -4,6 +4,7 @@
 pub mod docker;
 mod engine;
 mod integration;
+mod providers;
 mod rpc;
 mod store;
 

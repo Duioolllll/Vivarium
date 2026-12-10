@@ -880,12 +880,7 @@ fn cost_usd(u: &Usage) -> f64 {
 
 /// FNV-1a 64-bit checksum (test checksum, not cryptographic).
 pub fn fnv1a64(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+    vivarium_core::history::fnv1a64(data)
 }
 
 /// Deterministic binary pattern generator for `--stdout-bytes`.
@@ -922,15 +917,11 @@ impl Default for PatternGen {
 }
 
 /// One FNV-1a64 step over a chunk, given the running hash.
-pub fn fnv1a64_update(mut h: u64, data: &[u8]) -> u64 {
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+pub fn fnv1a64_update(h: u64, data: &[u8]) -> u64 {
+    vivarium_core::history::fnv1a64_update(h, data)
 }
 
-pub const FNV1A64_INIT: u64 = 0xcbf2_9ce4_8422_2325;
+pub const FNV1A64_INIT: u64 = vivarium_core::history::FNV1A64_INIT;
 
 /// Checksum of the first `n` pattern bytes, computed without allocating.
 pub fn pattern_checksum(n: u64) -> u64 {

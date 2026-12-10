@@ -404,7 +404,7 @@ fn fingerprint(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
         return Some(hash);
     }
     // FNV-1a is stable across process restarts and requires no extra dependency.
-    let mut hash = 0xcbf29ce484222325_u64;
+    let mut hash = vivarium_core::history::FNV1A64_INIT;
     let mut buffer = [0; 8192];
     let mut reader = (&mut file).take(MAX_SIZE + 1);
     let mut len = 0;
@@ -414,9 +414,7 @@ fn fingerprint(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
             break;
         }
         len += count as u64;
-        for byte in &buffer[..count] {
-            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
-        }
+        hash = vivarium_core::history::fnv1a64_update(hash, &buffer[..count]);
     }
     if len != metadata.len() || key(&file.metadata().ok()?) != expected {
         return None;

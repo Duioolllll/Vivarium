@@ -1808,8 +1808,11 @@ fn log_eviction_manifest(record: &OwnershipRecord) {
     );
 }
 
+/// Longest accepted RPC request id (bytes); mirrors the session-id cap.
+const MAX_REQUEST_ID_LEN: usize = 128;
+
 fn validate_request_id(request_id: Option<&str>) -> Result<(), RpcError> {
-    if request_id.is_some_and(|id| id.is_empty() || id.len() > 128) {
+    if request_id.is_some_and(|id| id.is_empty() || id.len() > MAX_REQUEST_ID_LEN) {
         return Err(RpcError::invalid());
     }
     Ok(())

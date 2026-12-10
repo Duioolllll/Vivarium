@@ -527,6 +527,31 @@ pub trait ProviderAdapter: Send + Sync {
     fn stop_plan(&self) -> StopPlan;
 }
 
+/// Ids of every adapter shipped in this crate, in a stable order.
+pub const ADAPTER_IDS: [&str; 9] = [
+    "generic", "codex", "opencode", "claude", "gemini", "copilot", "qwen", "cursor", "aider",
+];
+
+/// Look up an adapter by id in its default shape (D50: callers select by
+/// id and never branch on provider names). Shapes that need per-launch
+/// settings (e.g. Codex `with_notify`) are built by the caller through the
+/// adapter's own constructors.
+pub fn adapter(id: &str) -> Option<Box<dyn ProviderAdapter>> {
+    let adapter: Box<dyn ProviderAdapter> = match id {
+        "generic" => Box::new(GenericAdapter),
+        "codex" => Box::new(codex::CodexAdapter::new()),
+        "opencode" => Box::new(opencode::OpencodeAdapter::new()),
+        "claude" => Box::new(claude::ClaudeAdapter::new()),
+        "gemini" => Box::new(gemini::GeminiAdapter::new()),
+        "copilot" => Box::new(copilot::CopilotAdapter::new()),
+        "qwen" => Box::new(qwen::QwenAdapter::new()),
+        "cursor" => Box::new(cursor::CursorAdapter::new()),
+        "aider" => Box::new(aider::AiderAdapter::new()),
+        _ => return None,
+    };
+    Some(adapter)
+}
+
 /// The `generic` adapter for user-defined CLIs (P-5, D50): L1 works
 /// (launch any executable), every L2 capability is
 /// [`Capability::Unsupported`], no events, no sessions, signal stop plan.
@@ -867,5 +892,14 @@ mod tests {
             err.to_string(),
             "session resume for provider adapter `codex` is not verified yet"
         );
+    }
+
+    #[test]
+    fn registry_ids_match_adapters() {
+        for id in ADAPTER_IDS {
+            let adapter = adapter(id).expect("registered adapter");
+            assert_eq!(adapter.id(), id);
+        }
+        assert!(adapter("unknown").is_none());
     }
 }

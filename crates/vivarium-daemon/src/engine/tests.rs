@@ -3919,7 +3919,7 @@ fn exec_prepare_claims_one_reservation_and_reconcile_releases_it() {
     assert_eq!(reservation_id, format!("exec-{agent_id}"));
     assert_eq!(prepared["unit"], format!("agent-{agent_id}.scope"));
     assert_eq!(prepared["slice"], "vivarium.slice");
-    assert_eq!(prepared["reserved_bytes"], 256 * MB);
+    assert_eq!(prepared["reserved_bytes"], 256 * MIB);
     assert_eq!(prepared["generation"], 3); // create(gen1) -> fit(2) -> claim(3)
     assert_eq!(prepared["owner_nonce"].as_str().unwrap().len(), 64);
     assert_eq!(prepared["adapter"], "codex");
@@ -3944,7 +3944,7 @@ fn exec_prepare_claims_one_reservation_and_reconcile_releases_it() {
     );
     let sample = engine.sample_admission_memory();
     let memory = engine.admission.check_memory(&sample, Some(MB));
-    assert_eq!(memory.external.get(&reservation_id), Some(&(256 * MB)));
+    assert_eq!(memory.external.get(&reservation_id), Some(&(256 * MIB)));
 
     // Idempotent retry claims nothing new and keeps one row.
     let Reply::Value(replayed) = engine.handle(0, "exec.prepare", params).unwrap() else {

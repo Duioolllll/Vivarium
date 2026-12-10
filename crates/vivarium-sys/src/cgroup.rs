@@ -896,6 +896,21 @@ mod tests {
             finite_ancestor_at(root, "/user.slice/user-1000.slice/app.scope"),
             Ok(true)
         );
+        // Restored from the pre-exec3a walk test: a finite memory.high
+        // on the leaf itself counts, resetting it to max clears it, and
+        // the cgroup root has no finite ancestor.
+        fs::write(user.join("memory.max"), "max").unwrap();
+        fs::write(leaf.join("memory.high"), "500").unwrap();
+        assert_eq!(
+            finite_ancestor_at(root, "/user.slice/user-1000.slice/app.scope"),
+            Ok(true)
+        );
+        fs::write(leaf.join("memory.high"), "max").unwrap();
+        assert_eq!(
+            finite_ancestor_at(root, "/user.slice/user-1000.slice/app.scope"),
+            Ok(false)
+        );
+        assert_eq!(finite_ancestor_at(root, "/"), Ok(false));
         // Unreadable limit file: fail closed (Err), never "not finite".
         use std::os::unix::fs::PermissionsExt;
         fs::write(user.join("memory.max"), "1000").unwrap();

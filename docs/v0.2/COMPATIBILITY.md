@@ -50,6 +50,7 @@ v0.1 공개 인터페이스를 golden fixture로 고정한다. 이후 변경이 
 ## `vivarium exec` 지원 상태와 systemd 버전 (D95, D96)
 
 - `vivarium exec` Standalone × InPlaceExec × {Stdio, Tty}: **1단계 완료, 완전 지원 아님.** 실제 systemd/cgroup 끝단 테스트(D93 격리 환경)가 통과하기 전까지 지원 상태로 표시하지 않는다.
+- **알려진 결함 (2026-12-11 리뷰, 1단계 코드):** `exec.prepare`가 `T - H` 상한만 확인한다. admission 공식 `A - H - Σmax(0, R_i - U_i) ≥ R_new`와 pressure 차단은 확인하지 않는다. 따라서 메모리를 초과 예약할 수 있다. exec3에서 고칠 때까지 실제 작업에 쓰지 않는다.
 - `systemd-run --scope`의 명령줄 환경변수 확장:
 
 | systemd 버전 | 확장 동작 | argv 보존 방식 | 검증 |

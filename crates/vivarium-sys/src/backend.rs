@@ -398,25 +398,65 @@ fn finite(text: &str) -> Option<u64> {
     }
 }
 
-fn read_core_limits(abs: &Path) -> DomainLimits {
-    let read = |name: &str| fs::read_to_string(abs.join(name)).ok();
-    let cpu_max = read("cpu.max").and_then(|text| {
-        let mut parts = text.split_whitespace();
-        let quota = parts.next()?;
-        let period: u64 = parts.next()?.parse().ok()?;
-        (quota != "max")
-            .then(|| quota.parse().ok())
-            .flatten()
-            .map(|q| (q, period))
-    });
-    DomainLimits {
-        memory_high_bytes: read("memory.high").and_then(|t| finite(&t)),
-        memory_max_bytes: read("memory.max").and_then(|t| finite(&t)),
-        memory_swap_max_bytes: read("memory.swap.max").and_then(|t| finite(&t)),
-        cpu_max,
-        cpu_weight: read("cpu.weight").and_then(|t| t.trim().parse().ok()),
-        pids_max: read("pids.max").and_then(|t| finite(&t)),
+fn read_core_limits(abs: &Path) -> Result<DomainLimits, PlatformError> {
+    // Absent knob file (controller inactive) reads as unset; any other
+    // read failure or unparseable content is an Err, never silently
+    // merged into None (= unlimited) (item 4).
+    fn read_knob(abs: &Path, name: &str) -> Result<Option<String>, PlatformError> {
+        match fs::read_to_string(abs.join(name)) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_error(&abs.join(name), error)),
+        }
     }
+    fn finite_knob(abs: &Path, name: &str) -> Result<Option<u64>, PlatformError> {
+        match read_knob(abs, name)? {
+            None => Ok(None),
+            Some(text) => match text.trim() {
+                "max" => Ok(None),
+                value => value
+                    .parse()
+                    .map(Some)
+                    .map_err(|_| other(format!("{name} has invalid value {value:?}"))),
+            },
+        }
+    }
+    let cpu_max = match read_knob(abs, "cpu.max")? {
+        None => None,
+        Some(text) => {
+            let mut parts = text.split_whitespace();
+            let quota = parts.next().ok_or_else(|| other("cpu.max is empty"))?;
+            let period: u64 = parts
+                .next()
+                .ok_or_else(|| other("cpu.max has no period"))?
+                .parse()
+                .map_err(|_| other("cpu.max period is invalid"))?;
+            if quota == "max" {
+                None
+            } else {
+                let quota: u64 = quota
+                    .parse()
+                    .map_err(|_| other("cpu.max quota is invalid"))?;
+                Some((quota, period))
+            }
+        }
+    };
+    let cpu_weight = match read_knob(abs, "cpu.weight")? {
+        None => None,
+        Some(text) => Some(
+            text.trim()
+                .parse()
+                .map_err(|_| other(format!("cpu.weight is invalid: {:?}", text.trim())))?,
+        ),
+    };
+    Ok(DomainLimits {
+        memory_high_bytes: finite_knob(abs, "memory.high")?,
+        memory_max_bytes: finite_knob(abs, "memory.max")?,
+        memory_swap_max_bytes: finite_knob(abs, "memory.swap.max")?,
+        cpu_max,
+        cpu_weight,
+        pids_max: finite_knob(abs, "pids.max")?,
+    })
 }
 
 fn domain_abs(domain: &DomainId) -> Result<PathBuf, PlatformError> {
@@ -454,7 +494,7 @@ fn apply_limits_pinned(
     cgroup::apply_limits(&dir.path(), &limits_to_core(limits))?;
     Ok(EffectiveLimits {
         requested: limits.clone(),
-        effective: read_core_limits(&dir.path()),
+        effective: read_core_limits(&dir.path())?,
         bound_by: None,
     })
 }
@@ -578,25 +618,35 @@ fn pressure_sample_at(abs: &Path, domain: &DomainId) -> DomainPressureSample {
     let number = |name: &str| read(name).and_then(|t| t.trim().parse().ok());
     let events = read("memory.events").unwrap_or_default();
     let event = |key: &str| procfs::metric(procfs::keyed_u64(&events, key));
+    // Either limit file unreadable (or unparseable) makes the effective
+    // limit Unavailable: the readable one alone must never masquerade as
+    // the binding limit. Both present and "max" keeps the documented
+    // Value(u64::MAX) unlimited sentinel.
+    enum LimitRead {
+        Unlimited,
+        Finite(u64),
+        Unavailable,
+    }
+    let limit_read = |text: &str| match text.trim() {
+        "max" => LimitRead::Unlimited,
+        value => match value.parse() {
+            Ok(bytes) => LimitRead::Finite(bytes),
+            Err(_) => LimitRead::Unavailable,
+        },
+    };
     let effective_limit = match (read("memory.max"), read("memory.high")) {
-        (None, None) => Metric::Unavailable,
-        (max, high) => {
-            let limits: Vec<u64> = [max, high]
-                .into_iter()
-                .flatten()
-                .filter_map(|t| finite(&t))
-                .collect();
-            if limits.is_empty() {
-                let any_file = read("memory.max").is_some() || read("memory.high").is_some();
-                if any_file {
-                    Metric::Value(u64::MAX) // both read back "max": unlimited
-                } else {
+        (Some(max), Some(high)) => {
+            match (limit_read(&max), limit_read(&high)) {
+                (LimitRead::Unavailable, _) | (_, LimitRead::Unavailable) => {
                     Metric::Unavailable
                 }
-            } else {
-                Metric::Value(*limits.iter().min().unwrap())
+                (LimitRead::Unlimited, LimitRead::Unlimited) => Metric::Value(u64::MAX),
+                (LimitRead::Finite(a), LimitRead::Unlimited) => Metric::Value(a),
+                (LimitRead::Unlimited, LimitRead::Finite(b)) => Metric::Value(b),
+                (LimitRead::Finite(a), LimitRead::Finite(b)) => Metric::Value(a.min(b)),
             }
         }
+        _ => Metric::Unavailable,
     };
     DomainPressureSample {
         domain: domain.clone(),
@@ -1477,6 +1527,54 @@ mod contract_tests {
             probe_allow_parent_limit_escape: false,
             probe_delegated_roots: Vec::new(),
         }
+    }
+
+    #[test]
+    fn pressure_sample_one_unreadable_limit_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let domain = DomainId("/fake".to_owned());
+        // Finite max, high file missing: must be Unavailable, never the
+        // finite max masquerading as the effective limit.
+        fs::write(root.join("memory.max"), "1048576\n").unwrap();
+        fs::write(root.join("memory.current"), "100\n").unwrap();
+        fs::write(root.join("memory.events"), "").unwrap();
+        let sample = pressure_sample_at(root, &domain);
+        assert_eq!(sample.effective_limit_bytes, Metric::Unavailable);
+        // Unlimited max + missing high: still Unavailable, not Value(MAX).
+        fs::write(root.join("memory.max"), "max\n").unwrap();
+        let sample = pressure_sample_at(root, &domain);
+        assert_eq!(sample.effective_limit_bytes, Metric::Unavailable);
+        // Both present and unlimited: documented Value(MAX) sentinel.
+        fs::write(root.join("memory.high"), "max\n").unwrap();
+        let sample = pressure_sample_at(root, &domain);
+        assert_eq!(sample.effective_limit_bytes, Metric::Value(u64::MAX));
+        // Both finite: the smaller wins.
+        fs::write(root.join("memory.max"), "2048\n").unwrap();
+        fs::write(root.join("memory.high"), "1024\n").unwrap();
+        let sample = pressure_sample_at(root, &domain);
+        assert_eq!(sample.effective_limit_bytes, Metric::Value(1024));
+    }
+
+    #[test]
+    fn read_core_limits_propagates_errors_instead_of_unlimited() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Absent knobs read as unset (controller inactive), not errors.
+        let limits = read_core_limits(root).unwrap();
+        assert_eq!(limits.memory_max_bytes, None);
+        // "max" is unlimited; a finite value round-trips.
+        fs::write(root.join("memory.max"), "max\n").unwrap();
+        fs::write(root.join("memory.high"), "2048\n").unwrap();
+        let limits = read_core_limits(root).unwrap();
+        assert_eq!(limits.memory_max_bytes, None);
+        assert_eq!(limits.memory_high_bytes, Some(2048));
+        // Garbage content is an error, never silently unlimited.
+        fs::write(root.join("memory.max"), "garbage\n").unwrap();
+        assert!(read_core_limits(root).is_err());
+        fs::write(root.join("memory.max"), "max\n").unwrap();
+        fs::write(root.join("cpu.weight"), "heavy\n").unwrap();
+        assert!(read_core_limits(root).is_err());
     }
 
     #[test]

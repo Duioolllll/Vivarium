@@ -290,6 +290,22 @@ pub(crate) fn resume_outcome(
     }
 }
 
+/// Build a launch argv carrying a fresh caller-provided session id.
+/// Returns the argv and the generated id, or `None` when no id could
+/// be generated or the adapter refused the request (the caller then
+/// keeps the v0.1 argv and records no session id for the run).
+pub(crate) fn caller_provided_launch(
+    adapter: &dyn ProviderAdapter,
+    cmd: &str,
+    worktree: &Path,
+) -> Option<(Vec<String>, String)> {
+    let session_id = generated_session_id()?;
+    let plan = adapter
+        .build(&launch_request(cmd, worktree, Some(session_id.clone())))
+        .ok()?;
+    Some((plan.argv, session_id))
+}
+
 /// Generate a fresh caller-provided session id (UUIDv4-shaped, from
 /// `getrandom`). Returns `None` only when the OS RNG is unavailable;
 /// the id always passes [`validate_session_id`].

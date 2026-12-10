@@ -1909,9 +1909,104 @@ fn launch<B: Backend>(
     };
     store.prepare_launch(&agent.id, &worktree)?;
     check_cancelled(token)?;
-    let (shim_dir, argv) =
+    let (shim_dir, mut argv) =
         prepare_command(&paths.runtime, &worktree, &agent.id, &config, provider)?;
     check_cancelled(token)?;
+    // W-4: provider session handling. Only the providers module talks
+    // to adapters. For every shipped adapter (session source
+    // Unavailable, resume NotSupported) argv stays exactly the v0.1
+    // argv prepared above; the decision is still recorded so the user
+    // can see why the restart is a process re-run.
+    let adapter = crate::providers::adapter_for(&agent.provider);
+    let caller_provided = matches!(
+        adapter.session().source,
+        vivarium_providers::SessionIdSource::CallerProvided
+    );
+    type RestartRecordInput = (
+        vivarium_providers::RestartKind,
+        Option<vivarium_providers::ResumeUnsupported>,
+        crate::providers::WorkFileStatus,
+        Option<String>,
+    );
+    let mut restart_record: Option<RestartRecordInput> = None;
+    let mut run_session_id: Option<String> = None;
+    if let Some(pending) = agent.pending_restart {
+        let recorded = store.latest_session_id(&agent.id)?;
+        let outcome = crate::providers::resume_outcome(
+            adapter.as_ref(),
+            &provider.cmd,
+            &worktree,
+            recorded.as_deref(),
+        );
+        let crate::providers::RestartDecision {
+            kind,
+            plan,
+            diagnostic,
+            work_files,
+            rerun_allowed,
+        } = crate::providers::decide_restart(
+            &outcome,
+            recorded.as_deref(),
+            pending.work_files,
+            crate::providers::RestartPolicy::AllowProcessRerun,
+        );
+        eprintln!(
+            "vivarium: restart {} kind={} work_files={}{}",
+            agent.id,
+            crate::providers::restart_kind_name(kind),
+            work_files.as_str(),
+            diagnostic
+                .as_ref()
+                .map(|diagnostic| format!(" diagnostic={diagnostic}"))
+                .unwrap_or_default()
+        );
+        let mut resumed_session_id = None;
+        match kind {
+            vivarium_providers::RestartKind::SessionResume => {
+                let plan = plan.expect("a session resume carries its plan");
+                argv = plan.plan.argv;
+                resumed_session_id = recorded.clone();
+                run_session_id = recorded;
+            }
+            vivarium_providers::RestartKind::ProcessRerun => {
+                anyhow::ensure!(rerun_allowed, "session resume required but unavailable");
+                if caller_provided {
+                    match crate::providers::caller_provided_launch(
+                        adapter.as_ref(),
+                        &provider.cmd,
+                        &worktree,
+                    ) {
+                        Some((built, id)) => {
+                            argv = built;
+                            run_session_id = Some(id);
+                        }
+                        None => eprintln!(
+                            "vivarium: caller-provided session id unavailable for {}; launching without one",
+                            agent.id
+                        ),
+                    }
+                }
+            }
+        }
+        restart_record = Some((kind, diagnostic, work_files, resumed_session_id));
+        store.clear_pending_restart(&agent.id)?;
+        check_cancelled(token)?;
+    } else if caller_provided {
+        match crate::providers::caller_provided_launch(
+            adapter.as_ref(),
+            &provider.cmd,
+            &worktree,
+        ) {
+            Some((built, id)) => {
+                argv = built;
+                run_session_id = Some(id);
+            }
+            None => eprintln!(
+                "vivarium: caller-provided session id unavailable for {}; launching without one",
+                agent.id
+            ),
+        }
+    }
     let (signature, _) = agent_signatures(&agent.repo, &agent.provider, provider)?;
     let binary = binary_identity(&worktree, &provider.cmd);
     let manual_max = matches!(
@@ -1954,6 +2049,21 @@ fn launch<B: Backend>(
                 // generation and the status file still matches the slot.
                 if let Ok(current) = store.agent(&record.agent) {
                     if let Some(seq) = current.launch.map(|launch| launch.seq) {
+                        // W-4: persist this launch's session id and
+                        // restart decision alongside the launch row.
+                        if let Some(session_id) = &run_session_id {
+                            store.record_session_id(seq, &record.agent, session_id)?;
+                        }
+                        if let Some((kind, diagnostic, work_files, resumed)) = &restart_record {
+                            store.record_restart(
+                                seq,
+                                &record.agent,
+                                *kind,
+                                diagnostic.as_ref(),
+                                *work_files,
+                                resumed.as_deref(),
+                            )?;
+                        }
                         let slot_dir = paths
                             .runtime
                             .join("p")

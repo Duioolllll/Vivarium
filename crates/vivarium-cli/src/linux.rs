@@ -12,9 +12,9 @@ use vivarium_sys::{worktree, LinuxPlatform};
 pub struct Linux(LinuxPlatform);
 
 impl Linux {
-    pub fn new(runtime: &Path) -> Result<Self> {
+    pub fn new(runtime: &Path, slice: &str) -> Result<Self> {
         Ok(Self(
-            LinuxPlatform::new(runtime.join("p"))
+            LinuxPlatform::new_with_slice(runtime.join("p"), slice)
                 .context("cannot initialize the Linux platform")?,
         ))
     }
@@ -161,14 +161,27 @@ fn local_admission_config() -> Result<AdmissionConfig> {
     Ok(Config::from_toml(contents.as_deref(), None)?.admission)
 }
 
+/// Configured slice name from the trusted global config (D93); any
+/// unreadable/invalid config falls back to the default for doctor.
+fn local_slice_name() -> String {
+    let Ok(path) = crate::init::save::config_path() else {
+        return vivarium_core::config::DEFAULT_SLICE_NAME.to_owned();
+    };
+    let contents = std::fs::read_to_string(&path).ok();
+    Config::from_toml(contents.as_deref(), None)
+        .map(|config| config.slice)
+        .unwrap_or_else(|_| vivarium_core::config::DEFAULT_SLICE_NAME.to_owned())
+}
+
 pub(crate) fn doctor_report(probe: DoctorProbe) -> DoctorReport {
     use vivarium_sys::{run_bounded, GIT_METADATA_TIMEOUT, TMUX_TIMEOUT};
 
     let standard = matches!(probe, DoctorProbe::Standard);
+    let slice = local_slice_name();
     let (caps, admission_memory) = if standard {
-        vivarium_sys::doctor::report()
+        vivarium_sys::doctor::report_with_slice(&slice)
     } else {
-        vivarium_sys::doctor::report_with_timeout(PROBE_TIMEOUT)
+        vivarium_sys::doctor::report_with_timeout_and_slice(PROBE_TIMEOUT, &slice)
     };
     let git_timeout = if standard {
         GIT_METADATA_TIMEOUT

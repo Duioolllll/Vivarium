@@ -16,13 +16,29 @@ pub fn report() -> (Capabilities, Result<AdmissionSample, PlatformError>) {
     report_with_timeout(SYSTEMD_TIMEOUT)
 }
 
+/// [`report`] with an explicit slice name (D93).
+pub fn report_with_slice(slice: &str) -> (Capabilities, Result<AdmissionSample, PlatformError>) {
+    report_with_timeout_and_slice(SYSTEMD_TIMEOUT, slice)
+}
+
 /// Read the same host report with a shorter per-command probe deadline.
 pub fn report_with_timeout(
     timeout: std::time::Duration,
 ) -> (Capabilities, Result<AdmissionSample, PlatformError>) {
+    report_with_timeout_and_slice(timeout, cgroup::VIVARIUM_SLICE)
+}
+
+/// As [`report_with_timeout`] with an explicit slice name (D93).
+pub fn report_with_timeout_and_slice(
+    timeout: std::time::Duration,
+    slice: &str,
+) -> (Capabilities, Result<AdmissionSample, PlatformError>) {
     let (caps, group) = detect_with_group_timeout(timeout);
     let sample = procfs::host_memory().map(|host| {
-        AdmissionSample::from_cgroup(host, cgroup::admission_memory_limits(group.as_deref()))
+        AdmissionSample::from_cgroup(
+            host,
+            cgroup::admission_memory_limits(group.as_deref(), slice),
+        )
     });
     (caps, sample)
 }

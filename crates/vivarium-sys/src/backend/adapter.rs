@@ -58,6 +58,16 @@ impl CorePlatformAdapter<LinuxBackend> {
         })
     }
 
+    /// Like [`Self::new`] with an explicit slice name (D93).
+    pub fn new_with_slice(
+        state_dir: impl AsRef<Path>,
+        slice: impl Into<String>,
+    ) -> Result<Self, PlatformError> {
+        Ok(Self {
+            backend: LinuxBackend::new_with_slice(state_dir, slice)?,
+        })
+    }
+
     pub fn with_process_group_fallback(self) -> Self {
         Self {
             backend: self.backend.with_process_group_fallback(),

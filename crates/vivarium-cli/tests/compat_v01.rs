@@ -993,7 +993,10 @@ fn names_match_runtime_and_sources() {
         format!("SOCKET_NAME: &str = \"{}\"", names["tmux_socket_name"]),
         format!("\"{}\"", names["pane_entrypoint"]),
         "tmux-{}".to_owned(),
-        format!("--slice={}", names["slice"]),
+        // D93: the slice name is threaded from the trusted global
+        // config (default `vivarium.slice`, pinned in cgroup.rs above);
+        // tmux.rs formats `--slice={slice}` instead of a literal.
+        "--slice={slice}".to_owned(),
     ] {
         assert!(tmux.contains(&needle), "tmux.rs lacks {needle}");
     }

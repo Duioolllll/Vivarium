@@ -17,6 +17,8 @@ use crate::procfs::{self, keyed_u64, metric};
 use crate::{io_error, other, unavailable};
 
 pub const MOUNT: &str = "/sys/fs/cgroup";
+/// Default slice name (D93); the daemon threads the configured value
+/// everywhere instead of reading this constant at call sites.
 pub const VIVARIUM_SLICE: &str = "vivarium.slice";
 pub(crate) const MANAGER: &str = "manager";
 pub(crate) const WORKLOAD: &str = "workload";
@@ -86,9 +88,10 @@ pub(crate) fn controllers(path: &Path) -> BTreeSet<String> {
 /// surviving ancestor's usage includes any other workloads sharing its limit.
 pub(crate) fn admission_memory_limits(
     manager: Option<&Path>,
+    slice: &str,
 ) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
     let manager = manager.ok_or_else(|| unavailable("Vivarium cgroup hierarchy"))?;
-    memory_limits(&manager.join(VIVARIUM_SLICE), Path::new(MOUNT))
+    memory_limits(&manager.join(slice), Path::new(MOUNT))
 }
 
 fn memory_limits(slice: &Path, root: &Path) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {

@@ -13,6 +13,25 @@ pub const REPO_PATH: &str = ".vivarium/vivarium.toml";
 pub const MB: u64 = 1_000_000;
 pub const MIN_MEMORY_MAX_MB: u64 = 64;
 pub const MIN_CPU_MAX_CORES: f64 = 0.05;
+/// Default Vivarium slice unit name (D93). The trusted global config may
+/// replace it (`slice = "vvtest-x.slice"`); a repository config may not.
+pub const DEFAULT_SLICE_NAME: &str = "vivarium.slice";
+
+/// A slice setting is exactly one systemd slice unit name: a non-empty
+/// stem of `[A-Za-z0-9_.:-]` not starting with `.`/`-`, ending in
+/// `.slice`. Paths, `..` and empty stems are refused so the value can
+/// never escape the user manager's slice hierarchy.
+pub fn valid_slice_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".slice") else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.starts_with(['.', '-'])
+        && !stem.contains("..")
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -60,6 +79,8 @@ pub struct Config {
     pub worktree: WorktreeConfig,
     /// Let the daemon stop a workload without a checkpoint under critical memory pressure.
     pub allow_eviction_without_checkpoint: bool,
+    /// Vivarium slice unit name (D93), trusted-global-config only.
+    pub slice: String,
 }
 
 impl Default for Config {
@@ -87,6 +108,7 @@ impl Default for Config {
             )]),
             worktree: WorktreeConfig::default(),
             allow_eviction_without_checkpoint: false,
+            slice: DEFAULT_SLICE_NAME.to_owned(),
         }
     }
 }
@@ -724,6 +746,7 @@ impl Config {
                     .all(|agent| !agent.cmd.trim().is_empty()),
                 "agents.*.cmd",
             ),
+            (valid_slice_name(&self.slice), "slice"),
         ] {
             if !valid {
                 return Err(ConfigError::Invalid(key));
@@ -817,7 +840,8 @@ fn validate_repo_keys<'a>(
             | "scheduler"
             | "pressure"
             | "history"
-            | "allow_eviction_without_checkpoint"]
+            | "allow_eviction_without_checkpoint"
+            | "slice"]
             | ["agents", _, "cmd" | "hooks" | "priority" | "cpu_weight"]
             | ["gate", "build", "tokens" | "timeout_policy" | "fail_open"] => {
                 let mut value = value;
@@ -1157,6 +1181,38 @@ mod tests {
         "gate.build.timeout_policy = 'retryable'",
         "gate.build.timeout_policy"
     );
+    rejects_global_only!(rejects_repo_slice, "slice = 'vvtest-evil.slice'", "slice");
+
+    #[test]
+    fn slice_name_defaults_and_global_override_validate() {
+        assert_eq!(
+            Config::from_toml(None, None).unwrap().slice,
+            DEFAULT_SLICE_NAME
+        );
+        let config = Config::from_toml(Some("slice = 'vvtest-p2.slice'"), None).unwrap();
+        assert_eq!(config.slice, "vvtest-p2.slice");
+        // A repo value is refused (above macro) and can never win over
+        // the global one even if key validation were bypassed: the
+        // merged overlay's slice is not applied by `apply_repo`.
+        assert_eq!(
+            Config::from_toml(Some("slice = 'vvtest-p2.slice'"), Some(""))
+                .unwrap()
+                .slice,
+            "vvtest-p2.slice"
+        );
+        for invalid in [
+            "slice = ''",
+            "slice = 'slice'",
+            "slice = '.slice'",
+            "slice = '-x.slice'",
+            "slice = 'a/b.slice'",
+            "slice = '../x.slice'",
+            "slice = 'a..b.slice'",
+        ] {
+            assert!(Config::from_toml(Some(invalid), None).is_err(), "{invalid}");
+            assert!(Config::from_toml(None, Some(invalid)).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn rejects_unknown_fields_in_both_layers() {

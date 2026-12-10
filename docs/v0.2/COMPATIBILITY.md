@@ -44,3 +44,4 @@ v0.1 공개 인터페이스를 golden fixture로 고정한다. 이후 변경이 
 | 날짜 | 변경 | 근거/마이그레이션 |
 |---|---|---|
 | 2026-12-10 | 없음 (최초 고정, `feat/v0.2` @ `9b8f226`에서 통과) | — |
+| 2026-12-10 | D93: slice 이름 설정화. 기본값 `vivarium.slice` 불변, 신뢰된 전역 설정 `slice` 키로만 변경 가능(저장소 설정은 `can only be set in the global config` 거부). tmux.rs의 `--slice=vivarium.slice` 리터럴 핀을 `--slice={slice}` 포맷 핀으로 교체하고 기본값은 cgroup.rs 상수 핀으로 유지 | 사용자 승인 D93; additive 키라 기존 v0.1 설정 파싱은 불변 |

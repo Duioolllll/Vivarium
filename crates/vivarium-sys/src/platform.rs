@@ -32,6 +32,9 @@ pub struct LinuxBackend {
     capabilities: Capabilities,
     manager_group: Option<PathBuf>,
     records: Mutex<BTreeMap<AgentId, OwnershipRecord>>,
+    /// Configured Vivarium slice unit name (D93); threaded to every
+    /// scope/admission call. Never read from the environment.
+    slice: String,
 }
 
 impl LinuxBackend {
@@ -43,11 +46,39 @@ impl LinuxBackend {
         Self::with_pane_executable(state_dir, executable)
     }
 
+    /// Like [`Self::new`] with an explicit slice name (D93).
+    pub fn new_with_slice(
+        state_dir: impl AsRef<Path>,
+        slice: impl Into<String>,
+    ) -> Result<Self, PlatformError> {
+        let executable =
+            env::current_exe().map_err(|e| io_error(Path::new("/proc/self/exe"), e))?;
+        Self::with_pane_executable_and_slice(state_dir, executable, slice)
+    }
+
+    /// The configured slice unit name.
+    pub fn slice_name(&self) -> &str {
+        &self.slice
+    }
+
     /// Use a different executable that dispatches to [crate::pane_entrypoint].
     pub fn with_pane_executable(
         state_dir: impl AsRef<Path>,
         executable: impl AsRef<Path>,
     ) -> Result<Self, PlatformError> {
+        Self::with_pane_executable_and_slice(state_dir, executable, cgroup::VIVARIUM_SLICE)
+    }
+
+    /// [`Self::with_pane_executable`] with an explicit slice name (D93).
+    pub fn with_pane_executable_and_slice(
+        state_dir: impl AsRef<Path>,
+        executable: impl AsRef<Path>,
+        slice: impl Into<String>,
+    ) -> Result<Self, PlatformError> {
+        let slice = slice.into();
+        if !vivarium_core::config::valid_slice_name(&slice) {
+            return Err(other(format!("invalid slice name {slice:?}")));
+        }
         let state = private_dir(state_dir.as_ref(), true)?;
         let executable =
             fs::canonicalize(executable.as_ref()).map_err(|e| io_error(executable.as_ref(), e))?;
@@ -76,6 +107,7 @@ impl LinuxBackend {
             capabilities,
             manager_group,
             records: Mutex::new(BTreeMap::new()),
+            slice,
         })
     }
 
@@ -216,7 +248,7 @@ impl LinuxBackend {
     ) -> Result<bool, PlatformError> {
         // Older versions deleted receipts after bootstrap failure. A delegated
         // scope still provides independent evidence of any remaining processes.
-        let suffix = Path::new(cgroup::VIVARIUM_SLICE)
+        let suffix = Path::new(&self.slice)
             .join(tmux::unit(&record.agent))
             .join(cgroup::WORKLOAD);
         let scope = cgroup::absolute(&record.cgroup).and_then(|pane| {
@@ -803,7 +835,7 @@ impl LinuxBackend {
     ) -> Result<Slot, PlatformError> {
         let token = format!("{}-{}", self.namespace, random_hex()?);
         let scoped = self.capabilities.delegated_memory;
-        let session = tmux::create(dir, &self.executable, agent, &token, scoped)?;
+        let session = tmux::create(dir, &self.executable, agent, &token, scoped, &self.slice)?;
         let pane = tmux::pane(dir, &session)?;
         let initial = procfs::evidence(pane.pane_pid)?
             .ok_or_else(|| other("tmux pane exited during setup"))?;
@@ -820,7 +852,7 @@ impl LinuxBackend {
             ));
         }
         let scope = if scoped {
-            let root = scope_of(agent, initial.cgroup.as_deref())?;
+            let root = scope_of(agent, initial.cgroup.as_deref(), &self.slice)?;
             let group = cgroup::create_layout(&root, pane.server_pid, pane.pane_pid, limits)?;
             let agent_group = group.join(cgroup::AGENT);
             Some(Scope {
@@ -1000,7 +1032,11 @@ fn load_owned(dir: &Path, agent: &AgentId) -> Result<Slot, PlatformError> {
         .map_err(|err| refused(agent, err))
 }
 
-fn scope_of(agent: &AgentId, relative: Option<&str>) -> Result<PathBuf, PlatformError> {
+fn scope_of(
+    agent: &AgentId,
+    relative: Option<&str>,
+    slice: &str,
+) -> Result<PathBuf, PlatformError> {
     let unit = tmux::unit(agent);
     let group = relative
         .and_then(cgroup::absolute)
@@ -1009,7 +1045,7 @@ fn scope_of(agent: &AgentId, relative: Option<&str>) -> Result<PathBuf, Platform
         && group
             .parent()
             .and_then(Path::file_name)
-            .is_some_and(|name| name == cgroup::VIVARIUM_SLICE)
+            .is_some_and(|name| name == slice)
         && fs::metadata(&group).is_ok_and(|metadata| metadata.uid() == crate::uid());
     if !valid {
         return Err(refused(
@@ -1039,7 +1075,7 @@ impl LinuxBackend {
     pub(crate) fn platform_admission_limits(
         &self,
     ) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
-        cgroup::admission_memory_limits(self.manager_group.as_deref())
+        cgroup::admission_memory_limits(self.manager_group.as_deref(), &self.slice)
     }
 
     pub(crate) fn platform_host_psi(

@@ -25,6 +25,9 @@ use vivarium_core::history::{
     active_bound, quantile, BinaryIdentity, CommandSignature, SampleOutcome,
 };
 use vivarium_core::pressure::PressureController;
+use vivarium_core::runtime_model::{
+    ExecutionMode, IoMode, Launch as LaunchKindModel, Placement, RpcErrorCode,
+};
 use vivarium_core::{
     AgentId, AgentState, Capabilities, CgroupUsage, Event, HostMemory, Limits, MemoryEvents,
     Metric, OwnershipRecord, Platform, Priority, MIB,
@@ -37,9 +40,12 @@ use vivarium_sys::worktree::{
 use crate::integration::{
     binary_identity, executable, load_config, prepare_command, retire_shims, Paths, RETIRED_SHIMS,
 };
-use crate::providers::{PendingRestart, WorkFileStatus};
+use crate::providers::{adapter_id_for, PendingRestart, WorkFileStatus};
 use crate::rpc::{Message, Reply, RpcError, Socket};
-use crate::store::{Agent, FinishedSample, StopIntent, Store, Throttle};
+use crate::store::{
+    Agent, FinishedSample, NewReservation, ReservationError, StopIntent, Store, Throttle,
+    RESERVATION_TTL_DEFAULT_S,
+};
 use work::{skip_busy, Busy, Flight, Workers};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
@@ -176,6 +182,41 @@ pub trait Backend: Send + Sync + 'static {
         bail!("cannot read terminal output")
     }
     fn attach(&self, record: &OwnershipRecord, term: &str) -> Command;
+    /// Standalone placement probe for `vivarium exec` (ARCH §2.1/§2.6):
+    /// the frozen diagnostic code refusing this caller, if any. The
+    /// default is the real Linux probe; test backends override it.
+    fn exec_refusal(&self, pid: u32, program: &str) -> Option<&'static str> {
+        vivarium_sys::cgroup::standalone_refusal_code(pid, program)
+    }
+    /// Positive-evidence end check for an InPlaceExec workload: the
+    /// recorded main process is gone/mismatched AND its cgroup is gone
+    /// or empty. The default reads /proc + cgroupfs; tests override.
+    fn exec_workload_ended(
+        &self,
+        root_pid: Option<u32>,
+        root_start_ticks: Option<u64>,
+        boot_id: Option<&str>,
+        cgroup: Option<&str>,
+    ) -> bool {
+        let Some(pid) = root_pid else {
+            return true;
+        };
+        let boot_now = vivarium_sys::ownership::boot_id().unwrap_or_default();
+        if boot_id.is_some_and(|boot| boot != boot_now) {
+            return true;
+        }
+        let alive = vivarium_sys::procfs::evidence(pid)
+            .ok()
+            .flatten()
+            .is_some_and(|evidence| Some(evidence.process.start_ticks) == root_start_ticks);
+        if alive {
+            return false;
+        }
+        match cgroup {
+            Some(group) => !matches!(vivarium_sys::cgroup::populated_of(group), Some(true)),
+            None => true,
+        }
+    }
 }
 
 pub struct Launch<'a> {
@@ -410,6 +451,110 @@ fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|_| RpcError::invalid())
 }
 
+/// One-line remedy text for an exec placement refusal (ARCH §2.6:
+/// stderr is `vivarium: refused: <code>: <detail>`).
+fn exec_refusal_detail(code: &str) -> &'static str {
+    match code {
+        "cgroup_v1" => "a unified cgroup v2 hierarchy is required",
+        "windows_binary" => "Windows executables cannot run under cgroup control; use the Linux build",
+        "no_systemd_user" => "no systemd user manager found; log in or enable lingering first",
+        "parent_limit_escape" => {
+            "the caller sits under a finite ancestor limit; run through the harness nested placement instead"
+        }
+        _ => "placement refused",
+    }
+}
+
+fn reservation_rpc(error: ReservationError) -> RpcError {
+    match &error {
+        ReservationError::LeaseMismatch(_) => RpcError::new(
+            RpcErrorCode::Lease.code(),
+            "lease token mismatch for exec reservation",
+        ),
+        ReservationError::IdempotencyConflict(key) => RpcError::new(
+            RpcErrorCode::IdempotencyConflict.code(),
+            format!("idempotency key reused with different parameters: {key}"),
+        ),
+        _ => RpcError::domain(error.to_string()),
+    }
+}
+
+fn random_hex(bytes: usize) -> Result<String> {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::getrandom(&mut buffer).map_err(|_| anyhow!("cannot generate random bytes"))?;
+    Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn exec_params_hash(agent: &str, worktree: &Path, pid: u32, reserve: u64) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in format!("{agent}:{}:{pid}:{reserve}", worktree.display()).bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_prepare_reply(
+    agent_id: &str,
+    reservation_id: &str,
+    generation: i64,
+    reserved_bytes: u64,
+    owner_nonce: String,
+    lease_token: String,
+    adapter: &str,
+    io_mode: String,
+    cgroup: String,
+) -> Value {
+    let agent = AgentId(agent_id.to_string());
+    json!({
+        "agent_id": agent_id,
+        "reservation_id": reservation_id,
+        "generation": generation,
+        "reserved_bytes": reserved_bytes,
+        "owner_nonce": owner_nonce,
+        "lease_token": lease_token,
+        "unit": vivarium_sys::tmux::unit(&agent),
+        "slice": vivarium_sys::cgroup::VIVARIUM_SLICE,
+        "cgroup": cgroup,
+        "adapter": adapter,
+        "io_mode": io_mode,
+        "placement": Placement::Standalone.as_str(),
+        "launch": LaunchKindModel::InPlaceExec.as_str(),
+    })
+}
+
+/// InPlace identity check (ARCH §3): pid + start ticks + boot id must
+/// match the recorded row and `VIVARIUM_OWNER_NONCE` in the workload
+/// environment must equal the DB nonce.
+fn exec_identity_matches(fields: &crate::store::OwnershipFields) -> bool {
+    let Some(pid) = fields.root_pid.and_then(|pid| u32::try_from(pid).ok()) else {
+        return false;
+    };
+    let Ok(Some(evidence)) = vivarium_sys::procfs::evidence(pid) else {
+        return false;
+    };
+    if Some(evidence.process.start_ticks) != fields.root_start_ticks.map(|ticks| ticks as u64) {
+        return false;
+    }
+    if fields
+        .boot_id
+        .as_deref()
+        .is_some_and(|boot| vivarium_sys::ownership::boot_id().ok().as_deref() != Some(boot))
+    {
+        return false;
+    }
+    let Some(nonce) = fields.owner_nonce.as_deref() else {
+        return false;
+    };
+    let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    environ
+        .split(|byte| *byte == 0)
+        .any(|entry| entry == format!("VIVARIUM_OWNER_NONCE={nonce}").as_bytes())
+}
+
 #[derive(Deserialize)]
 struct ById {
     id: AgentId,
@@ -451,6 +596,19 @@ struct Attach {
 struct Hook {
     id: AgentId,
     kind: String,
+}
+
+/// `vivarium exec` admission request (Standalone × InPlaceExec slice).
+/// `pid` is the wrapper process that will exec in place; `program` is
+/// the workload argv[0] as text (placement probing only).
+#[derive(Deserialize)]
+struct ExecPrepare {
+    agent: String,
+    worktree: PathBuf,
+    pid: u32,
+    program: String,
+    io_mode: String,
+    idempotency_key: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -637,6 +795,17 @@ impl<B: Backend> Engine<B> {
                 )?;
             }
         }
+        // Re-register live InPlaceExec reservations with admission
+        // accounting; tick reconciliation releases them on end evidence.
+        for fields in self.store.in_place_ownerships()? {
+            let reservation_id = format!("exec-{}", fields.agent.0);
+            if let Some(record) = self.store.reservation(&reservation_id)? {
+                if !record.state.is_terminal() {
+                    self.admission
+                        .set_external_reservation(reservation_id, record.reserved_bytes);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -679,6 +848,10 @@ impl<B: Backend> Engine<B> {
                 let Follow { after } = parse(params)?;
                 return Ok(Reply::Follow(after.max(0)));
             }
+            "exec.prepare" => {
+                let prepared = parse(params).and_then(|request| self.exec_prepare(request))?;
+                return Ok(Reply::Value(prepared));
+            }
             "gate.started" => {
                 self.start_build(client, parse(params)?)
                     .map_err(public_error)?;
@@ -707,6 +880,286 @@ impl<B: Backend> Engine<B> {
             _ => return Err(RpcError::new(-32601, "Method not found")),
         };
         Ok(Reply::Value(value))
+    }
+
+    /// Admission + reservation claim for `vivarium exec`
+    /// (Standalone × InPlaceExec, ARCH §2.4/§4, A-4): probe placement,
+    /// check capacity, create+fit+claim ONE persisted reservation
+    /// (claim never adds a second R_i), record the InPlace ownership
+    /// row, and register the reservation with admission accounting.
+    /// The caller then execs `systemd-run --scope` with the returned
+    /// unit and owner nonce; daemon tick tracking activates the
+    /// reservation and releases it only on positive end evidence.
+    fn exec_prepare(&mut self, request: ExecPrepare) -> Result<Value, RpcError> {
+        if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128 {
+            return Err(RpcError::invalid());
+        }
+        let io_mode = match request.io_mode.as_str() {
+            "tty" => IoMode::Tty,
+            "stdio" => IoMode::Stdio,
+            _ => return Err(RpcError::invalid()),
+        };
+        ExecutionMode::new(Placement::Standalone, LaunchKindModel::InPlaceExec, io_mode)
+            .map_err(|_| RpcError::invalid())?;
+        if let Some(code) = self.backend.exec_refusal(request.pid, &request.program) {
+            return Err(RpcError::new(
+                RpcErrorCode::PlacementRefused.code(),
+                format!("{code}: {}", exec_refusal_detail(code)),
+            ));
+        }
+        let adapter = adapter_id_for(&request.agent);
+        let config =
+            load_config(&self.paths.config, Some(&request.worktree)).map_err(public_error)?;
+        let reserve = config
+            .agents
+            .get(&request.agent)
+            .and_then(|provider| provider.memory_reserve_mb)
+            .map(|mb| mb * MIB)
+            .unwrap_or_else(|| config.admission.estimate_bytes(None));
+        let reserve = config.admission.floor_bytes(reserve).max(MIB);
+        let sample = self.sample_admission_memory();
+        let memory = self.admission.check_memory(&sample, Some(reserve));
+        if memory.exceeds_capacity(reserve) {
+            return Err(RpcError::new(
+                RpcErrorCode::Capacity.code(),
+                format!("capacity: {}", memory.capacity_diagnostic()),
+            ));
+        }
+        let now = chrono::Utc::now().timestamp();
+        let params_hash = exec_params_hash(&request.agent, &request.worktree, request.pid, reserve);
+        // One reservation per exec invocation. The idempotency key
+        // replays the same row instead of reserving twice (A-4).
+        let candidate = random_hex(6).map_err(public_error)?;
+        let mut agent_id = candidate.clone();
+        let (claimed, lease_token) = {
+            let reservation_id = format!("exec-{candidate}");
+            let lease_token = random_hex(16).map_err(public_error)?;
+            let record = self
+                .store
+                .create_reservation(
+                    NewReservation {
+                        id: Some(reservation_id),
+                        reserved_bytes: reserve,
+                        ttl_s: Some(RESERVATION_TTL_DEFAULT_S),
+                        lease_token_hash: Some(lease_token.clone()),
+                        idempotency_key: Some(request.idempotency_key.clone()),
+                        params_hash: Some(params_hash.clone()),
+                    },
+                    now,
+                )
+                .map_err(reservation_rpc)?;
+            // A replay returns the creation-time snapshot; re-read the
+            // row so progression is judged on current state.
+            let current = self
+                .store
+                .reservation(&record.id)
+                .map_err(reservation_rpc)?
+                .ok_or_else(|| RpcError::domain("exec reservation vanished"))?;
+            if let Some(original) = current.id.strip_prefix("exec-") {
+                agent_id = original.to_string();
+            }
+            if current.state != vivarium_core::runtime_model::ReservationState::Queued {
+                // Already claimed (idempotent retry): rebuild the reply
+                // from the persisted ownership row, claiming nothing new.
+                let agent = AgentId(agent_id.clone());
+                let fields = self
+                    .store
+                    .ownership_fields(&agent)
+                    .map_err(public_error)?
+                    .ok_or_else(|| RpcError::domain("exec ownership row missing"))?;
+                return Ok(exec_prepare_reply(
+                    &agent_id,
+                    &current.id,
+                    fields.generation,
+                    current.reserved_bytes,
+                    fields.owner_nonce.clone().unwrap_or_default(),
+                    current.lease_token_hash.clone().unwrap_or_default(),
+                    &adapter,
+                    request.io_mode.clone(),
+                    fields.cgroup.clone().unwrap_or_default(),
+                ));
+            }
+            let fitted = self
+                .store
+                .fit_reservation(&current.id, Some(current.generation), now)
+                .map_err(reservation_rpc)?;
+            let claimed = self
+                .store
+                .claim_reservation(
+                    &current.id,
+                    Some(&lease_token),
+                    Some(fitted.generation),
+                    now,
+                )
+                .map_err(reservation_rpc)?;
+            (claimed, lease_token)
+        };
+        let agent = AgentId(agent_id.clone());
+        let evidence = vivarium_sys::procfs::evidence(request.pid)
+            .ok()
+            .flatten()
+            .filter(|evidence| evidence.process.pid == request.pid);
+        let Some(evidence) = evidence else {
+            let _ = self.store.fail_reservation(
+                &claimed.id,
+                Some(claimed.generation),
+                now,
+                Some("caller vanished before exec".into()),
+            );
+            return Err(RpcError::domain("caller process vanished before exec"));
+        };
+        let boot_id = vivarium_sys::ownership::boot_id().map_err(|err| public_error(err.into()))?;
+        let owner_nonce = random_hex(32).map_err(public_error)?;
+        let unit = vivarium_sys::tmux::unit(&agent);
+        let cgroup = format!(
+            "/user.slice/user-{}.slice/{}/{unit}",
+            vivarium_sys::current_uid(),
+            vivarium_sys::cgroup::VIVARIUM_SLICE
+        );
+        if let Err(err) = self.store.record_in_place_ownership(
+            &agent,
+            claimed.generation,
+            &owner_nonce,
+            &boot_id,
+            request.pid,
+            evidence.process.start_ticks,
+            &cgroup,
+        ) {
+            let _ = self.store.fail_reservation(
+                &claimed.id,
+                Some(claimed.generation),
+                now,
+                Some("cannot record exec ownership".into()),
+            );
+            return Err(public_error(err));
+        }
+        self.admission
+            .set_external_reservation(claimed.id.clone(), reserve);
+        Ok(exec_prepare_reply(
+            &agent_id,
+            &claimed.id,
+            claimed.generation,
+            reserve,
+            owner_nonce,
+            lease_token,
+            &adapter,
+            request.io_mode.clone(),
+            cgroup,
+        ))
+    }
+
+    /// Daemon-side tracking of InPlaceExec workloads (1 s tick):
+    /// activate a reservation once the workload identity (pid, start
+    /// ticks, boot id, owner nonce in env) verifies in its scope
+    /// cgroup, filling the cgroup inode; release the reservation only
+    /// on positive end evidence from the backend.
+    pub(super) fn reconcile_execs(&mut self) {
+        let rows = match self.store.in_place_ownerships() {
+            Ok(rows) => rows,
+            Err(err) => {
+                eprintln!("vivarium: cannot scan exec ownership rows: {err}");
+                return;
+            }
+        };
+        let now = chrono::Utc::now().timestamp();
+        for fields in rows {
+            let reservation_id = format!("exec-{}", fields.agent.0);
+            let record = match self.store.reservation(&reservation_id) {
+                Ok(Some(record)) => record,
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!("vivarium: cannot read exec reservation: {err}");
+                    continue;
+                }
+            };
+            if record.state.is_terminal() {
+                continue;
+            }
+            if self.backend.exec_workload_ended(
+                fields.root_pid.and_then(|pid| u32::try_from(pid).ok()),
+                fields.root_start_ticks.map(|ticks| ticks as u64),
+                fields.boot_id.as_deref(),
+                fields.cgroup.as_deref(),
+            ) {
+                // Release: Active -> Released; Starting needs Stop
+                // then Exit through the frozen machine.
+                let mut current = record;
+                for _ in 0..3 {
+                    if current.state.is_terminal() {
+                        break;
+                    }
+                    match self.store.release_reservation(
+                        &reservation_id,
+                        Some(current.generation),
+                        now,
+                    ) {
+                        Ok(next) => current = next,
+                        Err(err) => {
+                            eprintln!("vivarium: cannot release exec reservation: {err}");
+                            break;
+                        }
+                    }
+                }
+                if current.state.is_terminal() {
+                    self.admission.release_external(&reservation_id);
+                    let event = Event {
+                        ts: timestamp(),
+                        agent: Some(fields.agent.clone()),
+                        kind: "exec".into(),
+                        from: None,
+                        to: None,
+                        reason: Some("workload_exit".into()),
+                        mem_mb: None,
+                        snapshot: None,
+                        count: None,
+                        errno: None,
+                        admission_memory: None,
+                        admission_total: None,
+                        admission_fallback_reason: None,
+                        diagnostic: None,
+                    };
+                    if let Err(err) = self.store.event(&event) {
+                        eprintln!("vivarium: cannot record exec exit event: {err}");
+                    }
+                }
+                continue;
+            }
+            // Still running: verify identity and activate/fill inode.
+            if record.state == vivarium_core::runtime_model::ReservationState::Starting
+                && exec_identity_matches(&fields)
+            {
+                if let Ok(activated) =
+                    self.store
+                        .activate_reservation(&reservation_id, Some(record.generation), now)
+                {
+                    self.admission
+                        .set_external_reservation(reservation_id.clone(), activated.reserved_bytes);
+                }
+            }
+            if fields.cgroup_inode.is_none() {
+                if let (Some(pid), Some(ticks)) = (
+                    fields.root_pid.and_then(|pid| u32::try_from(pid).ok()),
+                    fields.root_start_ticks,
+                ) {
+                    if let Ok(Some(evidence)) = vivarium_sys::procfs::evidence(pid) {
+                        if evidence.process.start_ticks == ticks as u64 {
+                            if let Some(group) = &evidence.cgroup {
+                                let unit = vivarium_sys::tmux::unit(&fields.agent);
+                                if group.rsplit('/').next() == Some(unit.as_str()) {
+                                    if let Some(inode) = vivarium_sys::cgroup::inode_of(group) {
+                                        let _ = self.store.fill_in_place_cgroup(
+                                            &fields.agent,
+                                            group,
+                                            inode,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn get(&self, id: &AgentId) -> Result<Agent> {

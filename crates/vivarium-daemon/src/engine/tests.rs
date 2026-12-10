@@ -59,6 +59,8 @@ struct FakeState {
     cpu_critical: bool,
     pressure_ticks: usize,
     block_launch: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    exec_refusal: Option<&'static str>,
+    exec_ended: bool,
     build_populated: Option<bool>,
     // W-4 e2e: actually exec the launch argv (mock-agent binary) and
     // record every argv for assertions.
@@ -466,6 +468,20 @@ impl Backend for FakePlatform {
     }
     fn attach(&self, _: &OwnershipRecord, _: &str) -> Command {
         Command::new("true")
+    }
+
+    fn exec_refusal(&self, _: u32, _: &str) -> Option<&'static str> {
+        self.0.lock().unwrap().exec_refusal
+    }
+
+    fn exec_workload_ended(
+        &self,
+        _: Option<u32>,
+        _: Option<u64>,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> bool {
+        self.0.lock().unwrap().exec_ended
     }
 }
 
@@ -3874,4 +3890,127 @@ fn evicted_agent_with_unsupported_resume_reruns_and_records_the_diagnostic() {
         "v1"
     );
     assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 2);
+}
+
+#[test]
+fn exec_prepare_claims_one_reservation_and_reconcile_releases_it() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = json!({
+        "agent": "codex",
+        "worktree": dir.path(),
+        "pid": sleeper.id(),
+        "program": "/bin/cat",
+        "io_mode": "stdio",
+        "idempotency_key": "exec-test-key-1",
+    });
+    let Reply::Value(prepared) = engine.handle(0, "exec.prepare", params.clone()).unwrap() else {
+        panic!("exec.prepare must return a value");
+    };
+    let agent_id = prepared["agent_id"].as_str().unwrap().to_string();
+    let reservation_id = prepared["reservation_id"].as_str().unwrap().to_string();
+    assert_eq!(reservation_id, format!("exec-{agent_id}"));
+    assert_eq!(prepared["unit"], format!("agent-{agent_id}.scope"));
+    assert_eq!(prepared["slice"], "vivarium.slice");
+    assert_eq!(prepared["reserved_bytes"], 256 * MIB);
+    assert_eq!(prepared["generation"], 3); // create(gen1) -> fit(2) -> claim(3)
+    assert_eq!(prepared["owner_nonce"].as_str().unwrap().len(), 64);
+    assert_eq!(prepared["adapter"], "codex");
+    assert_eq!(prepared["placement"], "standalone");
+    assert_eq!(prepared["launch"], "in_place_exec");
+
+    let rows = engine.store.reservations().unwrap();
+    assert_eq!(rows.len(), 1, "exactly one reservation (A-4)");
+    assert_eq!(rows[0].id, reservation_id);
+    assert_eq!(rows[0].state, ReservationState::Starting);
+    let fields = engine
+        .store
+        .ownership_fields(&AgentId(agent_id.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fields.leg, "in_place");
+    assert_eq!(fields.launch, "in_place_exec");
+    assert_eq!(fields.root_pid, Some(i64::from(sleeper.id())));
+    assert_eq!(
+        fields.owner_nonce.as_deref(),
+        prepared["owner_nonce"].as_str()
+    );
+    let sample = engine.sample_admission_memory();
+    let memory = engine.admission.check_memory(&sample, Some(MB));
+    assert_eq!(memory.external.get(&reservation_id), Some(&(256 * MIB)));
+
+    // Idempotent retry claims nothing new and keeps one row.
+    let Reply::Value(replayed) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("replay must return a value");
+    };
+    assert_eq!(replayed["reservation_id"], reservation_id);
+    assert_eq!(engine.store.reservations().unwrap().len(), 1);
+    assert_eq!(
+        engine
+            .store
+            .reservation(&reservation_id)
+            .unwrap()
+            .unwrap()
+            .generation,
+        3
+    );
+
+    // Alive workload: reconciliation must not release.
+    engine.reconcile_execs();
+    assert_eq!(
+        engine
+            .store
+            .reservation(&reservation_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ReservationState::Starting
+    );
+
+    // End evidence: release through the frozen machine.
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+    backend.0.lock().unwrap().exec_ended = true;
+    engine.reconcile_execs();
+    assert_eq!(
+        engine
+            .store
+            .reservation(&reservation_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ReservationState::Released
+    );
+    let sample = engine.sample_admission_memory();
+    let memory = engine.admission.check_memory(&sample, Some(MB));
+    assert!(!memory.external.contains_key(&reservation_id));
+}
+
+#[test]
+fn exec_prepare_refusal_creates_no_reservation() {
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().exec_refusal = Some("parent_limit_escape");
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let params = json!({
+        "agent": "codex",
+        "worktree": dir.path(),
+        "pid": std::process::id(),
+        "program": "/bin/cat",
+        "io_mode": "tty",
+        "idempotency_key": "exec-refused-key",
+    });
+    let err = engine.handle(0, "exec.prepare", params).unwrap_err();
+    assert_eq!(err.code, -32015);
+    assert!(err.message.starts_with("parent_limit_escape: "), "{err}");
+    assert!(engine.store.reservations().unwrap().is_empty());
 }

@@ -855,6 +855,99 @@ impl Store {
         Ok(row)
     }
 
+    /// Persist the InPlaceExec (Standalone) ownership row before the
+    /// workload execs (migration 8, `leg = in_place`). The cgroup inode
+    /// is filled later by daemon tracking (`fill_in_place_cgroup`) once
+    /// the scope exists.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_in_place_ownership(
+        &self,
+        agent: &AgentId,
+        generation: i64,
+        owner_nonce: &str,
+        boot_id: &str,
+        root_pid: u32,
+        root_start_ticks: u64,
+        cgroup: &str,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO agent_ownership
+                 (agent, generation, placement, launch, leg, owner_nonce,
+                  boot_id, cgroup_inode, host_cgroup, root_pid,
+                  root_start_ticks, cgroup)
+             VALUES (?1, ?2, 'standalone', 'in_place_exec', 'in_place',
+                     ?3, ?4, NULL, NULL, ?5, ?6, ?7)
+             ON CONFLICT (agent) DO UPDATE SET
+                 generation = excluded.generation,
+                 placement = excluded.placement,
+                 launch = excluded.launch,
+                 leg = excluded.leg,
+                 owner_nonce = excluded.owner_nonce,
+                 boot_id = excluded.boot_id,
+                 root_pid = excluded.root_pid,
+                 root_start_ticks = excluded.root_start_ticks,
+                 cgroup = excluded.cgroup",
+            params![
+                agent.0,
+                generation,
+                owner_nonce,
+                boot_id,
+                i64::from(root_pid),
+                root_start_ticks as i64,
+                cgroup,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every persisted InPlace ownership row (daemon tracking scans).
+    pub fn in_place_ownerships(&self) -> Result<Vec<OwnershipFields>> {
+        let mut statement = self.0.prepare(
+            "SELECT agent, generation, placement, launch, leg, owner_nonce,
+                    boot_id, cgroup_inode, host_cgroup, root_pid,
+                    root_start_ticks, cgroup
+             FROM agent_ownership WHERE leg = 'in_place' ORDER BY agent",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(OwnershipFields {
+                agent: AgentId(row.get(0)?),
+                generation: row.get(1)?,
+                placement: row.get(2)?,
+                launch: row.get(3)?,
+                leg: row.get(4)?,
+                owner_nonce: row.get(5)?,
+                boot_id: row.get(6)?,
+                cgroup_inode: row.get(7)?,
+                host_cgroup: row.get(8)?,
+                root_pid: row.get(9)?,
+                root_start_ticks: row.get(10)?,
+                cgroup: row.get(11)?,
+            })
+        })?;
+        let mut fields = Vec::new();
+        for row in rows {
+            fields.push(row?);
+        }
+        Ok(fields)
+    }
+
+    /// Record the actual scope cgroup path + inode once daemon tracking
+    /// observes the workload inside it (InPlace leg completion).
+    pub fn fill_in_place_cgroup(
+        &self,
+        agent: &AgentId,
+        cgroup: &str,
+        cgroup_inode: u64,
+    ) -> Result<()> {
+        self.0.execute(
+            "UPDATE agent_ownership
+             SET cgroup = ?2, cgroup_inode = ?3
+             WHERE agent = ?1 AND leg = 'in_place'",
+            params![agent.0, cgroup, cgroup_inode as i64],
+        )?;
+        Ok(())
+    }
+
     /// Fill boot id / cgroup inode for a persisted ownership row when the
     /// launcher knows them. Unknown values leave the stored ones alone.
     pub fn fill_ownership_identity(
@@ -3535,6 +3628,51 @@ mod tests {
         assert_eq!(fields.boot_id.as_deref(), Some("boot-xyz"));
         assert_eq!(fields.cgroup_inode, Some(123456));
         assert_eq!(fields.host_cgroup, None);
+    }
+
+    #[test]
+    fn in_place_ownership_round_trip_and_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("db")).unwrap();
+        let agent = AgentId("a1b2c3".into());
+        store
+            .record_in_place_ownership(
+                &agent,
+                3,
+                "nonce-hex",
+                "boot-1",
+                4242,
+                99,
+                "/user.slice/user-1000.slice/vivarium.slice/agent-a1b2c3.scope",
+            )
+            .unwrap();
+        let fields = store.ownership_fields(&agent).unwrap().unwrap();
+        assert_eq!(fields.generation, 3);
+        assert_eq!(fields.placement, "standalone");
+        assert_eq!(fields.launch, "in_place_exec");
+        assert_eq!(fields.leg, "in_place");
+        assert_eq!(fields.owner_nonce.as_deref(), Some("nonce-hex"));
+        assert_eq!(fields.boot_id.as_deref(), Some("boot-1"));
+        assert_eq!(fields.cgroup_inode, None);
+        assert_eq!(fields.root_pid, Some(4242));
+        assert_eq!(fields.root_start_ticks, Some(99));
+        assert_eq!(
+            fields.cgroup.as_deref(),
+            Some("/user.slice/user-1000.slice/vivarium.slice/agent-a1b2c3.scope")
+        );
+        let listed = store.in_place_ownerships().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].agent, agent);
+        // Terminal rows never appear in the InPlace listing.
+        store
+            .fill_in_place_cgroup(
+                &agent,
+                "/user.slice/user-1000.slice/vivarium.slice/agent-a1b2c3.scope",
+                777,
+            )
+            .unwrap();
+        let fields = store.ownership_fields(&agent).unwrap().unwrap();
+        assert_eq!(fields.cgroup_inode, Some(777));
     }
 
     #[test]

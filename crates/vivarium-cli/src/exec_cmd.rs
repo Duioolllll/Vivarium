@@ -1,0 +1,213 @@
+//! `vivarium exec`: admission + reservation claim in the daemon, then
+//! `systemd-run --user --scope` and the workload exec in place (same
+//! PID, caller's stdio/terminal/signals/exit status). Probe argv
+//! (version/help) execs directly without admission (ARCH §2.4).
+//! Daemon absent exits 75; placement/capacity refusals exit 78 with
+//! the frozen diagnostic code on one stderr line (D55). The wrapper
+//! never writes to stdout.
+
+use std::ffi::OsString;
+use std::io::IsTerminal;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+
+use anyhow::{bail, Result};
+use serde_json::{json, Value};
+use vivarium_core::runtime_model::{CLI_DAEMON_UNAVAILABLE_EXIT_CODE, CLI_REFUSAL_EXIT_CODE};
+use vivarium_daemon::{Client, Paths, RpcError};
+
+/// Single-argument probe argv that bypasses admission: version and
+/// help queries must not reserve memory (ARCH §2.4, Tier A wrappers).
+const PROBE_ARGS: &[&[u8]] = &[b"--version", b"-V", b"--help", b"-h", b"version", b"help"];
+
+fn is_probe(command: &[OsString]) -> bool {
+    command.len() == 2
+        && PROBE_ARGS
+            .iter()
+            .any(|probe| command[1].as_bytes() == *probe)
+}
+
+fn random_hex(bytes: usize) -> Result<String> {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::getrandom(&mut buffer)
+        .map_err(|_| anyhow::anyhow!("cannot generate random bytes"))?;
+    Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Escape a workload argument for passage through `systemd-run`, which
+/// expands environment variables in its command line (the tmux launch
+/// path doubles `$` the same way): every `$` byte becomes `$$`.
+fn scope_escape(argument: &std::ffi::OsStr) -> OsString {
+    let mut escaped = Vec::with_capacity(argument.len() * 2);
+    for byte in argument.as_bytes() {
+        escaped.push(*byte);
+        if *byte == b'$' {
+            escaped.push(b'$');
+        }
+    }
+    OsString::from_vec(escaped)
+}
+
+/// Build the `systemd-run --user --scope` argv (without the program).
+/// `--collect` removes the scope when the workload exits.
+fn scope_argv(
+    unit: &str,
+    slice: &str,
+    owner_nonce: &str,
+    agent_id: &str,
+    command: &[OsString],
+) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = vec![
+        "--user".into(),
+        "--scope".into(),
+        "--collect".into(),
+        format!("--slice={slice}").into(),
+        "--unit".into(),
+        unit.into(),
+        format!("--setenv=VIVARIUM_OWNER_NONCE={owner_nonce}").into(),
+        format!("--setenv=VIVARIUM_AGENT_ID={agent_id}").into(),
+        "--".into(),
+    ];
+    argv.extend(command.iter().map(|arg| scope_escape(arg)));
+    argv
+}
+
+fn direct_exec(command: &[OsString]) -> Result<i32> {
+    // Inherit nothing ignored: SIGPIPE & co. return to default before
+    // the workload image replaces us (ARCH §2.4, SP-1).
+    vivarium_sys::tmux::reset_ignored_signals()?;
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..]);
+    Err(cmd.exec().into())
+}
+
+pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i32> {
+    if is_probe(&command) {
+        // No admission, no daemon contact (works while the daemon is down).
+        return direct_exec(&command);
+    }
+    let paths = Paths::from_env()?;
+    let mut client = match Client::connect(&paths.socket) {
+        Ok(client) => client,
+        Err(_) => {
+            eprintln!("vivarium: daemon unavailable");
+            return Ok(CLI_DAEMON_UNAVAILABLE_EXIT_CODE);
+        }
+    };
+    let io_mode = if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
+        "tty"
+    } else {
+        "stdio"
+    };
+    let prepared: Value = match client.call(
+        "exec.prepare",
+        json!({
+            "agent": agent,
+            "worktree": worktree,
+            "pid": std::process::id(),
+            "program": command[0].to_string_lossy(),
+            "io_mode": io_mode,
+            "idempotency_key": random_hex(16)?,
+        }),
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            if let Some(rpc) = error.downcast_ref::<RpcError>() {
+                // -32015 placement, -32013 capacity, -32016 overlap:
+                // daemon messages already read "<code>: <detail>".
+                if matches!(rpc.code, -32013 | -32015 | -32016) {
+                    eprintln!("vivarium: refused: {}", rpc.message);
+                    return Ok(CLI_REFUSAL_EXIT_CODE);
+                }
+            }
+            return Err(error);
+        }
+    };
+    let text = |field: &str| -> Result<String> {
+        prepared[field]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("daemon exec.prepare reply lacks {field}"))
+    };
+    let argv = scope_argv(
+        &text("unit")?,
+        &text("slice")?,
+        &text("owner_nonce")?,
+        &text("agent_id")?,
+        &command,
+    );
+    vivarium_sys::tmux::reset_ignored_signals()?;
+    let mut cmd = Command::new("systemd-run");
+    cmd.args(&argv).current_dir(&worktree);
+    let error = cmd.exec();
+    bail!("cannot exec through systemd-run: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_argv_table() {
+        for arg in ["--version", "-V", "--help", "-h", "version", "help"] {
+            assert!(is_probe(&[OsString::from("claude"), arg.into()]), "{arg}");
+        }
+        for args in [
+            vec!["claude"],
+            vec!["claude", "--version", "extra"],
+            vec!["claude", "-p", "hi"],
+            vec!["claude", "--resume", "x"],
+            vec!["claude", ""],
+        ] {
+            let command: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            assert!(!is_probe(&command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn scope_argv_escapes_dollars_and_keeps_bytes() {
+        let command: Vec<OsString> = vec![
+            OsString::from("/bin/echo"),
+            OsString::from("$HOME"),
+            OsString::from("a$$b"),
+            OsString::from("plain"),
+            OsString::from_vec(vec![0xff, b'$', 0xfe]),
+            OsString::from(""),
+        ];
+        let argv = scope_argv(
+            "agent-a1.scope",
+            "vivarium.slice",
+            "noncehex",
+            "a1",
+            &command,
+        );
+        assert_eq!(
+            argv[..9],
+            [
+                OsString::from("--user"),
+                OsString::from("--scope"),
+                OsString::from("--collect"),
+                OsString::from("--slice=vivarium.slice"),
+                OsString::from("--unit"),
+                OsString::from("agent-a1.scope"),
+                OsString::from("--setenv=VIVARIUM_OWNER_NONCE=noncehex"),
+                OsString::from("--setenv=VIVARIUM_AGENT_ID=a1"),
+                OsString::from("--"),
+            ]
+        );
+        let tail: Vec<&[u8]> = argv[9..].iter().map(|arg| arg.as_bytes()).collect();
+        assert_eq!(
+            tail,
+            [
+                b"/bin/echo".as_slice(),
+                b"$$HOME".as_slice(),
+                b"a$$$$b".as_slice(),
+                b"plain".as_slice(),
+                b"\xff$$\xfe".as_slice(),
+                b"".as_slice(),
+            ]
+        );
+    }
+}

@@ -55,7 +55,7 @@ pub(crate) fn command(dir: &Path) -> Command {
     cmd
 }
 
-pub(crate) fn unit(agent: &AgentId) -> String {
+pub fn unit(agent: &AgentId) -> String {
     format!("agent-{agent}.scope")
 }
 
@@ -490,7 +490,7 @@ fn start_workload(dir: &Path) -> Result<Child, PlatformError> {
 /// Rust runtime ignores in the supervisor) to the default before exec
 /// (ARCH §2.4, found by SP-1). Async-signal-safe: `sigaction` queries and
 /// sets only. Installed handlers are left alone (they reset on exec).
-pub(crate) fn reset_ignored_signals() -> io::Result<()> {
+pub fn reset_ignored_signals() -> io::Result<()> {
     for signal in 1..=31 {
         if signal == libc::SIGKILL || signal == libc::SIGSTOP {
             continue;

@@ -637,9 +637,13 @@ fn acquire_lock(path: &Path, timeout: Option<Duration>) -> Result<File, Platform
             return Ok(file);
         }
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted
-            && !(timeout.is_some() && error.kind() == io::ErrorKind::WouldBlock)
-        {
+        if error.kind() == io::ErrorKind::Interrupted {
+            // A signal interrupting flock(2) says nothing about lock
+            // availability; retry is the idiomatic handling. The
+            // deadline below is still enforced on the WouldBlock path.
+            continue;
+        }
+        if !(timeout.is_some() && error.kind() == io::ErrorKind::WouldBlock) {
             return Err(io_error(path, error));
         }
         if let Some(timeout) = timeout {
@@ -826,7 +830,36 @@ mod command_tests {
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(guard);
-        lock_with_timeout(&path, Duration::ZERO).unwrap();
+        // Bounded wait for release, not a zero-timeout try: a sibling
+        // test thread spawning a process (fork+exec) briefly holds a
+        // duplicate of every open fd, including this lock's open file
+        // description, so the flock can outlive drop(guard) until that
+        // child execs or exits. Zero timeout flakes on that window
+        // under load (3/100 parallel command_tests runs reproduced
+        // "timed out after 0ns" here); 1s absorbs the fork/exec gap
+        // while still failing if the lock were never released.
+        lock_with_timeout(&path, Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn random_hex_pins_length_and_alphabet() {
+        // Pins the shared format callers rely on (e.g. the CLI
+        // idempotency key): random_hex() is random_hex_bytes(16),
+        // i.e. 32 lowercase hex chars.
+        for bytes in [0usize, 1, 16, 32] {
+            let hex = random_hex_bytes(bytes).unwrap();
+            assert_eq!(hex.len(), bytes * 2);
+            assert!(
+                hex.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{hex}"
+            );
+        }
+        let hex = random_hex().unwrap();
+        assert_eq!(hex.len(), 32);
+        assert!(hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     }
 
     #[test]

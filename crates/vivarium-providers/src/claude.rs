@@ -35,7 +35,8 @@ use std::time::Duration;
 use crate::probe::{self, DEFAULT_VERSION_TIMEOUT};
 use crate::{
     CapabilitySet, DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter,
-    ProviderError, ProviderEvent, SessionIdSource, SessionSupport, StopPlan, StopStep,
+    ProviderError, ProviderEvent, RestartKind, ResumePlan, ResumeRequest, ResumeUnsupported,
+    SessionIdSource, SessionSupport, StopPlan, StopStep, validate_session_id,
 };
 
 /// Grace before escalation, matching the daemon's `TERM_GRACE`
@@ -142,21 +143,72 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 
     fn session(&self) -> SessionSupport {
-        // The plain launch captures no Claude session id. Upstream puts
-        // `session_id` in every stream-json message/result and accepts
-        // `--session-id` (research/providers-a §2.6), but extracting or
-        // threading it is a later L2 step, not a v0.1 behaviour.
+        // Verified 2026-12-10 (claude 2.1.339, task V02-P2-CLICOMPAT):
+        // every stream-json event carries `session_id`, and
+        // `-p --resume <id>` continued that same session.
         SessionSupport {
-            source: SessionIdSource::Unavailable,
-            can_resume: false,
+            source: SessionIdSource::StructuredOutputField("session_id".to_owned()),
+            can_resume: true,
         }
     }
 
-    fn translate(&self, _source: EventSource, _line: &[u8]) -> Option<ProviderEvent> {
-        // v0.1 has no Claude event channel; the documented stream-json
-        // events (§2.5) belong to the unverified headless shape, which
-        // the plain launch never produces.
-        None
+    fn resume(&self, request: &ResumeRequest) -> Result<ResumePlan, ResumeUnsupported> {
+        validate_session_id(&request.session_id)?;
+        if request.detection.executable.is_none() {
+            return Err(ResumeUnsupported::ExecutableUnavailable(
+                self.id().to_owned(),
+            ));
+        }
+        let mut argv = vec![
+            request.launch.program.clone(),
+            "-p".to_owned(),
+            "--resume".to_owned(),
+            request.session_id.clone(),
+            "--output-format".to_owned(),
+            "stream-json".to_owned(),
+            "--verbose".to_owned(),
+            "--permission-mode".to_owned(),
+            "plan".to_owned(),
+        ];
+        argv.extend(request.launch.args.iter().cloned());
+        Ok(ResumePlan {
+            kind: RestartKind::SessionResume,
+            plan: LaunchPlan {
+                argv,
+                cwd: request.launch.cwd.clone(),
+                env_allowlist: Vec::new(),
+                mode: request.launch.mode,
+            },
+        })
+    }
+
+    fn translate(&self, source: EventSource, line: &[u8]) -> Option<ProviderEvent> {
+        if source != EventSource::Stdout {
+            return None;
+        }
+        // Verified headless shape (2026-12-10, claude 2.1.339):
+        // `-p --output-format stream-json --verbose` emits system/init,
+        // assistant, rate_limit_event and a terminal result on stdout
+        // (stderr empty), each carrying `session_id`.
+        let payload: serde_json::Value = serde_json::from_slice(line).ok()?;
+        let session_id = payload
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        match (
+            payload.get("type")?.as_str()?,
+            payload.get("subtype").and_then(|v| v.as_str()),
+        ) {
+            ("result", _) => Some(ProviderEvent {
+                kind: "turn_completed".to_owned(),
+                session_id,
+            }),
+            ("system", Some("init")) => Some(ProviderEvent {
+                kind: "session_started".to_owned(),
+                session_id,
+            }),
+            _ => None,
+        }
     }
 
     fn stop_plan(&self) -> StopPlan {
@@ -312,11 +364,25 @@ mod tests {
     fn session_translate_stop_match_v01_nothing() {
         let adapter = ClaudeAdapter::new();
         let session = adapter.session();
-        assert_eq!(session.source, SessionIdSource::Unavailable);
-        assert!(!session.can_resume);
+        assert_eq!(
+            session.source,
+            SessionIdSource::StructuredOutputField("session_id".to_owned())
+        );
+        assert!(session.can_resume);
         assert_eq!(session.resume_argv("s1"), None);
+        // Verified headless shape: stdout result maps to turn_completed;
+        // every other source stays unmapped.
+        assert_eq!(
+            adapter.translate(
+                EventSource::Stdout,
+                br#"{"type":"result","session_id":"s1"}"#
+            ),
+            Some(ProviderEvent {
+                kind: "turn_completed".to_owned(),
+                session_id: Some("s1".to_owned()),
+            })
+        );
         for source in [
-            EventSource::Stdout,
             EventSource::Stderr,
             EventSource::PaneCapture,
             EventSource::Hook,

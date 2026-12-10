@@ -22,7 +22,8 @@ use serde::Serialize;
 use crate::probe::{self, DEFAULT_VERSION_TIMEOUT};
 use crate::{
     CapabilitySet, DetectEnv, Detection, EventSource, LaunchPlan, LaunchRequest, ProviderAdapter,
-    ProviderError, ProviderEvent, SessionIdSource, SessionSupport, StopPlan, StopStep,
+    ProviderError, ProviderEvent, RestartKind, ResumePlan, ResumeRequest, ResumeUnsupported,
+    SessionIdSource, SessionSupport, StopPlan, StopStep, validate_session_id,
 };
 
 /// Grace before escalation, matching the daemon's `TERM_GRACE`
@@ -229,31 +230,74 @@ impl ProviderAdapter for CodexAdapter {
     }
 
     fn session(&self) -> SessionSupport {
-        // v0.1 captures no Codex session id: the notify payload's `type` is
-        // the only field read (main.rs:260-266). `thread_id` extraction is
-        // a later L2 step, not a v0.1 behaviour.
+        // Verified 2026-12-10 (codex-cli 0.172.0, task V02-P2-CLICOMPAT):
+        // `exec --json` emits `thread.started` carrying `thread_id`, and
+        // `exec resume <thread_id> --json` continued that same thread.
+        // The v0.1 notify path still captures no id (see translate()).
         SessionSupport {
-            source: SessionIdSource::Unavailable,
-            can_resume: false,
+            source: SessionIdSource::StructuredOutputField("thread_id".to_owned()),
+            can_resume: true,
         }
     }
 
+    fn resume(&self, request: &ResumeRequest) -> Result<ResumePlan, ResumeUnsupported> {
+        validate_session_id(&request.session_id)?;
+        if request.detection.executable.is_none() {
+            return Err(ResumeUnsupported::ExecutableUnavailable(
+                self.id().to_owned(),
+            ));
+        }
+        let mut argv = vec![
+            request.launch.program.clone(),
+            "exec".to_owned(),
+            "resume".to_owned(),
+            "--json".to_owned(),
+            "--skip-git-repo-check".to_owned(),
+            request.session_id.clone(),
+        ];
+        argv.extend(request.launch.args.iter().cloned());
+        Ok(ResumePlan {
+            kind: RestartKind::SessionResume,
+            plan: LaunchPlan {
+                argv,
+                cwd: request.launch.cwd.clone(),
+                env_allowlist: Vec::new(),
+                mode: request.launch.mode,
+            },
+        })
+    }
+
     fn translate(&self, source: EventSource, line: &[u8]) -> Option<ProviderEvent> {
-        // v0.1's only Codex event channel is the notify hook payload, which
-        // arrives as the `vivarium event` CLI argument — never on stdout
-        // (v0.1 launches the interactive TUI, not `exec --json`). Mirror
-        // main.rs:256-268 minus its error exits: unrecognised payloads map
-        // to `None` here; reporting them is the caller's business.
-        if source != EventSource::Hook {
+        // v0.1's notify hook channel (Hook source) is unchanged: mirror
+        // main.rs:256-268 minus its error exits.
+        if source == EventSource::Hook {
+            let payload: serde_json::Value = serde_json::from_slice(line).ok()?;
+            // `payload["type"]` on a non-object yields Null in v0.1; same here.
+            let kind = payload.get("type")?.as_str()?;
+            return (kind == TURN_COMPLETE_KIND).then(|| ProviderEvent {
+                kind: TURN_COMPLETE_KIND.to_owned(),
+                session_id: None,
+            });
+        }
+        if source != EventSource::Stdout {
             return None;
         }
+        // Verified headless shape (2026-12-10, codex-cli 0.172.0):
+        // `exec --json` emits `thread.started{thread_id}`, `turn.started`,
+        // `item.completed`, `turn.completed{usage}` on stdout (stderr is a
+        // separate "Reading additional input from stdin..." notice).
         let payload: serde_json::Value = serde_json::from_slice(line).ok()?;
-        // `payload["type"]` on a non-object yields Null in v0.1; same here.
-        let kind = payload.get("type")?.as_str()?;
-        (kind == TURN_COMPLETE_KIND).then(|| ProviderEvent {
-            kind: TURN_COMPLETE_KIND.to_owned(),
-            session_id: None,
-        })
+        match payload.get("type")?.as_str()? {
+            "thread.started" => Some(ProviderEvent {
+                kind: "session_started".to_owned(),
+                session_id: Some(payload.get("thread_id")?.as_str()?.to_owned()),
+            }),
+            "turn.completed" => Some(ProviderEvent {
+                kind: "turn_completed".to_owned(),
+                session_id: None,
+            }),
+            _ => None,
+        }
     }
 
     fn stop_plan(&self) -> StopPlan {
@@ -512,8 +556,11 @@ mod tests {
         // TERM_GRACE=2s (engine.rs:45) and no protocol cancel.
         let adapter = CodexAdapter::new();
         let session = adapter.session();
-        assert_eq!(session.source, SessionIdSource::Unavailable);
-        assert!(!session.can_resume);
+        assert_eq!(
+            session.source,
+            SessionIdSource::StructuredOutputField("thread_id".to_owned())
+        );
+        assert!(session.can_resume);
         assert_eq!(session.resume_argv("abc"), None);
         let stop = adapter.stop_plan();
         assert_eq!(

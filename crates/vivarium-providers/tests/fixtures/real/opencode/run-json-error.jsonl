@@ -1,0 +1,2 @@
+{"type":"step_start","timestamp":1796911682940,"sessionID":"REDACTED_SESSION_ID","part":{"id":"REDACTED_ID","sessionID":"REDACTED_SESSION_ID","messageID":"REDACTED_ID","type":"step-start","snapshot":"cffc7a071d78d59f2c937b2b199adabc483b375a"}}
+{"type":"error","timestamp":1796911682983,"sessionID":"REDACTED_SESSION_ID","error":{"type":"provider.free-limit","message":"Free usage limit reached. Connect a prov...<truncated>","status":429,"response":{"body":"{\"type\":\"error\",\"error\":{\"type\":\"FreeUsa...<truncated>"},"retryAfterMs":36827000}}

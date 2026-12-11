@@ -16,7 +16,7 @@ use std::process::Command;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use vivarium_core::runtime_model::{CLI_DAEMON_UNAVAILABLE_EXIT_CODE, CLI_REFUSAL_EXIT_CODE};
-use vivarium_daemon::{Client, Paths, RpcError};
+use vivarium_daemon::{CONNECTION_CAPACITY_MESSAGE, Client, Paths, RpcError};
 
 /// Single-argument probe argv that bypasses admission: version and
 /// help queries must not reserve memory (ARCH §2.4, Tier A wrappers).
@@ -150,15 +150,27 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
                 if let Some(code) = refusal_exit(&error) {
                     return Ok(code);
                 }
-                if error.downcast_ref::<RpcError>().is_some() {
-                    // The daemon answered with an RPC error: it is
-                    // terminal for this reservation (failed/released/
-                    // expired, lease mismatch). Only transport errors
-                    // (connect/IO/EOF) are retryable via reconnect;
+                let rpc = error.downcast_ref::<RpcError>();
+                // Transient RPC errors are retryable with the same
+                // idempotency key/lease: BUSY (-32001, also sent at
+                // accept time), response timeout (-32002), and the
+                // connection-capacity overload (a -32000 domain error
+                // distinguishable only by this message, matched here
+                // in one place).
+                let transient = rpc.is_some_and(|rpc| {
+                    rpc.is_busy()
+                        || rpc.is_timeout()
+                        || rpc.message == CONNECTION_CAPACITY_MESSAGE
+                });
+                if !transient && rpc.is_some() {
+                    // The daemon answered with a terminal RPC error
+                    // for this reservation (failed/released/expired,
+                    // lease mismatch). Only transport errors
+                    // (connect/IO/EOF) otherwise retry via reconnect;
                     // retrying a domain error loops forever.
                     return Err(error);
                 }
-                if !ever_ok {
+                if !ever_ok && !transient {
                     return Err(error);
                 }
                 // Daemon restart mid-wait: reconnect and keep the

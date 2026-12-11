@@ -34,6 +34,8 @@ enum FakeMode {
     PlacementRefused,
     CapacityRefused,
     QueuedThenTerminal,
+    BusyThenQueuedAdmit,
+    QueuedOverloadThenAdmit,
 }
 
 struct FakeDaemon {
@@ -122,6 +124,48 @@ fn serve_one(mut stream: UnixStream, requests: Arc<Mutex<Vec<Value>>>, mode: Arc
                 "result": {
                     "state": "queued",
                     "lease_token": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                }
+            }),
+            FakeMode::BusyThenQueuedAdmit if prepare_count == 1 => json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {"code": -32001,
+                          "message": "vivarium daemon is busy, retry"}
+            }),
+            FakeMode::BusyThenQueuedAdmit if prepare_count == 2 => json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {
+                    "state": "queued",
+                    "lease_token": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                }
+            }),
+            FakeMode::QueuedOverloadThenAdmit if prepare_count == 1 => json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {
+                    "state": "queued",
+                    "lease_token": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                }
+            }),
+            FakeMode::QueuedOverloadThenAdmit if prepare_count == 2 => json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {"code": -32000,
+                          "message": "vivarium daemon connection capacity reached"}
+            }),
+            FakeMode::BusyThenQueuedAdmit | FakeMode::QueuedOverloadThenAdmit => json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {
+                    "agent_id": AGENT_ID,
+                    "reservation_id": format!("exec-{AGENT_ID}"),
+                    "generation": 3,
+                    "reserved_bytes": 268435456,
+                    "owner_nonce": NONCE,
+                    "lease_token": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                    "unit": format!("agent-{AGENT_ID}.scope"),
+                    "slice": "vivarium.slice",
+                    "cgroup": format!("/user.slice/user-1000.slice/vivarium.slice/agent-{AGENT_ID}.scope"),
+                    "adapter": "generic",
+                    "io_mode": request["params"]["io_mode"],
+                    "placement": "standalone",
+                    "launch": "in_place_exec",
                 }
             }),
             FakeMode::Admit => json!({
@@ -943,4 +987,50 @@ fn d8_terminal_reservation_after_queue_exits_promptly() {
         prepares <= 3,
         "terminal error must not be retried in a loop, saw {prepares} prepares"
     );
+}
+
+#[test]
+fn d8_busy_then_queued_then_admitted_succeeds() {
+    let fx = Fixture::new();
+    let daemon = FakeDaemon::start(&fx.runtime);
+    daemon.set_mode(FakeMode::BusyThenQueuedAdmit);
+    let output = fx
+        .exec(&[os("/usr/bin/python3"), os("-I"), fx.report.clone().into()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "BUSY mid-wait must retry then succeed: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = daemon.requests.lock().unwrap();
+    let prepares = requests
+        .iter()
+        .filter(|r| r["method"] == "exec.prepare")
+        .count();
+    assert_eq!(prepares, 3, "busy, queued, admitted");
+}
+
+#[test]
+fn d8_overload_mid_wait_then_admitted_succeeds() {
+    let fx = Fixture::new();
+    let daemon = FakeDaemon::start(&fx.runtime);
+    daemon.set_mode(FakeMode::QueuedOverloadThenAdmit);
+    let output = fx
+        .exec(&[os("/usr/bin/python3"), os("-I"), fx.report.clone().into()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "connection-capacity overload mid-wait must retry then succeed: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = daemon.requests.lock().unwrap();
+    let prepares = requests
+        .iter()
+        .filter(|r| r["method"] == "exec.prepare")
+        .count();
+    assert_eq!(prepares, 3, "queued, overload, admitted");
 }

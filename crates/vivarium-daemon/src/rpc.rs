@@ -61,6 +61,12 @@ pub(crate) fn required(method: &str) -> bool {
     matches!(method, "stop" | "event" | "gate.finish" | "gate.poll")
 }
 
+/// `overload()` message for non-lifecycle methods at connection
+/// capacity. Distinct code path from BUSY at this -32000 domain
+/// code; clients match this exact message to classify it as the
+/// transient overload instead of a terminal domain error (R-D8).
+pub const CONNECTION_CAPACITY_MESSAGE: &str = "vivarium daemon connection capacity reached";
+
 fn overload(method: &str) -> RpcError {
     if matches!(
         method,
@@ -68,7 +74,7 @@ fn overload(method: &str) -> RpcError {
     ) {
         RpcError::busy()
     } else {
-        RpcError::domain("vivarium daemon connection capacity reached")
+        RpcError::domain(CONNECTION_CAPACITY_MESSAGE)
     }
 }
 

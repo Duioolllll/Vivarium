@@ -687,3 +687,140 @@ fn ls_includes_live_exec_rows() {
         "finished exec rows leave ls: {ls}"
     );
 }
+
+#[test]
+fn stop_ends_exec_via_verified_cgroup_only_after_confirmation() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    // The real flow sets VIVARIUM_OWNER_NONCE via systemd-run
+    // --setenv; mirror it so identity verification can pass.
+    let mut sleeper = Command::new("sleep")
+        .arg("30")
+        .env("VIVARIUM_OWNER_NONCE", "testnonce123")
+        .spawn()
+        .unwrap();
+    let params = json!({
+        "agent": "codex",
+        "worktree": dir.path(),
+        "pid": sleeper.id(),
+        "program": "/bin/cat",
+        "io_mode": "stdio",
+        "idempotency_key": "exec-stop-key",
+    });
+    let Reply::Value(prepared) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("exec.prepare must return a value");
+    };
+    let agent_id = prepared["agent_id"].as_str().unwrap().to_string();
+    let fields = engine
+        .store
+        .ownership_fields(&AgentId(agent_id.clone()))
+        .unwrap()
+        .unwrap();
+    let expected_cgroup = fields.cgroup.clone().unwrap();
+    // Align the recorded nonce with the sleeper's environment (the
+    // real flow sets it via systemd-run --setenv at scope creation).
+    engine
+        .store
+        .record_in_place_ownership(
+            &AgentId(agent_id.clone()),
+            fields.generation,
+            "testnonce123",
+            fields.boot_id.as_deref().unwrap(),
+            sleeper.id(),
+            fields.root_start_ticks.unwrap() as u64,
+            fields.cgroup.as_deref().unwrap(),
+            fields.provider.as_deref().unwrap_or("codex"),
+            fields.signature.as_deref().unwrap_or(""),
+        )
+        .unwrap();
+
+    // Stop must reach the verified cgroup kill (pre-fix: agent not found).
+    let stopped = request(&mut engine, "stop", json!({"id": agent_id})).unwrap();
+    assert!(matches!(stopped, Reply::Value(_)), "{stopped:?}");
+    assert_eq!(backend.0.lock().unwrap().cgroup_kills, [expected_cgroup]);
+    // Not released by stop itself: only confirmed end releases.
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, ReservationState::Starting);
+
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+    backend.0.lock().unwrap().exec_ended = true;
+    engine.reconcile_execs();
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, ReservationState::Released);
+}
+
+#[test]
+fn stop_exec_identity_mismatch_refuses_without_kill() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = json!({
+        "agent": "codex",
+        "worktree": dir.path(),
+        "pid": sleeper.id(),
+        "program": "/bin/cat",
+        "io_mode": "stdio",
+        "idempotency_key": "exec-stop-mismatch-key",
+    });
+    let Reply::Value(prepared) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("exec.prepare must return a value");
+    };
+    let agent_id = prepared["agent_id"].as_str().unwrap().to_string();
+    let fields = engine
+        .store
+        .ownership_fields(&AgentId(agent_id.clone()))
+        .unwrap()
+        .unwrap();
+    // Simulate PID reuse: same pid, wrong start ticks in the row.
+    engine
+        .store
+        .record_in_place_ownership(
+            &AgentId(agent_id.clone()),
+            fields.generation,
+            fields.owner_nonce.as_deref().unwrap(),
+            fields.boot_id.as_deref().unwrap(),
+            sleeper.id(),
+            fields.root_start_ticks.unwrap() as u64 + 999_999,
+            fields.cgroup.as_deref().unwrap(),
+            fields.provider.as_deref().unwrap_or("codex"),
+            fields.signature.as_deref().unwrap_or(""),
+        )
+        .unwrap();
+    let err = request(&mut engine, "stop", json!({"id": agent_id})).unwrap_err();
+    assert!(err.message.contains("identity mismatch"), "{err:?}");
+    assert!(backend.0.lock().unwrap().cgroup_kills.is_empty());
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.state,
+        ReservationState::Starting,
+        "not released on mismatch"
+    );
+
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}

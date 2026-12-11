@@ -1222,3 +1222,43 @@ fn daemon_spawn_memory_limit_enforced_real_cgroup() {
     assert_eq!(status["signal"], json!(9), "OOM SIGKILL expected: {status}");
     drop(out_read);
 }
+
+#[test]
+fn daemon_spawn_stop_by_agent_id_ends_workload() {
+    // D1: spawn ids are not in the agents map; stop must route to
+    // the recovered/live worker and end the workload (pre-fix:
+    // "agent not found").
+    let mut fx = SpawnFixture::new();
+    let (in_read, _in_write) = cloexec_pipe();
+    let (out_read, out_write) = cloexec_pipe();
+    let err_write = out_write.try_clone().unwrap();
+    let reply = fx
+        .start(
+            7,
+            vec![b"/bin/cat".to_vec()],
+            "stdio",
+            vec![
+                OwnedFd::from(in_read),
+                OwnedFd::from(out_write),
+                OwnedFd::from(err_write),
+            ],
+            json!({}),
+        )
+        .unwrap();
+    let Reply::Value(started) = reply else {
+        panic!("expected value reply");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    let agent_id = started["agent_id"].as_str().unwrap().to_owned();
+    let stopped = request(&mut fx.engine, "stop", json!({"id": agent_id}))
+        .expect("stop by spawn agent id must succeed");
+    assert!(matches!(stopped, Reply::Value(_)), "{stopped:?}");
+    let status = fx.wait_exited(&worker_id, &lease);
+    assert_eq!(
+        status["signal"],
+        json!(15),
+        "SIGTERM via begin_stop: {status}"
+    );
+    drop(out_read);
+}

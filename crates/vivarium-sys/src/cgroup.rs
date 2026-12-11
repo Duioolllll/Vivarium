@@ -807,6 +807,20 @@ pub fn limits_match(
     Ok(())
 }
 
+/// Kill every process in the cgroup at `group` (absolute cgroup
+/// path, validated) via `cgroup.kill`. An already-absent cgroup is
+/// success (the end state stop is asked to confirm).
+pub fn kill_cgroup(group: &str) -> Result<(), PlatformError> {
+    let Some(dir) = absolute(group) else {
+        return Err(other(format!("invalid cgroup path {group:?}")));
+    };
+    match write(&dir.join("cgroup.kill"), "1", false) {
+        Ok(()) => Ok(()),
+        Err(error) if missing(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn apply_limits(group: &Path, limits: &Limits) -> Result<(), PlatformError> {
     if limits
         .cpu_weight
@@ -1258,4 +1272,121 @@ mod tests {
         assert!(limits_match(group, None, None, Some((60_000, 100_000)), None).is_err());
         assert!(limits_match(group, None, None, None, Some(200)).is_err());
     }
+}
+
+#[test]
+#[ignore = "real-cgroup: creates a real vvtest-* scope; run --ignored under memgate inside a vvtest scope"]
+fn kill_cgroup_ends_scope_processes_only() {
+    let slice_name = format!("vvtest-d123-kill-{}.slice", std::process::id());
+    let created = std::process::Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &slice_name,
+            "fail",
+            "2",
+            "MemoryMax",
+            "t",
+            "1073741824",
+            "MemorySwapMax",
+            "t",
+            "0",
+            "0",
+        ])
+        .status()
+        .unwrap();
+    assert!(created.success(), "create transient slice {slice_name}");
+    struct SliceCleanup(String);
+    impl Drop for SliceCleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", &self.0])
+                .status();
+        }
+    }
+    let _cleanup = SliceCleanup(slice_name.clone());
+    // Decoy outside the scope cgroup must survive.
+    let mut decoy = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let scope_pid = {
+        let mut cmd = std::process::Command::new("systemd-run");
+        cmd.args([
+            "--user",
+            "--quiet",
+            "--collect",
+            "--scope",
+            &format!("--slice={slice_name}"),
+            "--unit=vvtest-d123-kill.scope",
+            "--",
+            "sleep",
+            "30",
+        ]);
+        let mut scope_child = cmd.spawn().unwrap();
+        // Locate the scope pid from its cgroup.procs.
+        let manager = user_manager_group().expect("user manager group");
+        let manager_path = Path::new(MOUNT).join(manager.trim_start_matches('/'));
+        let slice_dir = slice_under(&manager_path, &slice_name).expect("slice dir");
+        let scope_dir = slice_dir.join("vvtest-d123-kill.scope");
+        let mut pid = None;
+        for _ in 0..50 {
+            if let Ok(procs) = fs::read_to_string(scope_dir.join("cgroup.procs")) {
+                if let Some(first) = procs.split_whitespace().next() {
+                    pid = first.parse::<u32>().ok();
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let pid = pid.expect("scope pid");
+        assert!(
+            scope_child.try_wait().unwrap().is_none(),
+            "scope still starting"
+        );
+        let rel = format!(
+            "{}/{}/vvtest-d123-kill.scope",
+            manager,
+            slice_under(Path::new(""), &slice_name)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+                .trim_start_matches('/')
+        );
+        (pid, rel, scope_child)
+    };
+    let (pid, rel, _scope_child) = scope_pid;
+    assert_eq!(
+        unsafe { libc::kill(pid as i32, 0) },
+        0,
+        "scope process alive before kill"
+    );
+    kill_cgroup(&rel).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut gone = false;
+    while Instant::now() < deadline {
+        // Gone = reaped, or killed-but-zombie (parent has not reaped
+        // yet); the cgroup.kill SIGKILL is the kill under test.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        if status.is_empty()
+            || status
+                .lines()
+                .any(|line| line.starts_with("State:") && line.contains('Z'))
+        {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(gone, "scope process {pid} must die from cgroup.kill");
+    assert!(
+        decoy.try_wait().unwrap().is_none(),
+        "decoy outside the scope cgroup must survive"
+    );
+    decoy.kill().unwrap();
+    let _ = decoy.wait();
 }

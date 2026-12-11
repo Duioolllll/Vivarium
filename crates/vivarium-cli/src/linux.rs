@@ -162,6 +162,10 @@ impl Backend for Linux {
             .unwrap_or(Metric::Unavailable)
     }
 
+    fn kill_cgroup(&self, group: &str) -> Result<()> {
+        Ok(vivarium_sys::cgroup::kill_cgroup(group)?)
+    }
+
     fn capture_pane(&self, record: &OwnershipRecord) -> Result<String> {
         Ok(self.0.capture_pane(record, 24)?)
     }

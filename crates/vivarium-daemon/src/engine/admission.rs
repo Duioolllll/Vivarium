@@ -144,9 +144,6 @@ pub(super) struct RequestedLimits {
 }
 
 impl RequestedLimits {
-    pub(super) fn any(&self) -> bool {
-        self.memory_max_bytes.is_some() || self.cpu_max.is_some() || self.cpu_weight.is_some()
-    }
     /// Fail-closed validation shared by exec/spawn admission.
     pub(super) fn ensure_covers(&self, reserve: u64) -> Result<(), RpcError> {
         if let Some(max) = self.memory_max_bytes {

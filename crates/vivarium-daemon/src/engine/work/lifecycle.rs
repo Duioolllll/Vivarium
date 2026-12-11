@@ -7,6 +7,22 @@ pub(super) struct Eviction {
     pub(super) applied_control: Arc<AtomicU8>,
 }
 
+/// Recorded scope inode must still match the cgroup at the
+/// recorded path (D1 stop gating; unset inode passes on identity).
+fn inode_matches(fields: &crate::store::OwnershipFields) -> bool {
+    match fields.cgroup_inode {
+        None => true,
+        Some(recorded) => {
+            fields
+                .cgroup
+                .as_deref()
+                .and_then(vivarium_sys::cgroup::inode_of)
+                .map(|inode| inode as i64)
+                == Some(recorded)
+        }
+    }
+}
+
 impl<B: Backend> Engine<B> {
     pub(crate) fn launch_reply(&mut self, view: AgentView, reply: Responder) {
         match self.flights.get_mut(&view.id) {
@@ -260,7 +276,14 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(crate) fn request_stop(&mut self, id: &AgentId, reply: Responder) -> Result<()> {
-        let mut agent = self.get(id)?;
+        let mut agent = match self.get(id) {
+            Ok(agent) => agent,
+            // D1: exec/spawn ids live outside the agents map (exec =
+            // reservation + ownership row, spawn = recovered worker).
+            // Route them to the identity-gated fallback instead of
+            // failing "agent not found".
+            Err(_) => return self.request_stop_fallback(id, reply),
+        };
         let kind = self.flights.get(id).map(|flight| flight.kind);
         if agent.ownership.is_some() || kind == Some(Work::Launch) {
             let previous = agent.stop_intent.as_ref();
@@ -323,6 +346,87 @@ impl<B: Backend> Engine<B> {
                 self.retire_agent_shims(id)?;
             }
             let _ = reply.send(self.agent_response(id));
+        }
+        Ok(())
+    }
+
+    /// D1 fallback for ids outside the agents map: DaemonSpawn via
+    /// the recovered worker table, InPlaceExec via its persisted
+    /// reservation + ownership row. Identity (pid/ticks/boot/nonce
+    /// environ + scope cgroup inode) must verify before any kill;
+    /// mismatch is a clear refusal, never a bare-pid signal. The
+    /// reservation is released only by reconcile on confirmed end
+    /// (queued, never-launched execs are cancelled directly).
+    fn request_stop_fallback(&mut self, id: &AgentId, reply: Responder) -> Result<()> {
+        use vivarium_core::runtime_model::ReservationState;
+        if let Some(view) = self.stop_spawn_for_agent(id).map_err(anyhow::Error::from)? {
+            let _ = reply.send(Ok(Reply::Value(view)));
+            return Ok(());
+        }
+        let reservation_id = format!("exec-{id}");
+        let Some(record) = self
+            .store
+            .reservation(&reservation_id)
+            .map_err(anyhow::Error::from)?
+        else {
+            bail!("agent not found");
+        };
+        if record.state.is_terminal() {
+            bail!("exec reservation already {}", record.state.as_str());
+        }
+        let fields = self
+            .store
+            .ownership_fields(id)
+            .map_err(public_error)?
+            .ok_or_else(|| anyhow::anyhow!("agent not found"))?;
+        let view = self
+            .exec_views()
+            .into_iter()
+            .find(|view| &view.id == id)
+            .map(|view| json!(view));
+        match record.state {
+            ReservationState::Queued
+            | ReservationState::Reserved
+            | ReservationState::CapacityLost
+            | ReservationState::Requested => {
+                // Never launched: no workload exists to kill.
+                self.admission.cancel(id);
+                let now = chrono::Utc::now().timestamp();
+                let mut current = record.clone();
+                for _ in 0..3 {
+                    if current.state.is_terminal() {
+                        break;
+                    }
+                    match self.store.release_reservation(
+                        &reservation_id,
+                        Some(current.generation),
+                        now,
+                    ) {
+                        Ok(next) => current = next,
+                        Err(err) => {
+                            eprintln!("vivarium: cannot release stopped exec reservation: {err}");
+                            break;
+                        }
+                    }
+                }
+                self.admission.finish(id);
+            }
+            ReservationState::Starting | ReservationState::Active => {
+                if !super::super::exec::exec_identity_matches(&fields) || !inode_matches(&fields) {
+                    bail!("exec identity mismatch: refusing to stop {id}");
+                }
+                let cgroup = fields
+                    .cgroup
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("exec cgroup unknown: refusing to stop {id}"))?;
+                self.backend.kill_cgroup(&cgroup)?;
+                // No release here: reconcile_execs releases only on
+                // confirmed end (root gone + scope empty/absent).
+            }
+            _ => {}
+        }
+        if let Some(view) = view {
+            let _ = reply.send(Ok(Reply::Value(view)));
         }
         Ok(())
     }

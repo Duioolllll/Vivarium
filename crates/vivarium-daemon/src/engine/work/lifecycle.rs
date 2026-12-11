@@ -1113,6 +1113,7 @@ impl<B: Backend> Engine<B> {
                     .context(RESTORE_ERROR)?;
                 if agent.state.treatment().requires_admission
                     && self.admission.queue_position(id).is_none()
+                    && !self.admission.is_admitted(id)
                 {
                     self.admission.submit(
                         job(&agent, self.caps.delegated_memory),

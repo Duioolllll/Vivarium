@@ -712,9 +712,8 @@ impl<B: Backend> Engine<B> {
                     Ok(claimed) => claimed,
                     Err(err) => {
                         self.admission.finish(&fields.agent);
-                        if let Err(fail_err) = self.store.fail_reservation(
-                            &record.id,
-                            Some(record.generation),
+                        if let Err(fail_err) = self.store.fail_or_cancel_reservation(
+                            record,
                             now,
                             Some("exec claim failed".into()),
                         ) {
@@ -959,9 +958,8 @@ impl<B: Backend> Engine<B> {
                 if self.spawns.contains_key(&record.id) || !stale {
                     continue;
                 }
-                if let Err(err) = self.store.fail_reservation(
-                    &record.id,
-                    Some(record.generation),
+                if let Err(err) = self.store.fail_or_cancel_reservation(
+                    &record,
                     now,
                     Some("spawn reservation without live worker".into()),
                 ) {

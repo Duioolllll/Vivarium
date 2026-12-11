@@ -619,6 +619,31 @@ impl Store {
         self.transition(id, ReservationEvent::Cancel, expected_generation, now)
     }
 
+    /// Terminalize a never-launched (or failed-to-launch) row with the
+    /// event the frozen machine allows from its current state:
+    /// Starting -> LaunchFailed; Requested/Queued/Reserved/
+    /// CapacityLost -> Cancel. Other states are rejected by the
+    /// machine and surface as errors to the caller.
+    pub fn fail_or_cancel_reservation(
+        &mut self,
+        record: &ReservationRecord,
+        now: i64,
+        diagnostic: Option<String>,
+    ) -> Result<ReservationRecord, ReservationError> {
+        match record.state {
+            ReservationState::Starting => {
+                self.fail_reservation(&record.id, Some(record.generation), now, diagnostic)
+            }
+            _ => self.transition_reservation(
+                &record.id,
+                ReservationEvent::Cancel,
+                Some(record.generation),
+                now,
+                diagnostic,
+            ),
+        }
+    }
+
     /// Release a reservation. Active/Starting/Stopping follow the frozen
     /// machine (Exit/Stop); a second release of an already terminal
     /// reservation is a no-op that only persists a `duplicate_release`

@@ -999,3 +999,44 @@ fn evicted_agent_with_unsupported_resume_reruns_and_records_the_diagnostic() {
     );
     assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 2);
 }
+
+#[test]
+fn d1008_restore_completion_with_agent_already_in_ledger() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, _backend, id) = eviction_fixture(&dir, false);
+    // Evicted agent with a checkpoint, still held in the admission
+    // ledger (as after daemon-recovery re-registration) but with no
+    // queue ticket.
+    let mut agent = engine.get(&id).unwrap();
+    agent.state = AgentState::Evicted;
+    agent.ownership = None;
+    engine.put(agent.clone(), None).unwrap();
+    engine
+        .store
+        .snapshot(&id, 1, "2026-12-11T00:00:00+09:00")
+        .unwrap();
+    let probe = engine.admission.submit(
+        job(&agent, true),
+        vivarium_core::admission::AdmissionSample::UNAVAILABLE,
+    );
+    assert!(
+        matches!(
+            probe,
+            Err(vivarium_core::admission::AdmissionError::Duplicate(_))
+        ),
+        "setup: agent must already be in the ledger, got {probe:?}"
+    );
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    engine
+        .start_restore(&id, 1, Some("d1008".into()), Some(reply_tx), None)
+        .unwrap();
+    engine.await_work();
+    let reply = reply_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("restore reply")
+        .expect("restore completion must reply Ok when the agent is already admitted");
+    let Reply::Value(value) = reply else {
+        panic!("expected value reply, got {reply:?}");
+    };
+    assert_eq!(value["saved"], json!(2), "{value}");
+}

@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use vivarium_core::runtime_model::{CLI_DAEMON_UNAVAILABLE_EXIT_CODE, CLI_REFUSAL_EXIT_CODE};
+use vivarium_core::runtime_model::{
+    RpcErrorCode, CLI_DAEMON_UNAVAILABLE_EXIT_CODE, CLI_REFUSAL_EXIT_CODE,
+};
 use vivarium_daemon::{Client, Paths, RpcError};
 
 fn random_hex(bytes: usize) -> Result<String> {
@@ -133,14 +135,38 @@ impl Session {
         Some(fds)
     }
 
-    fn status(&mut self) -> Option<Value> {
-        let client = self.client.as_mut()?;
-        client
-            .call::<Value>(
-                "worker.status",
-                json!({"worker_id": self.worker_id, "lease": self.lease}),
-            )
-            .ok()
+    /// `Ok(None)` means no answer yet (transport failure; the
+    /// caller reconnects). A daemon RPC error is definitive for
+    /// this worker (e.g. the queued spawn was rejected) and is
+    /// propagated instead of being retried forever.
+    fn status(&mut self) -> Result<Option<Value>> {
+        let Some(client) = self.client.as_mut() else {
+            return Ok(None);
+        };
+        match client.call::<Value>(
+            "worker.status",
+            json!({"worker_id": self.worker_id, "lease": self.lease}),
+        ) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) => {
+                let Some(rpc) = error.downcast_ref::<RpcError>() else {
+                    return Ok(None);
+                };
+                if crate::exec_cmd::is_transient_rpc(rpc) {
+                    return Ok(None);
+                }
+                // Propagate only definitive daemon answers: the
+                // capacity refusal (R-D9 terminal status) and
+                // terminal-reservation domain errors (-32000). All
+                // other RPC errors keep the reconnect behaviour —
+                // propagating them would let a transient daemon
+                // overload kill a running workload (R-D9b).
+                if rpc.code == RpcErrorCode::Capacity.code() || rpc.code == -32000 {
+                    return Err(error);
+                }
+                Ok(None)
+            }
+        }
     }
 
     fn signal(&mut self, signal: i32) {
@@ -154,11 +180,11 @@ impl Session {
 
     /// Poll status, reconnecting across a daemon restart (R-6).
     /// Returns the status value once one is obtained.
-    fn status_wait(&mut self, signals: &SignalPipe, pty: bool) -> Value {
+    fn status_wait(&mut self, signals: &SignalPipe, pty: bool) -> Result<Value> {
         let mut backoff = Duration::from_millis(200);
         loop {
-            if let Some(status) = self.status() {
-                return status;
+            if let Some(status) = self.status()? {
+                return Ok(status);
             }
             self.client = None;
             loop {
@@ -305,9 +331,31 @@ pub fn run(agent: String, mode: &str, command: Vec<OsString>) -> Result<i32> {
             run_pty(session, master, signals)
         } else {
             // Queued for admission: wait until spawned, then attach
-            // to receive the PTY master.
+            // to receive the PTY master. Pace the poll: status_wait
+            // returns immediately on success, so without the signal
+            // poll below this loop busy-spins on worker.status.
             loop {
-                let status = session.status_wait(&signals, true);
+                for signal in signals.poll_signals(250) {
+                    if signal != libc::SIGWINCH {
+                        // No worker-cancel RPC exists, and worker.signal
+                        // is invalid for a pending spawn (no ownership
+                        // row yet). Dropping the client is the daemon's
+                        // existing queued-cancel path: spawn_detached
+                        // cancels the admission ticket and terminalizes
+                        // the reservation. Exit conventionally 128+sig.
+                        session.client = None;
+                        return Ok(128 + signal);
+                    }
+                }
+                let status = match session.status_wait(&signals, true) {
+                    Ok(status) => status,
+                    Err(error) => {
+                        if let Some(code) = refusal(&error) {
+                            return Ok(code);
+                        }
+                        return Err(error);
+                    }
+                };
                 if status["state"].as_str() == Some("exited") {
                     return Ok(exit_with(&status));
                 }
@@ -332,7 +380,15 @@ fn run_stdio(mut session: Session) -> Result<i32> {
         for signal in signals.poll_signals(250) {
             session.signal(signal);
         }
-        let status = session.status_wait(&signals, false);
+        let status = match session.status_wait(&signals, false) {
+            Ok(status) => status,
+            Err(error) => {
+                if let Some(code) = refusal(&error) {
+                    return Ok(code);
+                }
+                return Err(error);
+            }
+        };
         if status["state"].as_str() == Some("exited") {
             return Ok(exit_with(&status));
         }
@@ -465,7 +521,15 @@ fn run_pty(mut session: Session, master: OwnedFd, signals: SignalPipe) -> Result
         }
         if last_status.elapsed() >= Duration::from_secs(1) {
             last_status = Instant::now();
-            let status = session.status_wait(&signals, true);
+            let status = match session.status_wait(&signals, true) {
+                Ok(status) => status,
+                Err(error) => {
+                    if let Some(code) = refusal(&error) {
+                        return Ok(code);
+                    }
+                    return Err(error);
+                }
+            };
             if status["state"].as_str() == Some("exited") {
                 drop(raw);
                 return Ok(exit_with(&status));
@@ -477,7 +541,15 @@ fn run_pty(mut session: Session, master: OwnedFd, signals: SignalPipe) -> Result
     // status, reconnecting across a daemon restart if needed. A
     // re-attach may offer a fresh master dup; it is closed unused.
     loop {
-        let status = session.status_wait(&signals, true);
+        let status = match session.status_wait(&signals, true) {
+            Ok(status) => status,
+            Err(error) => {
+                if let Some(code) = refusal(&error) {
+                    return Ok(code);
+                }
+                return Err(error);
+            }
+        };
         if status["state"].as_str() == Some("exited") {
             return Ok(exit_with(&status));
         }

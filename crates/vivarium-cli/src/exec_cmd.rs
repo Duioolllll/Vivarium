@@ -16,7 +16,7 @@ use std::process::Command;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use vivarium_core::runtime_model::{CLI_DAEMON_UNAVAILABLE_EXIT_CODE, CLI_REFUSAL_EXIT_CODE};
-use vivarium_daemon::{Client, Paths, RpcError};
+use vivarium_daemon::{Client, Paths, RpcError, CONNECTION_CAPACITY_MESSAGE};
 
 /// Single-argument probe argv that bypasses admission: version and
 /// help queries must not reserve memory (ARCH §2.4, Tier A wrappers).
@@ -216,6 +216,17 @@ fn direct_exec(command: &[OsString]) -> Result<i32> {
 
 /// Structured refusal mapping (D96): prefer `error.data.code` when
 /// present, fall back to the message text (v0.1-compatible output).
+/// Transient daemon RPC errors that callers may retry/reconnect
+/// on: BUSY (-32001, also sent at accept time), response timeout
+/// (-32002), and the connection-capacity overload (-32000 domain
+/// error distinguishable only by its message). Shared by the
+/// exec.prepare loop (R-D8) and run_cmd status polling (R-D9b) so
+/// a moment of daemon pressure cannot kill a waiting/running
+/// workload on either path.
+pub(crate) fn is_transient_rpc(rpc: &RpcError) -> bool {
+    rpc.is_busy() || rpc.is_timeout() || rpc.message == CONNECTION_CAPACITY_MESSAGE
+}
+
 fn refusal_exit(error: &anyhow::Error) -> Option<i32> {
     let rpc = error.downcast_ref::<RpcError>()?;
     use vivarium_core::runtime_model::RpcErrorCode;
@@ -294,7 +305,23 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
                 if let Some(code) = refusal_exit(&error) {
                     return Ok(code);
                 }
-                if !ever_ok {
+                let rpc = error.downcast_ref::<RpcError>();
+                // Transient RPC errors are retryable with the same
+                // idempotency key/lease: BUSY (-32001, also sent at
+                // accept time), response timeout (-32002), and the
+                // connection-capacity overload (a -32000 domain error
+                // distinguishable only by this message, matched here
+                // in one place).
+                let transient = rpc.is_some_and(is_transient_rpc);
+                if !transient && rpc.is_some() {
+                    // The daemon answered with a terminal RPC error
+                    // for this reservation (failed/released/expired,
+                    // lease mismatch). Only transport errors
+                    // (connect/IO/EOF) otherwise retry via reconnect;
+                    // retrying a domain error loops forever.
+                    return Err(error);
+                }
+                if !ever_ok && !transient {
                     return Err(error);
                 }
                 // Daemon restart mid-wait: reconnect and keep the

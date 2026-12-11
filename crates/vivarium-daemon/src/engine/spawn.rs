@@ -258,7 +258,45 @@ impl<B: super::Backend> Engine<B> {
     }
 
     pub(super) fn worker_status(&mut self, request: WorkerRef) -> Result<Value, RpcError> {
-        let (_record, agent) = self.spawn_lease_check(&request.worker_id, &request.lease)?;
+        let (record, agent) = self.spawn_lease_check(&request.worker_id, &request.lease)?;
+        if record.state.is_terminal() {
+            // Terminal rows with a recorded exit answer exited; never-
+            // launched terminal rows (e.g. admission-rejected queued
+            // spawns) have no recoverable worker, so answer with the
+            // terminal refusal instead of "ownership row missing" —
+            // a waiting client must exit, not poll forever (R-D9).
+            if let Some((exit_code, signal, _raw)) = self
+                .store
+                .spawn_exit(&request.worker_id)
+                .map_err(public_error)?
+            {
+                return Ok(json!({
+                    "worker_id": request.worker_id,
+                    "agent_id": agent.0,
+                    "state": "exited",
+                    "exit_code": exit_code,
+                    "signal": signal,
+                }));
+            }
+            let diagnostic = record.diagnostic.clone().unwrap_or_default();
+            let detail = diagnostic
+                .strip_prefix("admission rejected: ")
+                .unwrap_or(&diagnostic);
+            if diagnostic.starts_with("admission rejected")
+                || detail.contains("exceeds admission capacity")
+            {
+                return Err(RpcError::with_data(
+                    vivarium_core::runtime_model::RpcErrorCode::Capacity.code(),
+                    format!("capacity: {detail}"),
+                    json!({"code": "capacity"}),
+                ));
+            }
+            return Err(RpcError::domain(if diagnostic.is_empty() {
+                "spawn reservation ended before launch".to_owned()
+            } else {
+                diagnostic
+            }));
+        }
         self.spawn_worker_or_recover(&request.worker_id, &agent)?;
         if let Some((exit_code, signal, _raw)) = self
             .store
@@ -353,6 +391,7 @@ impl<B: super::Backend> Engine<B> {
             .spawns
             .get_mut(&worker_id)
             .expect("recovered worker present");
+        let stale_client = worker.attached;
         worker.attached = Some(client);
         worker.detached_at = None;
         worker.stop_phase = 0;
@@ -362,6 +401,9 @@ impl<B: super::Backend> Engine<B> {
             worker.master = reacquire_master(&worker.slot_dir);
         }
         let (value, fds) = self.spawn_reply(self.spawns.get(&worker_id).unwrap());
+        if let Some(old) = stale_client.filter(|old| *old != client) {
+            self.spawn_attachments.remove(&old);
+        }
         self.spawn_attachments.insert(client, worker_id);
         Ok(if fds.is_empty() {
             Reply::Value(value)
@@ -416,8 +458,11 @@ impl<B: super::Backend> Engine<B> {
             .reservations_in_states(&[vivarium_core::runtime_model::ReservationState::Queued])?;
         for record in rows {
             if record.id.starts_with("spawn-") {
-                self.store.fail_reservation(
+                // D5: never-launched Queued rows terminalize via Cancel
+                // (LaunchFailed is only valid from Starting).
+                self.store.transition_reservation(
                     &record.id,
+                    vivarium_core::runtime_model::ReservationEvent::Cancel,
                     Some(record.generation),
                     now,
                     Some("daemon restarted before spawn admission".into()),
@@ -431,6 +476,15 @@ impl<B: super::Backend> Engine<B> {
     /// PTY workers keep their master for the hold window (tick).
     pub(super) fn spawn_detached(&mut self, client: u64) {
         if let Some(worker_id) = self.spawn_attachments.remove(&client) {
+            // D6: a superseded client's late disconnect must not detach
+            // a worker that a newer client has since attached to.
+            let still_attached = self
+                .spawns
+                .get(&worker_id)
+                .is_some_and(|worker| worker.attached == Some(client));
+            if !still_attached {
+                return;
+            }
             // Queued (never launched): cancel the admission ticket
             // and fail the persisted reservation; no process ran.
             let is_pending = self
@@ -441,13 +495,14 @@ impl<B: super::Backend> Engine<B> {
                 if let Some(worker) = self.spawns.remove(&worker_id) {
                     self.admission.cancel(&worker.agent);
                     let now = chrono::Utc::now().timestamp();
-                    if let Err(err) = self.store.fail_reservation(
+                    if let Err(err) = self.store.transition_reservation(
                         &worker_id,
+                        vivarium_core::runtime_model::ReservationEvent::Cancel,
                         Some(worker.generation),
                         now,
                         Some("client disconnected while queued".into()),
                     ) {
-                        eprintln!("vivarium: cannot fail queued spawn {worker_id}: {err}");
+                        eprintln!("vivarium: cannot cancel queued spawn {worker_id}: {err}");
                     }
                 }
                 return;
@@ -583,12 +638,13 @@ impl<B: super::Backend> Engine<B> {
             Ok(claimed) => claimed,
             Err(_) => {
                 self.admission.finish(&worker.agent.clone());
-                let _ = self.store.fail_reservation(
-                    &worker.worker_id.clone(),
-                    Some(worker.generation),
-                    now,
-                    Some("spawn claim failed".into()),
-                );
+                if let Ok(Some(record)) = self.store.reservation(&worker.worker_id.clone()) {
+                    let _ = self.store.fail_or_cancel_reservation(
+                        &record,
+                        now,
+                        Some("spawn claim failed".into()),
+                    );
+                }
                 worker.finished = true;
                 return true;
             }
@@ -639,19 +695,47 @@ impl<B: super::Backend> Engine<B> {
         if worker.pending.is_some() {
             let pending = worker.pending.take().expect("pending checked");
             let sample = self.sample_admission_memory();
-            // E2-R3: one queue order — if the tick retry admitted
-            // this job first (ticket consumed, ledger inserted),
-            // promote directly; otherwise recheck through decide.
-            let admitted = self.admission.queue_position(&worker.agent).is_none()
-                || self
-                    .admission
-                    .recheck(&worker.agent.clone(), sample)
-                    .is_some_and(|decision| decision.admitted());
-            if admitted {
+            // E2-R3: one queue order — promote only when the ledger
+            // actually holds this agent. A missing queue ticket is
+            // NOT proof of admission: with the reject capacity
+            // policy decide() removes over-capacity tickets without
+            // inserting them into the ledger (D9), and such a spawn
+            // must end terminal instead of launching.
+            if self.admission.is_admitted(&worker.agent) {
                 return self.promote_pending(worker, pending);
             }
-            worker.pending = Some(pending);
-            return false;
+            let mut rejection: Option<String> = None;
+            if self.admission.queue_position(&worker.agent).is_some() {
+                let decision = self.admission.recheck(&worker.agent.clone(), sample);
+                if decision
+                    .as_ref()
+                    .is_some_and(|decision| decision.admitted())
+                {
+                    return self.promote_pending(worker, pending);
+                }
+                if self.admission.queue_position(&worker.agent).is_some() {
+                    worker.pending = Some(pending);
+                    return false;
+                }
+                rejection = decision.map(|decision| decision.memory.capacity_diagnostic());
+            }
+            // Rejected (ticket removed, never admitted) or never
+            // submitted: terminalize instead of launching.
+            self.admission.cancel(&worker.agent);
+            self.admission.finish(&worker.agent.clone());
+            let now = chrono::Utc::now().timestamp();
+            let _ =
+                self.store.transition_reservation(
+                    &worker.worker_id.clone(),
+                    vivarium_core::runtime_model::ReservationEvent::Cancel,
+                    Some(worker.generation),
+                    now,
+                    Some(rejection.unwrap_or_else(|| {
+                        "admission rejected: reservation exceeds capacity".into()
+                    })),
+                );
+            worker.finished = true;
+            return true;
         }
         if let Some(status) = read_worker_status(worker) {
             let _ = self.store.record_spawn_exit(

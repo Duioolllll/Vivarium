@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::{json, Value};
 use vivarium_core::runtime_model::{
-    CLI_DAEMON_UNAVAILABLE_EXIT_CODE, CLI_REFUSAL_EXIT_CODE, RpcErrorCode,
+    RpcErrorCode, CLI_DAEMON_UNAVAILABLE_EXIT_CODE, CLI_REFUSAL_EXIT_CODE,
 };
 use vivarium_daemon::{Client, Paths, RpcError};
 

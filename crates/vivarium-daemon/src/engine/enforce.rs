@@ -456,6 +456,29 @@ impl<B: Backend> Engine<B> {
                     );
                     break;
                 }
+                // D4: exec queue entries also have no Agent row.
+                // decide() may already have consumed the ticket and
+                // counted the reserve in the ledger; promotion is
+                // the client's replay claim, never apply_admission.
+                // Record and break like spawns instead of failing
+                // the whole tick on `get` (which also skipped the
+                // capacity-diagnostics refresh below).
+                let is_exec_ticket = !self.agents.contains_key(&decision.id)
+                    && self
+                        .store
+                        .reservation(&format!("exec-{}", decision.id.0))
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if is_exec_ticket {
+                    self.record_admission(
+                        "admission",
+                        Some(&decision.id),
+                        decision.reason.as_str(),
+                        &decision.memory,
+                    );
+                    break;
+                }
                 if !decision.admitted() {
                     let agent = self.get(&decision.id)?;
                     if (decision.reason == Reason::ReservationExceedsCapacity

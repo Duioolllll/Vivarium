@@ -554,17 +554,24 @@ impl<B: Backend> Engine<B> {
                         .recheck(&fields.agent, sample)
                         .is_some_and(|decision| decision.admitted())
                 } else {
-                    self.admission
-                        .submit(
-                            vivarium_core::admission::Job {
-                                id: fields.agent.clone(),
-                                priority: vivarium_core::Priority::Interactive,
-                                expected_peak_bytes: Some(reserve),
-                            },
-                            sample,
-                        )
-                        .map(|decision| decision.admitted())
-                        .map_err(|err| RpcError::domain(err.to_string()))?
+                    match self.admission.submit(
+                        vivarium_core::admission::Job {
+                            id: fields.agent.clone(),
+                            priority: vivarium_core::Priority::Interactive,
+                            expected_peak_bytes: Some(reserve),
+                        },
+                        sample,
+                    ) {
+                        Ok(decision) => decision.admitted(),
+                        // D4: a tick decide() may already have consumed
+                        // the ticket and counted the reserve in the
+                        // ledger (apply_admission does not apply to
+                        // exec). The ledger entry is the single count;
+                        // fall through to the fit+claim below exactly
+                        // once (store transitions guard duplicates).
+                        Err(vivarium_core::admission::AdmissionError::Duplicate(_)) => true,
+                        Err(err) => return Err(RpcError::domain(err.to_string())),
+                    }
                 };
                 if !admitted {
                     let mut value = go_reply(self, record);

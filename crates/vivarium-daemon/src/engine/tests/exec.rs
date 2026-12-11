@@ -1002,3 +1002,183 @@ fn reconcile_derives_scope_path_when_recorded_empty() {
         "ended check must use the derived scope path, got {groups:?} derived={derived:?}"
     );
 }
+
+#[test]
+fn tick_with_queued_exec_head_does_not_fail() {
+    // D4: a queued exec ticket at the queue head must not abort
+    // the tick with "agent not found" (it has no Agent row).
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(1400 * MB);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = exec_params(
+        dir.path(),
+        sleeper.id(),
+        "exec-tick-queued-key",
+        Some("tick-token-12345"),
+    );
+    let Reply::Value(queued) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(queued["state"], json!("queued"), "{queued}");
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    let rows = engine.store.reservations().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].state,
+        vivarium_core::runtime_model::ReservationState::Queued
+    );
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}
+
+#[test]
+fn tick_admitted_exec_then_replay_claims_once_without_double_count() {
+    // D4: tick decide() may consume the exec ticket and count its
+    // reserve in the ledger before the client replay. The replay
+    // must claim exactly once (no Duplicate error, no double
+    // count), and the tick itself must not fail.
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(1400 * MB);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = exec_params(
+        dir.path(),
+        sleeper.id(),
+        "exec-tick-admitted-key",
+        Some("tick-token-67890"),
+    );
+    let Reply::Value(queued) = engine.handle(0, "exec.prepare", params.clone()).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(queued["state"], json!("queued"), "{queued}");
+    let agent_id = queued["agent_id"].as_str().unwrap().to_owned();
+    let agent = AgentId(agent_id.clone());
+
+    backend.0.lock().unwrap().available = Some(7000 * MB);
+    let baseline = {
+        let sample = engine.sample_admission_memory();
+        engine
+            .admission
+            .check_memory(&sample, None)
+            .available_for_new_bytes
+    };
+    engine.tick().unwrap();
+    assert_eq!(
+        engine.admission.queue_position(&agent),
+        None,
+        "tick decide consumed the exec ticket"
+    );
+    let after_tick = {
+        let sample = engine.sample_admission_memory();
+        engine
+            .admission
+            .check_memory(&sample, None)
+            .available_for_new_bytes
+    };
+    assert_eq!(
+        after_tick,
+        baseline - i128::from(256 * MIB),
+        "ledger counts the exec reserve exactly once after tick decide"
+    );
+
+    let Reply::Value(claimed) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("claimed reply value");
+    };
+    assert_eq!(claimed["state"], json!("claimed"), "{claimed}");
+    assert_eq!(
+        engine.store.reservations().unwrap().len(),
+        1,
+        "exactly one reservation"
+    );
+    let after_claim = {
+        let sample = engine.sample_admission_memory();
+        engine
+            .admission
+            .check_memory(&sample, None)
+            .available_for_new_bytes
+    };
+    assert_eq!(
+        after_claim, after_tick,
+        "replay claim must not double-count"
+    );
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}
+
+#[test]
+fn run_agent_behind_queued_exec_head_is_admitted_and_ticks_stay_ok() {
+    // D4 head-of-line: ticks must not abort on the exec head while
+    // a run agent waits behind it; the run agent is admitted once
+    // capacity frees.
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(1400 * MB);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = exec_params(
+        dir.path(),
+        sleeper.id(),
+        "exec-head-key",
+        Some("head-token-123456"),
+    );
+    let Reply::Value(queued) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(queued["state"], json!("queued"), "{queued}");
+    // Queue a run agent behind the exec head directly in the
+    // admission queue (RPC run submission is covered elsewhere).
+    let mut run_agent = row(dir.path());
+    run_agent.state = AgentState::Queued;
+    run_agent.estimate = 256 * MIB;
+    let run_id = run_agent.id.clone();
+    engine.agents.insert(run_id.clone(), run_agent.clone());
+    engine.store.save(&run_agent, None).unwrap();
+    let sample = engine.sample_admission_memory();
+    let decision = engine
+        .admission
+        .submit(
+            vivarium_core::admission::Job {
+                id: run_id.clone(),
+                priority: vivarium_core::Priority::Interactive,
+                expected_peak_bytes: Some(256 * MIB),
+            },
+            sample,
+        )
+        .unwrap();
+    assert!(
+        !decision.admitted(),
+        "run must queue behind capacity: {decision:?}"
+    );
+    backend.0.lock().unwrap().available = Some(7000 * MB);
+    for _ in 0..5 {
+        engine.tick().unwrap();
+    }
+    engine.await_work();
+    let agent = engine.get(&run_id).unwrap();
+    assert_ne!(
+        agent.state,
+        AgentState::Queued,
+        "run agent behind the exec head must be admitted"
+    );
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}

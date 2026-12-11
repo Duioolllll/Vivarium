@@ -631,12 +631,9 @@ impl Store {
         diagnostic: Option<String>,
     ) -> Result<ReservationRecord, ReservationError> {
         match record.state {
-            ReservationState::Starting => self.fail_reservation(
-                &record.id,
-                Some(record.generation),
-                now,
-                diagnostic,
-            ),
+            ReservationState::Starting => {
+                self.fail_reservation(&record.id, Some(record.generation), now, diagnostic)
+            }
             _ => self.transition_reservation(
                 &record.id,
                 ReservationEvent::Cancel,

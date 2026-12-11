@@ -1072,9 +1072,10 @@ fn d5_engine_new_starts_with_persisted_queued_spawn_row() {
         .unwrap();
     let paths = fx.paths();
     let backend = fx.backend.clone();
-    fx.engine = Engine::new(backend, paths)
-        .expect("daemon must start with a persisted queued spawn row");
-    let record = fx.engine
+    fx.engine =
+        Engine::new(backend, paths).expect("daemon must start with a persisted queued spawn row");
+    let record = fx
+        .engine
         .store
         .reservation("spawn-d5queued")
         .unwrap()
@@ -1120,9 +1121,10 @@ fn d5_queued_spawn_client_disconnect_ends_terminal_and_restart_succeeds() {
     );
     let paths = fx.paths();
     let backend = fx.backend.clone();
-    fx.engine = Engine::new(backend, paths)
-        .expect("restart succeeds after queued-spawn disconnect");
-    let record = fx.engine
+    fx.engine =
+        Engine::new(backend, paths).expect("restart succeeds after queued-spawn disconnect");
+    let record = fx
+        .engine
         .store
         .reservation(&worker_id)
         .unwrap()
@@ -1178,11 +1180,7 @@ fn d6_stale_client_disconnect_does_not_detach_reattached_worker() {
     // Disconnecting the superseded client must not detach the worker
     // or start the PTY hold timer.
     fx.engine.spawn_detached(7);
-    let worker = fx
-        .engine
-        .spawns
-        .get(&worker_id)
-        .expect("worker tracked");
+    let worker = fx.engine.spawns.get(&worker_id).expect("worker tracked");
     assert_eq!(
         worker.attached,
         Some(9),
@@ -1194,11 +1192,7 @@ fn d6_stale_client_disconnect_does_not_detach_reattached_worker() {
     );
     // Disconnecting the current client starts the hold.
     fx.engine.spawn_detached(9);
-    let worker = fx
-        .engine
-        .spawns
-        .get(&worker_id)
-        .expect("worker tracked");
+    let worker = fx.engine.spawns.get(&worker_id).expect("worker tracked");
     assert_eq!(worker.attached, None);
     assert!(
         worker.detached_at.is_some(),
@@ -1238,8 +1232,7 @@ fn d5_sweep_terminalizes_stale_orphan_queued_spawn_row() {
         "sweep must terminalize stale orphan queued spawn, got {:?}",
         record.state
     );
-    fx.engine = Engine::new(fx.backend.clone(), fx.paths())
-        .expect("restart succeeds after sweep");
+    fx.engine = Engine::new(fx.backend.clone(), fx.paths()).expect("restart succeeds after sweep");
 }
 
 #[test]
@@ -1322,7 +1315,10 @@ fn d9_wait_policy_spawn_stays_queued() {
         worker.pending.is_some(),
         "wait-policy spawn must stay pending"
     );
-    assert_eq!(worker.supervisor_pid, 0, "wait-policy spawn must not launch");
+    assert_eq!(
+        worker.supervisor_pid, 0,
+        "wait-policy spawn must not launch"
+    );
     let record = fx
         .engine
         .store

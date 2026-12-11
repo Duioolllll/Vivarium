@@ -223,7 +223,16 @@ fn serve_conn(
         let id = request["id"].clone();
         let method = request["method"].as_str().unwrap_or("").to_owned();
         let params = request["params"].clone();
-        let (response, reply_fds) = handle(&method, params, fds, &runtime, &workers, &counter, &queue_hold, &status_calls);
+        let (response, reply_fds) = handle(
+            &method,
+            params,
+            fds,
+            &runtime,
+            &workers,
+            &counter,
+            &queue_hold,
+            &status_calls,
+        );
         let envelope = match response {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err((code, message)) => {
@@ -262,7 +271,10 @@ fn handle(
             Ok((value, reply_fds)) => (Ok(value), reply_fds),
             Err(err) => (Err(err), Vec::new()),
         },
-        "worker.status" => (status_worker(params, workers, queue_hold, status_calls), Vec::new()),
+        "worker.status" => (
+            status_worker(params, workers, queue_hold, status_calls),
+            Vec::new(),
+        ),
         "worker.signal" => (signal_worker(params, workers), Vec::new()),
         "worker.attach_client" => match attach_worker(params, workers) {
             Ok((value, reply_fds)) => (Ok(value), reply_fds),

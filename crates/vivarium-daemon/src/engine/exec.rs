@@ -769,7 +769,7 @@ impl<B: Backend> Engine<B> {
                     request.io_mode.clone(),
                     updated.cgroup.clone().unwrap_or_default(),
                     &self.startup_slice,
-                    &limits,
+                    limits,
                 );
                 value["state"] = json!("claimed");
                 Ok(value)

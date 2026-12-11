@@ -166,7 +166,7 @@ fn scope_argv(
 pub(crate) fn scope_check_entrypoint() -> Option<Result<i32>> {
     let mut args = std::env::args_os();
     let _program = args.next()?;
-    if args.next()? != OsString::from("--vivarium-scope-check") {
+    if args.next()? != "--vivarium-scope-check" {
         return None;
     }
     let rest: Vec<OsString> = args.collect();

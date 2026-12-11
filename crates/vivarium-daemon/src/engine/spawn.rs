@@ -352,6 +352,7 @@ impl<B: super::Backend> Engine<B> {
             .spawns
             .get_mut(&worker_id)
             .expect("recovered worker present");
+        let stale_client = worker.attached;
         worker.attached = Some(client);
         worker.detached_at = None;
         worker.stop_phase = 0;
@@ -361,6 +362,9 @@ impl<B: super::Backend> Engine<B> {
             worker.master = reacquire_master(&worker.slot_dir);
         }
         let (value, fds) = self.spawn_reply(self.spawns.get(&worker_id).unwrap());
+        if let Some(old) = stale_client.filter(|old| *old != client) {
+            self.spawn_attachments.remove(&old);
+        }
         self.spawn_attachments.insert(client, worker_id);
         Ok(if fds.is_empty() {
             Reply::Value(value)
@@ -433,6 +437,15 @@ impl<B: super::Backend> Engine<B> {
     /// PTY workers keep their master for the hold window (tick).
     pub(super) fn spawn_detached(&mut self, client: u64) {
         if let Some(worker_id) = self.spawn_attachments.remove(&client) {
+            // D6: a superseded client's late disconnect must not detach
+            // a worker that a newer client has since attached to.
+            let still_attached = self
+                .spawns
+                .get(&worker_id)
+                .is_some_and(|worker| worker.attached == Some(client));
+            if !still_attached {
+                return;
+            }
             // Queued (never launched): cancel the admission ticket
             // and fail the persisted reservation; no process ran.
             let is_pending = self

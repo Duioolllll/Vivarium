@@ -1131,3 +1131,69 @@ fn d5_queued_spawn_client_disconnect_ends_terminal_and_restart_succeeds() {
     drop(in_write);
     drop(out_read);
 }
+
+#[test]
+fn d6_stale_client_disconnect_does_not_detach_reattached_worker() {
+    let mut fx = SpawnFixture::new();
+    let script = fx._dir.path().join("tty-echo.py");
+    std::fs::write(&script, TTY_ECHO_PY).unwrap();
+    let reply = fx
+        .start(
+            7,
+            vec![
+                b"/usr/bin/python3".to_vec(),
+                b"-I".to_vec(),
+                script.as_os_str().as_encoded_bytes().to_vec(),
+            ],
+            "pty",
+            Vec::new(),
+            json!({"pty_hold_s": 60}),
+        )
+        .unwrap();
+    let (started, master_fds) = match reply {
+        Reply::ValueWithFds(value, fds) => (value, fds),
+        _ => panic!("expected pty master fd reply"),
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
+    let _master = StdFile::from(master_fds.into_iter().next().unwrap());
+    // Reattach on a second client; the first client's entry is stale.
+    fx.engine
+        .handle_with_fds(
+            9,
+            "worker.attach_client",
+            json!({"worker_id": worker_id, "lease": lease}),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    // Disconnecting the superseded client must not detach the worker
+    // or start the PTY hold timer.
+    fx.engine.spawn_detached(7);
+    let worker = fx
+        .engine
+        .spawns
+        .get(&worker_id)
+        .expect("worker tracked");
+    assert_eq!(
+        worker.attached,
+        Some(9),
+        "worker must stay attached to the new client"
+    );
+    assert!(
+        worker.detached_at.is_none(),
+        "PTY hold timer must not start on stale disconnect"
+    );
+    // Disconnecting the current client starts the hold.
+    fx.engine.spawn_detached(9);
+    let worker = fx
+        .engine
+        .spawns
+        .get(&worker_id)
+        .expect("worker tracked");
+    assert_eq!(worker.attached, None);
+    assert!(
+        worker.detached_at.is_some(),
+        "PTY hold must start when the attached client disconnects"
+    );
+}

@@ -415,8 +415,11 @@ impl<B: super::Backend> Engine<B> {
             .reservations_in_states(&[vivarium_core::runtime_model::ReservationState::Queued])?;
         for record in rows {
             if record.id.starts_with("spawn-") {
-                self.store.fail_reservation(
+                // D5: never-launched Queued rows terminalize via Cancel
+                // (LaunchFailed is only valid from Starting).
+                self.store.transition_reservation(
                     &record.id,
+                    vivarium_core::runtime_model::ReservationEvent::Cancel,
                     Some(record.generation),
                     now,
                     Some("daemon restarted before spawn admission".into()),
@@ -440,13 +443,14 @@ impl<B: super::Backend> Engine<B> {
                 if let Some(worker) = self.spawns.remove(&worker_id) {
                     self.admission.cancel(&worker.agent);
                     let now = chrono::Utc::now().timestamp();
-                    if let Err(err) = self.store.fail_reservation(
+                    if let Err(err) = self.store.transition_reservation(
                         &worker_id,
+                        vivarium_core::runtime_model::ReservationEvent::Cancel,
                         Some(worker.generation),
                         now,
                         Some("client disconnected while queued".into()),
                     ) {
-                        eprintln!("vivarium: cannot fail queued spawn {worker_id}: {err}");
+                        eprintln!("vivarium: cannot cancel queued spawn {worker_id}: {err}");
                     }
                 }
                 return;

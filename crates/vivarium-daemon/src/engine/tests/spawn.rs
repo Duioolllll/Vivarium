@@ -1050,3 +1050,84 @@ fn queued_spawn_does_not_block_fitting_run_backfill() {
     let status = fx.wait_exited(&worker_id, &lease);
     assert_eq!(status["exit_code"], json!(0));
 }
+
+#[test]
+fn d5_engine_new_starts_with_persisted_queued_spawn_row() {
+    use crate::store::NewReservation;
+    let mut fx = SpawnFixture::new();
+    let now = chrono::Utc::now().timestamp();
+    fx.engine
+        .store
+        .create_reservation(
+            NewReservation {
+                id: Some("spawn-d5queued".into()),
+                reserved_bytes: 268_435_456,
+                ttl_s: None,
+                lease_token_hash: None,
+                idempotency_key: None,
+                params_hash: None,
+            },
+            now,
+        )
+        .unwrap();
+    let paths = fx.paths();
+    let backend = fx.backend.clone();
+    fx.engine = Engine::new(backend, paths)
+        .expect("daemon must start with a persisted queued spawn row");
+    let record = fx.engine
+        .store
+        .reservation("spawn-d5queued")
+        .unwrap()
+        .expect("row exists");
+    assert!(
+        record.state.is_terminal(),
+        "queued spawn row must end terminal, got {:?}",
+        record.state
+    );
+}
+
+#[test]
+fn d5_queued_spawn_client_disconnect_ends_terminal_and_restart_succeeds() {
+    let mut fx = SpawnFixture::new();
+    fx.backend.0.lock().unwrap().available = Some(300 * MIB);
+    let (in_read, mut in_write) = cloexec_pipe();
+    let (out_read, out_write) = cloexec_pipe();
+    let err_write = out_write.try_clone().unwrap();
+    let fds = vec![
+        OwnedFd::from(in_read),
+        OwnedFd::from(out_write),
+        OwnedFd::from(err_write),
+    ];
+    let started = fx
+        .start(7, vec![b"/bin/cat".to_vec()], "stdio", fds, json!({}))
+        .unwrap();
+    let Reply::Value(started) = started else {
+        panic!("worker.start must return a value");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["state"], json!("queued"), "must queue: {started}");
+    fx.engine.spawn_detached(7);
+    let record = fx
+        .engine
+        .store
+        .reservation(&worker_id)
+        .unwrap()
+        .expect("row exists");
+    assert!(
+        record.state.is_terminal(),
+        "disconnected queued spawn must end terminal, got {:?}",
+        record.state
+    );
+    let paths = fx.paths();
+    let backend = fx.backend.clone();
+    fx.engine = Engine::new(backend, paths)
+        .expect("restart succeeds after queued-spawn disconnect");
+    let record = fx.engine
+        .store
+        .reservation(&worker_id)
+        .unwrap()
+        .expect("row exists");
+    assert!(record.state.is_terminal());
+    drop(in_write);
+    drop(out_read);
+}

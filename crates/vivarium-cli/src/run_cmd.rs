@@ -305,8 +305,22 @@ pub fn run(agent: String, mode: &str, command: Vec<OsString>) -> Result<i32> {
             run_pty(session, master, signals)
         } else {
             // Queued for admission: wait until spawned, then attach
-            // to receive the PTY master.
+            // to receive the PTY master. Pace the poll: status_wait
+            // returns immediately on success, so without the signal
+            // poll below this loop busy-spins on worker.status.
             loop {
+                for signal in signals.poll_signals(250) {
+                    if signal != libc::SIGWINCH {
+                        // No worker-cancel RPC exists, and worker.signal
+                        // is invalid for a pending spawn (no ownership
+                        // row yet). Dropping the client is the daemon's
+                        // existing queued-cancel path: spawn_detached
+                        // cancels the admission ticket and terminalizes
+                        // the reservation. Exit conventionally 128+sig.
+                        session.client = None;
+                        return Ok(128 + signal);
+                    }
+                }
                 let status = session.status_wait(&signals, true);
                 if status["state"].as_str() == Some("exited") {
                     return Ok(exit_with(&status));

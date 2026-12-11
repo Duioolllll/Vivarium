@@ -16,7 +16,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,6 +46,8 @@ struct FakeDaemon {
     workers: Arc<Mutex<HashMap<String, FakeWorker>>>,
     counter: Arc<Mutex<u64>>,
     stop: Arc<AtomicBool>,
+    queue_hold: Arc<AtomicBool>,
+    status_calls: Arc<AtomicUsize>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -55,18 +57,24 @@ impl FakeDaemon {
         let workers = Arc::new(Mutex::new(HashMap::new()));
         let counter = Arc::new(Mutex::new(0u64));
         let stop = Arc::new(AtomicBool::new(false));
+        let queue_hold = Arc::new(AtomicBool::new(false));
+        let status_calls = Arc::new(AtomicUsize::new(0));
         let handle = Self::listen(
             runtime.to_path_buf(),
             socket.clone(),
             workers.clone(),
             counter.clone(),
             stop.clone(),
+            queue_hold.clone(),
+            status_calls.clone(),
         );
         Self {
             socket,
             workers,
             counter,
             stop,
+            queue_hold,
+            status_calls,
             handle: Some(handle),
         }
     }
@@ -77,6 +85,8 @@ impl FakeDaemon {
         workers: Arc<Mutex<HashMap<String, FakeWorker>>>,
         counter: Arc<Mutex<u64>>,
         stop: Arc<AtomicBool>,
+        queue_hold: Arc<AtomicBool>,
+        status_calls: Arc<AtomicUsize>,
     ) -> thread::JoinHandle<()> {
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -86,9 +96,16 @@ impl FakeDaemon {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                let (workers, counter, runtime) =
-                    (workers.clone(), counter.clone(), runtime.clone());
-                thread::spawn(move || serve_conn(stream, runtime, workers, counter));
+                let (workers, counter, runtime, queue_hold, status_calls) = (
+                    workers.clone(),
+                    counter.clone(),
+                    runtime.clone(),
+                    queue_hold.clone(),
+                    status_calls.clone(),
+                );
+                thread::spawn(move || {
+                    serve_conn(stream, runtime, workers, counter, queue_hold, status_calls)
+                });
             }
         })
     }
@@ -109,6 +126,8 @@ impl FakeDaemon {
             self.workers.clone(),
             self.counter.clone(),
             self.stop.clone(),
+            self.queue_hold.clone(),
+            self.status_calls.clone(),
         ));
     }
 }
@@ -189,6 +208,8 @@ fn serve_conn(
     runtime: PathBuf,
     workers: Arc<Mutex<HashMap<String, FakeWorker>>>,
     counter: Arc<Mutex<u64>>,
+    queue_hold: Arc<AtomicBool>,
+    status_calls: Arc<AtomicUsize>,
 ) {
     let mut reader = LineReader { buffer: Vec::new() };
     let mut writer = match stream.try_clone() {
@@ -202,7 +223,7 @@ fn serve_conn(
         let id = request["id"].clone();
         let method = request["method"].as_str().unwrap_or("").to_owned();
         let params = request["params"].clone();
-        let (response, reply_fds) = handle(&method, params, fds, &runtime, &workers, &counter);
+        let (response, reply_fds) = handle(&method, params, fds, &runtime, &workers, &counter, &queue_hold, &status_calls);
         let envelope = match response {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err((code, message)) => {
@@ -233,13 +254,15 @@ fn handle(
     runtime: &Path,
     workers: &Arc<Mutex<HashMap<String, FakeWorker>>>,
     counter: &Arc<Mutex<u64>>,
+    queue_hold: &AtomicBool,
+    status_calls: &AtomicUsize,
 ) -> (MethodResult, Vec<OwnedFd>) {
     match method {
-        "worker.start" => match start_worker(params, fds, runtime, workers, counter) {
+        "worker.start" => match start_worker(params, fds, runtime, workers, counter, queue_hold) {
             Ok((value, reply_fds)) => (Ok(value), reply_fds),
             Err(err) => (Err(err), Vec::new()),
         },
-        "worker.status" => (status_worker(params, workers), Vec::new()),
+        "worker.status" => (status_worker(params, workers, queue_hold, status_calls), Vec::new()),
         "worker.signal" => (signal_worker(params, workers), Vec::new()),
         "worker.attach_client" => match attach_worker(params, workers) {
             Ok((value, reply_fds)) => (Ok(value), reply_fds),
@@ -255,6 +278,7 @@ fn start_worker(
     runtime: &Path,
     workers: &Arc<Mutex<HashMap<String, FakeWorker>>>,
     counter: &Arc<Mutex<u64>>,
+    queue_hold: &AtomicBool,
 ) -> std::result::Result<(Value, Vec<OwnedFd>), (i64, String)> {
     let io_mode = params["io_mode"].as_str().unwrap_or("stdio").to_owned();
     let pty = io_mode == "pty";
@@ -377,6 +401,23 @@ fn start_worker(
             io_mode: io_mode.clone(),
         },
     );
+    if queue_hold.load(Ordering::Relaxed) {
+        return Ok((
+            json!({
+                "worker_id": worker_id,
+                "agent_id": AGENT_ID,
+                "lease_token": lease,
+                "generation": 1,
+                "supervisor_pid": supervisor_pid,
+                "workload_pid": workload_pid,
+                "io_mode": io_mode,
+                "placement": "standalone",
+                "launch": "daemon_spawn",
+                "state": "queued",
+            }),
+            Vec::new(),
+        ));
+    }
     Ok((
         json!({
             "worker_id": worker_id,
@@ -408,8 +449,23 @@ fn lease_check(
     }
 }
 
-fn status_worker(params: Value, workers: &Arc<Mutex<HashMap<String, FakeWorker>>>) -> MethodResult {
+fn status_worker(
+    params: Value,
+    workers: &Arc<Mutex<HashMap<String, FakeWorker>>>,
+    queue_hold: &AtomicBool,
+    status_calls: &AtomicUsize,
+) -> MethodResult {
+    status_calls.fetch_add(1, Ordering::Relaxed);
     let worker_id = lease_check(&params, workers)?;
+    if queue_hold.load(Ordering::Relaxed) {
+        return Ok(json!({
+            "worker_id": worker_id,
+            "agent_id": AGENT_ID,
+            "state": "queued",
+            "exit_code": Value::Null,
+            "signal": Value::Null,
+        }));
+    }
     let slot = {
         let map = workers.lock().unwrap();
         map.get(&worker_id).unwrap().slot.clone()
@@ -810,5 +866,56 @@ fn exec2_pty_isatty_winch_ctrl_c() {
     assert!(
         stdout.contains("HARNESS_RC=-2"),
         "^C must kill the client by SIGINT: {stdout}"
+    );
+}
+
+#[test]
+fn d7_queued_pty_polls_slowly_and_sigint_exits_130() {
+    let fx = Fixture::new();
+    fx.daemon.queue_hold.store(true, Ordering::Relaxed);
+    let mut child = fx
+        .command("pty", &["/bin/cat"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait until the CLI is polling status in the queued loop.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fx.daemon.status_calls.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline, "CLI never polled status");
+        if child.try_wait().unwrap().is_some() {
+            panic!("CLI exited before queueing");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let before = fx.daemon.status_calls.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(1200));
+    let during = fx
+        .daemon
+        .status_calls
+        .load(Ordering::Relaxed)
+        .saturating_sub(before);
+    assert!(
+        during < 50,
+        "queued loop must pace status polls, saw {during} in 1.2s (busy spin)"
+    );
+    // SAFETY: child is our own process.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("CLI did not exit promptly on SIGINT while queued");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "SIGINT while queued must exit 128+2 promptly, got {status:?}"
     );
 }

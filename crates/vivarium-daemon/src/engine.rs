@@ -169,6 +169,12 @@ pub trait Backend: Send + Sync + 'static {
                 Metric::Value(usage.memory_current)
             })
     }
+    /// Terminate every process in the owned cgroup at `group`
+    /// (absolute cgroup path). Default unavailable; the Linux
+    /// backend implements it over sys (D1 exec/spawn stop).
+    fn kill_cgroup(&self, _group: &str) -> Result<()> {
+        bail!("cgroup termination is unavailable")
+    }
     fn capture_pane(&self, _record: &OwnershipRecord) -> Result<String> {
         bail!("cannot read terminal output")
     }

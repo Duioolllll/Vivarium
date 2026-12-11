@@ -77,9 +77,10 @@ fn exec_prepare_reply(
     io_mode: String,
     cgroup: String,
     slice: &str,
+    limits: &super::admission::RequestedLimits,
 ) -> Value {
     let agent = AgentId(agent_id.to_string());
-    json!({
+    let mut value = json!({
         "agent_id": agent_id,
         "reservation_id": reservation_id,
         "generation": generation,
@@ -93,7 +94,38 @@ fn exec_prepare_reply(
         "io_mode": io_mode,
         "placement": Placement::Standalone.as_str(),
         "launch": LaunchKindModel::InPlaceExec.as_str(),
-    })
+    });
+    // Additive + optional (D3): absent for providers without hard
+    // limits and absent from old daemon replies; old clients ignore.
+    if let Some(max) = limits.memory_max_bytes {
+        value["memory_max_bytes"] = json!(max);
+    }
+    if let Some(swap) = limits.memory_swap_max_bytes {
+        value["memory_swap_max_bytes"] = json!(swap);
+    }
+    if let Some((quota, period)) = limits.cpu_max {
+        value["cpu_max"] = json!([quota, period]);
+    }
+    if let Some(weight) = limits.cpu_weight {
+        value["cpu_weight"] = json!(weight);
+    }
+    value
+}
+
+/// Capacity refusal for a reservation already ended by the reject
+/// policy (D10): same shape as a direct capacity refusal so the CLI
+/// exits 78 instead of retrying a generic terminal error forever.
+fn rejected_capacity_refusal(record: &crate::store::ReservationRecord) -> RpcError {
+    let detail = record
+        .diagnostic
+        .as_deref()
+        .map(|d| d.strip_prefix("capacity_lost: ").unwrap_or(d))
+        .unwrap_or("reservation exceeds admission capacity");
+    RpcError::with_data(
+        vivarium_core::runtime_model::RpcErrorCode::Capacity.code(),
+        format!("capacity: {detail}"),
+        json!({"code": "capacity"}),
+    )
 }
 
 /// InPlace identity check (ARCH §3): pid + start ticks + boot id must
@@ -127,6 +159,30 @@ pub(super) fn exec_identity_matches(fields: &crate::store::OwnershipFields) -> b
         .any(|entry| entry == format!("VIVARIUM_OWNER_NONCE={nonce}").as_bytes())
 }
 
+/// Positive evidence the recorded client pid is gone on this boot:
+/// /proc has no such pid, or the pid was reused (different start
+/// ticks). Read errors are not evidence. Used only with an
+/// empty/absent scope check (D2 fast sweep).
+pub(super) fn exec_client_gone(fields: &crate::store::OwnershipFields) -> bool {
+    let Some(pid) = fields.root_pid.and_then(|pid| u32::try_from(pid).ok()) else {
+        return false;
+    };
+    let Some(boot) = fields.boot_id.as_deref() else {
+        return false;
+    };
+    if vivarium_sys::ownership::boot_id().ok().as_deref() != Some(boot) {
+        return false;
+    }
+    match vivarium_sys::procfs::evidence(pid) {
+        Ok(None) => true,
+        Ok(Some(evidence)) => fields
+            .root_start_ticks
+            .map(|ticks| evidence.process.start_ticks != ticks as u64)
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
 /// `vivarium exec` admission request (Standalone × InPlaceExec slice).
 /// `pid` is the wrapper process that will exec in place; `program` is
 /// the workload argv[0] as text (placement probing only).
@@ -151,6 +207,7 @@ pub(super) struct PreparedExec {
     evidence_ticks: u64,
     boot_id: String,
     signature: String,
+    limits: super::admission::RequestedLimits,
 }
 
 /// Lifecycle-lane preparation for exec.prepare (B5): all I/O
@@ -190,6 +247,17 @@ pub(super) fn prepare_exec<B: Backend>(
         }
     };
     let reserve = config.admission.floor_bytes(reserve).max(MIB);
+    // D3: provider hard limits travel to the CLI scope creator and
+    // are read back inside the scope before the payload execve.
+    let mut limits =
+        super::admission::requested_limits(&config, &request.agent, backend.platform().cpu_cores())
+            .map_err(public_error)?;
+    // R2 parity with run: cap swap at 0 alongside a memory max.
+    let caps = backend.platform().capabilities();
+    if limits.memory_max_bytes.is_some() && caps.delegated_memory && caps.swap {
+        limits.memory_swap_max_bytes = Some(0);
+    }
+    limits.ensure_covers(reserve)?;
     let sample = super::enforce::build_admission_sample(backend.platform());
     let memory = vivarium_core::admission::Admission::new(config.admission)
         .check_memory(&sample, Some(reserve));
@@ -213,6 +281,7 @@ pub(super) fn prepare_exec<B: Backend>(
         evidence_ticks: evidence.process.start_ticks,
         boot_id,
         signature: signature_string,
+        limits,
     })
 }
 
@@ -232,13 +301,72 @@ impl<B: Backend> Engine<B> {
         peer_pid: Option<u32>,
         request: ExecPrepare,
     ) -> Result<Value, RpcError> {
-        let prepared = prepare_exec(
+        let prepared = match prepare_exec(
             &*self.backend,
             &self.paths.config,
             &self.paths.state,
             &request,
-        )?;
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) if err.code == vivarium_core::runtime_model::RpcErrorCode::Capacity.code() => {
+                // D10: a tick may already have rejected the queued
+                // ticket under the reject policy; end the persisted
+                // reservation too instead of leaving it Queued until
+                // the sweep. No row yet (first-ever refusal): no-op.
+                self.end_rejected_exec_on_refusal(&request);
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         self.exec_prepare_finish(peer_pid, request, prepared)
+    }
+
+    /// D10: end a previously queued exec reservation when a replay
+    /// is capacity-refused at prepare (its ticket may already have
+    /// been rejected by tick decide under the reject policy).
+    fn end_rejected_exec_on_refusal(&mut self, request: &ExecPrepare) {
+        let (Ok(Some(evidence)), Ok(boot_id)) = (
+            vivarium_sys::procfs::evidence(request.pid),
+            vivarium_sys::ownership::boot_id(),
+        ) else {
+            return;
+        };
+        let Ok(Some(fields)) =
+            self.store
+                .in_place_by_identity(request.pid, evidence.process.start_ticks, &boot_id)
+        else {
+            return;
+        };
+        let reservation_id = format!("exec-{}", fields.agent.0);
+        let now = chrono::Utc::now().timestamp();
+        self.end_exec_reservation(&reservation_id, &fields.agent, now);
+    }
+
+    /// Cancel + release a non-terminal exec reservation (valid
+    /// transitions per state via the store loop) and drop its
+    /// admission ledger entry. Used by rejected-decision handling.
+    fn end_exec_reservation(&mut self, reservation_id: &str, agent: &AgentId, now: i64) {
+        self.admission.cancel(agent);
+        let mut current = match self.store.reservation(reservation_id) {
+            Ok(Some(record)) => record,
+            _ => return,
+        };
+        for _ in 0..3 {
+            if current.state.is_terminal() {
+                break;
+            }
+            match self
+                .store
+                .release_reservation(reservation_id, Some(current.generation), now)
+            {
+                Ok(next) => current = next,
+                Err(err) => {
+                    eprintln!("vivarium: cannot end rejected exec reservation: {err}");
+                    break;
+                }
+            }
+        }
+        self.admission.finish(agent);
     }
 
     /// Scheduler-thread tail of exec.prepare (B5): claim + record
@@ -256,6 +384,7 @@ impl<B: Backend> Engine<B> {
             mut sample,
             evidence_ticks,
             boot_id,
+            limits,
             signature,
         } = prepared;
         if request.idempotency_key.is_empty()
@@ -312,6 +441,9 @@ impl<B: Backend> Engine<B> {
                 .map_err(reservation_rpc)?
             {
                 if record.state.is_terminal() {
+                    if record.state == vivarium_core::runtime_model::ReservationState::Rejected {
+                        return Err(rejected_capacity_refusal(&record));
+                    }
                     return Err(RpcError::domain(format!(
                         "exec reservation already {}",
                         record.state.as_str()
@@ -331,6 +463,7 @@ impl<B: Backend> Engine<B> {
                     reserve,
                     sample,
                     now,
+                    &limits,
                 );
             }
         }
@@ -432,6 +565,7 @@ impl<B: Backend> Engine<B> {
             reserve,
             sample,
             now,
+            &limits,
         )
     }
 
@@ -450,6 +584,7 @@ impl<B: Backend> Engine<B> {
         reserve: u64,
         sample: vivarium_core::admission::AdmissionSample,
         now: i64,
+        limits: &super::admission::RequestedLimits,
     ) -> Result<Value, RpcError> {
         use vivarium_core::runtime_model::ReservationState;
         let agent_id = fields.agent.0.clone();
@@ -465,6 +600,7 @@ impl<B: Backend> Engine<B> {
                 request.io_mode.clone(),
                 fields.cgroup.clone().unwrap_or_default(),
                 &this.startup_slice,
+                limits,
             );
             value["state"] = json!("claimed");
             if holder_token.is_none() {
@@ -487,27 +623,64 @@ impl<B: Backend> Engine<B> {
                     value["state"] = json!("queued");
                     return Ok(value);
                 };
-                let admitted = if record.state == ReservationState::Reserved {
+                let (admitted, rejected_memory) = if record.state == ReservationState::Reserved {
                     // Admitted+fit before a restart: ledger re-registered
                     // by recover(); claim directly.
-                    true
+                    (true, None)
                 } else if self.admission.queue_position(&fields.agent).is_some() {
-                    self.admission
-                        .recheck(&fields.agent, sample)
-                        .is_some_and(|decision| decision.admitted())
+                    match self.admission.recheck(&fields.agent, sample) {
+                        Some(decision) => {
+                            let rejected = !decision.admitted()
+                                && decision.reason
+                                    == vivarium_core::admission::Reason::ReservationExceedsCapacity
+                                && self.admission.queue_position(&fields.agent).is_none();
+                            (
+                                decision.admitted(),
+                                rejected.then_some(decision.memory.clone()),
+                            )
+                        }
+                        None => (false, None),
+                    }
                 } else {
-                    self.admission
-                        .submit(
-                            vivarium_core::admission::Job {
-                                id: fields.agent.clone(),
-                                priority: vivarium_core::Priority::Interactive,
-                                expected_peak_bytes: Some(reserve),
-                            },
-                            sample,
-                        )
-                        .map(|decision| decision.admitted())
-                        .map_err(|err| RpcError::domain(err.to_string()))?
+                    match self.admission.submit(
+                        vivarium_core::admission::Job {
+                            id: fields.agent.clone(),
+                            priority: vivarium_core::Priority::Interactive,
+                            expected_peak_bytes: Some(reserve),
+                        },
+                        sample,
+                    ) {
+                        Ok(decision) => {
+                            let rejected = !decision.admitted()
+                                && decision.reason
+                                    == vivarium_core::admission::Reason::ReservationExceedsCapacity
+                                && self.admission.queue_position(&fields.agent).is_none();
+                            (
+                                decision.admitted(),
+                                rejected.then_some(decision.memory.clone()),
+                            )
+                        }
+                        // D4: a tick decide() may already have consumed
+                        // the ticket and counted the reserve in the
+                        // ledger (apply_admission does not apply to
+                        // exec). The ledger entry is the single count;
+                        // fall through to the fit+claim below exactly
+                        // once (store transitions guard duplicates).
+                        Err(vivarium_core::admission::AdmissionError::Duplicate(_)) => (true, None),
+                        Err(err) => return Err(RpcError::domain(err.to_string())),
+                    }
                 };
+                if let Some(memory) = rejected_memory {
+                    // D10: reject policy removed the ticket. End the
+                    // reservation and refuse like a direct capacity
+                    // refusal (CLI exit 78) instead of queued-forever.
+                    self.end_exec_reservation(&record.id, &fields.agent, now);
+                    return Err(RpcError::with_data(
+                        vivarium_core::runtime_model::RpcErrorCode::Capacity.code(),
+                        format!("capacity: {}", memory.capacity_diagnostic()),
+                        json!({"code": "capacity"}),
+                    ));
+                }
                 if !admitted {
                     let mut value = go_reply(self, record);
                     value["state"] = json!("queued");
@@ -597,17 +770,18 @@ impl<B: Backend> Engine<B> {
                     request.io_mode.clone(),
                     updated.cgroup.clone().unwrap_or_default(),
                     &self.startup_slice,
+                    &limits,
                 );
                 value["state"] = json!("claimed");
                 Ok(value)
             }
-            ReservationState::Released
-            | ReservationState::Failed
-            | ReservationState::Expired
-            | ReservationState::Rejected => Err(RpcError::domain(format!(
-                "exec reservation already {}",
-                record.state.as_str()
-            ))),
+            ReservationState::Rejected => Err(rejected_capacity_refusal(record)),
+            ReservationState::Released | ReservationState::Failed | ReservationState::Expired => {
+                Err(RpcError::domain(format!(
+                    "exec reservation already {}",
+                    record.state.as_str()
+                )))
+            }
         }
     }
 
@@ -751,6 +925,20 @@ impl<B: Backend> Engine<B> {
     /// exec/spawn reservations past the grace bound (crash between
     /// create/claim/record, hung/SIGSTOPped wrapper). Positive
     /// evidence only: live identity keeps holding.
+    /// Recorded cgroup path, or the path derived from the startup
+    /// slice + unit when the row predates a successful recording
+    /// (empty string). Used for end-evidence checks so an ended
+    /// exec still releases promptly (D2a).
+    fn effective_exec_cgroup(&self, fields: &crate::store::OwnershipFields) -> Option<String> {
+        match fields.cgroup.as_deref() {
+            Some(cgroup) if !cgroup.is_empty() => Some(cgroup.to_owned()),
+            _ => vivarium_sys::cgroup::agent_scope_path(
+                &self.startup_slice,
+                &vivarium_sys::tmux::unit(&fields.agent),
+            ),
+        }
+    }
+
     fn sweep_exec_leaks(&mut self) {
         const SWEEP_GRACE_S: i64 = 120;
         let now = chrono::Utc::now().timestamp();
@@ -795,12 +983,23 @@ impl<B: Backend> Engine<B> {
                 },
                 vivarium_core::runtime_model::ReservationState::Queued
                 | vivarium_core::runtime_model::ReservationState::Reserved => {
-                    if !stale {
-                        false
-                    } else {
-                        match &fields {
-                            None => true,
-                            Some(fields) => !exec_identity_matches(fields),
+                    match &fields {
+                        None => stale,
+                        Some(fields) => {
+                            // Fast path (D2): client pid positively gone
+                            // on this boot AND scope empty/absent ->
+                            // release without the grace. A live or
+                            // preparing client (pid alive) never matches.
+                            let effective = self.effective_exec_cgroup(fields);
+                            let fast = exec_client_gone(fields)
+                                && effective.as_deref().is_some_and(|group| {
+                                    matches!(
+                                        vivarium_sys::cgroup::populated_state_of(group),
+                                        vivarium_sys::cgroup::PopulatedState::Empty
+                                            | vivarium_sys::cgroup::PopulatedState::Absent
+                                    )
+                                });
+                            fast || (stale && !exec_identity_matches(fields))
                         }
                     }
                 }
@@ -885,11 +1084,12 @@ impl<B: Backend> Engine<B> {
             if record.state.is_terminal() {
                 continue;
             }
+            let effective_cgroup = self.effective_exec_cgroup(&fields);
             if self.backend.exec_workload_ended(
                 fields.root_pid.and_then(|pid| u32::try_from(pid).ok()),
                 fields.root_start_ticks.map(|ticks| ticks as u64),
                 fields.boot_id.as_deref(),
-                fields.cgroup.as_deref(),
+                effective_cgroup.as_deref(),
             ) {
                 // Release: Active -> Released; Starting needs Stop
                 // then Exit through the frozen machine.

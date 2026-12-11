@@ -65,8 +65,8 @@ impl<B: Backend> Engine<B> {
         self.drain_work(now);
         if now >= *next {
             *next = now + SAMPLE_INTERVAL;
-            if self.tick_at(now).is_err() {
-                eprintln!("vivarium: scheduler update failed");
+            if let Err(err) = self.tick_at(now) {
+                eprintln!("vivarium: scheduler update failed: {err:#}");
             }
             self.clean_retired_shims();
         }

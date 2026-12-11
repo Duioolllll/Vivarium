@@ -53,6 +53,7 @@ pub(super) struct PendingSpawn {
     pub request: WorkerStart,
     pub argv_hex: Vec<String>,
     pub slice_name: String,
+    pub limits: super::admission::RequestedLimits,
     pub stdin_fd: Option<OwnedFd>,
     pub stdout_fd: Option<OwnedFd>,
     pub stderr_fd: Option<OwnedFd>,
@@ -479,6 +480,96 @@ impl<B: super::Backend> Engine<B> {
         }
     }
 
+    /// D1 stop fallback for DaemonSpawn ids (never in the agents
+    /// map): queued spawns are cancelled without starting; running
+    /// spawns are stopped only after supervisor+workload identity
+    /// (pid/ticks/boot/cgroup inode) verifies. Returns the reply
+    /// view, or None when this is not a spawn id.
+    pub(super) fn stop_spawn_for_agent(&mut self, id: &AgentId) -> Result<Option<Value>, RpcError> {
+        let Some(worker_id) = self
+            .spawns
+            .iter()
+            .find(|(_, worker)| &worker.agent == id || worker.worker_id == id.0)
+            .map(|(key, _)| key.clone())
+        else {
+            return Ok(None);
+        };
+        let view = self
+            .exec_views()
+            .into_iter()
+            .find(|view| &view.id == id)
+            .map(|view| json!(view));
+        let queued = {
+            let worker = self.spawns.get(&worker_id).expect("spawn worker present");
+            if worker.finished {
+                return Ok(view);
+            }
+            worker.pending.is_some()
+        };
+        if queued {
+            self.admission.cancel(id);
+            self.release_spawn_reservation(&worker_id);
+            self.admission.finish(id);
+            if let Some(worker) = self.spawns.get_mut(&worker_id) {
+                worker.pending.take();
+                worker.finished = true;
+            }
+            return Ok(view);
+        }
+        let fields = self
+            .store
+            .ownership_fields(id)
+            .map_err(public_error)?
+            .ok_or_else(|| RpcError::domain("spawn ownership row missing"))?;
+        let (supervisor_pid, supervisor_ticks, workload_pid, workload_ticks, cgroup_rel, boot_id) = {
+            let worker = self.spawns.get(&worker_id).expect("spawn worker present");
+            (
+                worker.supervisor_pid,
+                worker.supervisor_ticks,
+                worker.workload_pid,
+                worker.workload_ticks,
+                worker.cgroup_rel.clone(),
+                worker.boot_id.clone(),
+            )
+        };
+        let supervisor_ok = supervisor_pid > 0
+            && !process_gone(supervisor_pid, Some(supervisor_ticks))
+            && fields
+                .boot_id
+                .as_deref()
+                .is_some_and(|boot| boot == boot_id)
+            && match fields.cgroup_inode {
+                None => true,
+                Some(recorded) => {
+                    vivarium_sys::cgroup::inode_of(&cgroup_rel).map(|inode| inode as i64)
+                        == Some(recorded)
+                }
+            };
+        if !supervisor_ok {
+            return Err(RpcError::domain(format!(
+                "spawn identity mismatch: refusing to stop {id}"
+            )));
+        }
+        let worker = self
+            .spawns
+            .get_mut(&worker_id)
+            .expect("spawn worker present");
+        let workload_alive = match (workload_pid, workload_ticks) {
+            (Some(pid), ticks) => pid > 0 && !process_gone(pid, ticks),
+            _ => false,
+        };
+        if workload_alive {
+            // Identity verified above (supervisor ticks + workload
+            // ticks); begin_stop SIGTERMs the workload, then the
+            // tick kill_phase cgroup-kills after grace.
+            begin_stop(worker);
+        } else {
+            worker.stop_phase = 1;
+            worker.term_at = Some(Instant::now());
+        }
+        Ok(view)
+    }
+
     /// Promote a queued spawn whose admission job was admitted by
     /// recheck: claim the persisted reservation and launch exactly
     /// once (the ledger entry was inserted by decide()).
@@ -517,6 +608,7 @@ impl<B: super::Backend> Engine<B> {
             pending.stdin_fd,
             pending.stdout_fd,
             pending.stderr_fd,
+            &pending.limits,
         );
         match result {
             Ok((mut launched, _reply_fds)) => {

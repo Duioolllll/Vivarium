@@ -92,12 +92,23 @@ pub fn slice_under(manager: &Path, slice: &str) -> Option<PathBuf> {
 pub fn user_manager_group() -> Option<String> {
     let text = fs::read_to_string("/proc/self/cgroup").ok()?;
     let line = text.lines().find(|line| line.starts_with("0::"))?;
-    let marker = format!("user@{}.service", crate::current_uid());
+    truncate_user_manager_group(&line[3..])
+}
+
+/// Truncate a cgroup path after its `user@<uid>.service` component.
+/// Matches any numeric uid (not the caller's euid): inside a user
+/// namespace the daemon's euid maps to 0 while its cgroup still
+/// lives under the host `user@<host-uid>.service` (D2/s8 wedge).
+fn truncate_user_manager_group(path: &str) -> Option<String> {
     let mut group = String::new();
-    for component in line[3..].split('/').filter(|part| !part.is_empty()) {
+    for component in path.split('/').filter(|part| !part.is_empty()) {
         group.push('/');
         group.push_str(component);
-        if component == marker {
+        let is_manager = component
+            .strip_prefix("user@")
+            .and_then(|rest| rest.strip_suffix(".service"))
+            .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()));
+        if is_manager {
             return Some(group);
         }
     }
@@ -754,6 +765,93 @@ pub(crate) fn freeze(group: &Path, frozen: bool) -> Result<(), PlatformError> {
     }
 }
 
+/// Verify the kernel limits actually present in cgroup `dir` match
+/// the requested values (D3 read-back). `None` fields are unchecked.
+/// A knob left at `max` (unlimited) mismatches any requested cap.
+pub fn limits_match(
+    dir: &Path,
+    memory_max: Option<u64>,
+    memory_high: Option<u64>,
+    memory_swap_max: Option<u64>,
+    cpu_max: Option<(u64, u64)>,
+    cpu_weight: Option<u32>,
+) -> Result<(), PlatformError> {
+    fn knob(dir: &Path, name: &str) -> Result<String, PlatformError> {
+        Ok(read(&dir.join(name))?.trim().to_owned())
+    }
+    fn check_value(dir: &Path, name: &str, requested: Option<u64>) -> Result<(), PlatformError> {
+        if let Some(requested) = requested {
+            let actual = knob(dir, name)?;
+            let parsed: Option<u64> = if actual == "max" {
+                None
+            } else {
+                Some(actual.parse::<u64>().map_err(|_| {
+                    other(format!(
+                        "invalid {name} value {actual:?} in {}",
+                        dir.display()
+                    ))
+                })?)
+            };
+            if parsed != Some(requested) {
+                return Err(other(format!(
+                    "{name} mismatch in {}: requested {requested}, kernel has {actual}",
+                    dir.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+    check_value(dir, "memory.max", memory_max)?;
+    check_value(dir, "memory.high", memory_high)?;
+    check_value(dir, "memory.swap.max", memory_swap_max)?;
+    if let Some((quota, period)) = cpu_max {
+        let actual = knob(dir, "cpu.max")?;
+        let mut parts = actual.split_whitespace();
+        let actual_quota = parts.next().unwrap_or_default();
+        let actual_period = parts.next().unwrap_or_default();
+        if actual_quota != quota.to_string() || actual_period != period.to_string() {
+            return Err(other(format!(
+                "cpu.max mismatch in {}: requested {quota} {period}, kernel has {actual}",
+                dir.display()
+            )));
+        }
+    }
+    check_value(dir, "cpu.weight", cpu_weight.map(u64::from))?;
+    Ok(())
+}
+
+/// Kill every process in the cgroup at `group` (absolute cgroup
+/// path, validated) via `cgroup.kill`. An already-absent cgroup is
+/// success (the end state stop is asked to confirm).
+pub fn kill_cgroup(group: &str) -> Result<(), PlatformError> {
+    let Some(dir) = absolute(group) else {
+        return Err(other(format!("invalid cgroup path {group:?}")));
+    };
+    match write(&dir.join("cgroup.kill"), "1", false) {
+        Ok(()) => Ok(()),
+        Err(error) if missing(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Format a cpu.max quota/period pair as a systemd `CPUQuota=`
+/// percentage (D3/R1). systemd accepts at most two decimal places
+/// (33.333% is rejected on 259; 33.33% reads back exact at period
+/// 100000), so the value is rounded to hundredths of a percent;
+/// kernel read-back compares exact and refuses on any residue.
+pub fn cpu_quota_percent(quota: u64, period: u64) -> String {
+    let scaled = (quota as u128 * 10_000 + (period as u128) / 2) / u128::from(period.max(1));
+    let whole = scaled / 100;
+    let frac = scaled % 100;
+    if frac == 0 {
+        format!("{whole}%")
+    } else if frac % 10 == 0 {
+        format!("{whole}.{}%", frac / 10)
+    } else {
+        format!("{whole}.{frac:02}%")
+    }
+}
+
 pub(crate) fn apply_limits(group: &Path, limits: &Limits) -> Result<(), PlatformError> {
     if limits
         .cpu_weight
@@ -857,6 +955,33 @@ mod tests {
             swap_total: 0,
             swap_free: 0,
         }
+    }
+
+    #[test]
+    fn user_manager_group_truncation_matches_any_uid() {
+        // Inside a user namespace the daemon euid is 0 while its
+        // cgroup still sits under the host user@<uid>.service (D2).
+        assert_eq!(
+            truncate_user_manager_group(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/a.scope"
+            )
+            .as_deref(),
+            Some("/user.slice/user-1000.slice/user@1000.service")
+        );
+        assert_eq!(
+            truncate_user_manager_group("/user.slice/user-0.slice/user@0.service/x.scope")
+                .as_deref(),
+            Some("/user.slice/user-0.slice/user@0.service")
+        );
+        assert_eq!(
+            truncate_user_manager_group("/user.slice/user-1000.slice/x.scope"),
+            None
+        );
+        assert_eq!(
+            truncate_user_manager_group("/user@abc.service/x.scope"),
+            None
+        );
+        assert_eq!(truncate_user_manager_group("/"), None);
     }
 
     #[test]
@@ -1174,5 +1299,259 @@ mod tests {
         let elf = dir.path().join("fake-elf");
         fs::write(&elf, b"\x7fELF not a windows binary at all here").unwrap();
         assert!(!is_windows_program(elf.to_str().unwrap()));
+    }
+
+    #[test]
+    fn limits_match_verifies_kernel_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = dir.path();
+        for (name, value) in [
+            ("memory.max", "805306368"),
+            ("memory.high", "805306368"),
+            ("cpu.max", "50000 100000"),
+            ("cpu.weight", "100"),
+        ] {
+            fs::write(group.join(name), format!("{value}\n")).unwrap();
+        }
+        limits_match(
+            group,
+            Some(805_306_368),
+            Some(805_306_368),
+            None,
+            Some((50_000, 100_000)),
+            Some(100),
+        )
+        .unwrap();
+        // No requested limits always matches.
+        limits_match(group, None, None, None, None, None).unwrap();
+        // Mismatches: wrong bytes, unlimited kernel value, wrong cpu.
+        assert!(limits_match(group, Some(1024), None, None, None, None).is_err());
+        fs::write(group.join("memory.max"), "max\n").unwrap();
+        assert!(limits_match(group, Some(805_306_368), None, None, None, None).is_err());
+        assert!(limits_match(group, None, None, None, Some((60_000, 100_000)), None).is_err());
+        assert!(limits_match(group, None, None, None, None, Some(200)).is_err());
+    }
+}
+
+#[test]
+#[ignore = "real-cgroup: creates a real vvtest-* scope; run --ignored under memgate inside a vvtest scope"]
+fn kill_cgroup_ends_scope_processes_only() {
+    let slice_name = format!("vvtest-d123-kill-{}.slice", std::process::id());
+    let created = std::process::Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &slice_name,
+            "fail",
+            "2",
+            "MemoryMax",
+            "t",
+            "1073741824",
+            "MemorySwapMax",
+            "t",
+            "0",
+            "0",
+        ])
+        .status()
+        .unwrap();
+    assert!(created.success(), "create transient slice {slice_name}");
+    struct SliceCleanup(String);
+    impl Drop for SliceCleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", &self.0])
+                .status();
+        }
+    }
+    let _cleanup = SliceCleanup(slice_name.clone());
+    // Decoy outside the scope cgroup must survive.
+    let mut decoy = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let scope_pid = {
+        let mut cmd = std::process::Command::new("systemd-run");
+        cmd.args([
+            "--user",
+            "--quiet",
+            "--collect",
+            "--scope",
+            &format!("--slice={slice_name}"),
+            "--unit=vvtest-d123-kill.scope",
+            "--",
+            "sleep",
+            "30",
+        ]);
+        let mut scope_child = cmd.spawn().unwrap();
+        // Locate the scope pid from its cgroup.procs.
+        let manager = user_manager_group().expect("user manager group");
+        let manager_path = Path::new(MOUNT).join(manager.trim_start_matches('/'));
+        let slice_dir = slice_under(&manager_path, &slice_name).expect("slice dir");
+        let scope_dir = slice_dir.join("vvtest-d123-kill.scope");
+        let mut pid = None;
+        for _ in 0..50 {
+            if let Ok(procs) = fs::read_to_string(scope_dir.join("cgroup.procs")) {
+                if let Some(first) = procs.split_whitespace().next() {
+                    pid = first.parse::<u32>().ok();
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let pid = pid.expect("scope pid");
+        assert!(
+            scope_child.try_wait().unwrap().is_none(),
+            "scope still starting"
+        );
+        let rel = format!(
+            "{}/{}/vvtest-d123-kill.scope",
+            manager,
+            slice_under(Path::new(""), &slice_name)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+                .trim_start_matches('/')
+        );
+        (pid, rel, scope_child)
+    };
+    let (pid, rel, _scope_child) = scope_pid;
+    assert_eq!(
+        unsafe { libc::kill(pid as i32, 0) },
+        0,
+        "scope process alive before kill"
+    );
+    kill_cgroup(&rel).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut gone = false;
+    while Instant::now() < deadline {
+        // Gone = reaped, or killed-but-zombie (parent has not reaped
+        // yet); the cgroup.kill SIGKILL is the kill under test.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        if status.is_empty()
+            || status
+                .lines()
+                .any(|line| line.starts_with("State:") && line.contains('Z'))
+        {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(gone, "scope process {pid} must die from cgroup.kill");
+    assert!(
+        decoy.try_wait().unwrap().is_none(),
+        "decoy outside the scope cgroup must survive"
+    );
+    decoy.kill().unwrap();
+    let _ = decoy.wait();
+}
+
+#[test]
+fn cpu_quota_percent_formats_systemd_percentages() {
+    assert_eq!(cpu_quota_percent(50_000, 100_000), "50%");
+    assert_eq!(cpu_quota_percent(100_000, 100_000), "100%");
+    assert_eq!(cpu_quota_percent(150_000, 100_000), "150%");
+    assert_eq!(cpu_quota_percent(200_000, 100_000), "200%");
+    assert_eq!(cpu_quota_percent(300_000, 100_000), "300%");
+    assert_eq!(cpu_quota_percent(33_330, 100_000), "33.33%");
+    assert_eq!(cpu_quota_percent(33_333, 100_000), "33.33%");
+    assert_eq!(cpu_quota_percent(1_000, 1_000_000), "0.1%");
+}
+
+#[test]
+#[ignore = "real-cgroup: creates real vvtest-* scopes with CPU/memory properties; run --ignored under memgate inside a vvtest scope"]
+fn cpu_and_swap_properties_read_back_real_cgroup() {
+    let slice_name = format!("vvtest-d123-cpu-{}.slice", std::process::id());
+    let created = std::process::Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &slice_name,
+            "fail",
+            "2",
+            "MemoryMax",
+            "t",
+            "1073741824",
+            "MemorySwapMax",
+            "t",
+            "0",
+            "0",
+        ])
+        .status()
+        .unwrap();
+    assert!(created.success(), "create transient slice {slice_name}");
+    struct SliceCleanup(String);
+    impl Drop for SliceCleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", &self.0])
+                .status();
+        }
+    }
+    let _cleanup = SliceCleanup(slice_name.clone());
+    let manager = user_manager_group().expect("user manager group");
+    let slice_dir = slice_under(
+        &Path::new(MOUNT).join(manager.trim_start_matches('/')),
+        &slice_name,
+    )
+    .expect("slice dir");
+    for (unit_suffix, percent, quota) in [
+        ("50pct", "50%", 50_000u64),
+        ("100pct", "100%", 100_000),
+        ("150pct", "150%", 150_000),
+        ("200pct", "200%", 200_000),
+        ("300pct", "300%", 300_000),
+    ] {
+        let unit = format!("vvtest-d123-{unit_suffix}.scope");
+        let mut child = std::process::Command::new("systemd-run")
+            .args([
+                "--user",
+                "--quiet",
+                "--collect",
+                "--scope",
+                &format!("--slice={slice_name}"),
+                &format!("--unit={unit}"),
+                &format!("--property=CPUQuota={percent}"),
+                "--property=CPUQuotaPeriodSec=100000us",
+                "--property=MemoryMax=67108864",
+                "--property=MemorySwapMax=0",
+                "--",
+                "sleep",
+                "10",
+            ])
+            .spawn()
+            .unwrap();
+        let dir = slice_dir.join(&unit);
+        let mut cpu_max = String::new();
+        for _ in 0..50 {
+            cpu_max = fs::read_to_string(dir.join("cpu.max")).unwrap_or_default();
+            if !cpu_max.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(cpu_max.trim(), format!("{quota} 100000"), "unit {unit}");
+        limits_match(
+            &dir,
+            Some(67_108_864),
+            None,
+            Some(0),
+            Some((quota, 100_000)),
+            None,
+        )
+        .unwrap_or_else(|err| panic!("limits_match failed for {unit}: {err}"));
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "stop", &unit])
+            .status();
+        let _ = child.wait();
     }
 }

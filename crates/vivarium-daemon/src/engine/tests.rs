@@ -65,6 +65,8 @@ struct FakeState {
     block_launch: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     exec_refusal: Option<&'static str>,
     exec_ended: bool,
+    exec_ended_groups: Vec<Option<String>>,
+    cgroup_kills: Vec<String>,
     supervisor_program: Option<PathBuf>,
     build_populated: Option<bool>,
     // W-4 e2e: actually exec the launch argv (mock-agent binary) and
@@ -484,9 +486,16 @@ impl Backend for FakePlatform {
         _: Option<u32>,
         _: Option<u64>,
         _: Option<&str>,
-        _: Option<&str>,
+        cgroup: Option<&str>,
     ) -> bool {
-        self.0.lock().unwrap().exec_ended
+        let mut state = self.0.lock().unwrap();
+        state.exec_ended_groups.push(cgroup.map(str::to_owned));
+        state.exec_ended
+    }
+
+    fn kill_cgroup(&self, group: &str) -> Result<()> {
+        self.0.lock().unwrap().cgroup_kills.push(group.to_owned());
+        Ok(())
     }
 
     fn supervisor_program(&self) -> PathBuf {

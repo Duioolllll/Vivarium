@@ -140,6 +140,43 @@ fn exec_prepare_refusal_creates_no_reservation() {
     assert!(engine.store.reservations().unwrap().is_empty());
 }
 
+#[test]
+fn exec_prepare_reply_memory_max_is_additive_optional() {
+    // D3: provider memory_max_mb travels in the reply only when
+    // configured; absent otherwise (old-reply shape parses fine).
+    for (config_text, expect) in [
+        (
+            "[agents.codex]\nmemory_reserve_mb=256\nmemory_max_mb=768\n",
+            Some(768 * 1024 * 1024),
+        ),
+        ("[agents.codex]\nmemory_reserve_mb=256\n", None),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        std::fs::write(&paths.config, config_text).unwrap();
+        let backend = FakePlatform::default();
+        let mut engine = Engine::new(backend.clone(), paths).unwrap();
+        let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+        let params = json!({
+            "agent": "codex",
+            "worktree": dir.path(),
+            "pid": sleeper.id(),
+            "program": "/bin/cat",
+            "io_mode": "stdio",
+            "idempotency_key": "exec-max-key",
+        });
+        let Reply::Value(prepared) = engine.handle(0, "exec.prepare", params).unwrap() else {
+            panic!("exec.prepare must return a value");
+        };
+        assert_eq!(prepared["memory_max_bytes"].as_u64(), expect, "{prepared}");
+        sleeper.kill().unwrap();
+        let _ = sleeper.wait();
+        backend.0.lock().unwrap().exec_ended = true;
+        engine.reconcile_execs();
+    }
+}
+
 fn exec_params(worktree: &Path, sleeper_pid: u32, key: &str, lease_token: Option<&str>) -> Value {
     let mut params = json!({
         "agent": "codex",
@@ -649,4 +686,695 @@ fn ls_includes_live_exec_rows() {
             .all(|row| row["id"].as_str() != Some(agent_id.as_str())),
         "finished exec rows leave ls: {ls}"
     );
+}
+
+#[test]
+fn stop_ends_exec_via_verified_cgroup_only_after_confirmation() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    // The real flow sets VIVARIUM_OWNER_NONCE via systemd-run
+    // --setenv; mirror it so identity verification can pass.
+    let mut sleeper = Command::new("sleep")
+        .arg("30")
+        .env("VIVARIUM_OWNER_NONCE", "testnonce123")
+        .spawn()
+        .unwrap();
+    let params = json!({
+        "agent": "codex",
+        "worktree": dir.path(),
+        "pid": sleeper.id(),
+        "program": "/bin/cat",
+        "io_mode": "stdio",
+        "idempotency_key": "exec-stop-key",
+    });
+    let Reply::Value(prepared) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("exec.prepare must return a value");
+    };
+    let agent_id = prepared["agent_id"].as_str().unwrap().to_string();
+    let fields = engine
+        .store
+        .ownership_fields(&AgentId(agent_id.clone()))
+        .unwrap()
+        .unwrap();
+    let expected_cgroup = fields.cgroup.clone().unwrap();
+    // Align the recorded nonce with the sleeper's environment (the
+    // real flow sets it via systemd-run --setenv at scope creation).
+    engine
+        .store
+        .record_in_place_ownership(
+            &AgentId(agent_id.clone()),
+            fields.generation,
+            "testnonce123",
+            fields.boot_id.as_deref().unwrap(),
+            sleeper.id(),
+            fields.root_start_ticks.unwrap() as u64,
+            fields.cgroup.as_deref().unwrap(),
+            fields.provider.as_deref().unwrap_or("codex"),
+            fields.signature.as_deref().unwrap_or(""),
+        )
+        .unwrap();
+
+    // Stop must reach the verified cgroup kill (pre-fix: agent not found).
+    let stopped = request(&mut engine, "stop", json!({"id": agent_id})).unwrap();
+    assert!(matches!(stopped, Reply::Value(_)), "{stopped:?}");
+    assert_eq!(backend.0.lock().unwrap().cgroup_kills, [expected_cgroup]);
+    // Not released by stop itself: only confirmed end releases.
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, ReservationState::Starting);
+
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+    backend.0.lock().unwrap().exec_ended = true;
+    engine.reconcile_execs();
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, ReservationState::Released);
+}
+
+#[test]
+fn stop_exec_identity_mismatch_refuses_without_kill() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = json!({
+        "agent": "codex",
+        "worktree": dir.path(),
+        "pid": sleeper.id(),
+        "program": "/bin/cat",
+        "io_mode": "stdio",
+        "idempotency_key": "exec-stop-mismatch-key",
+    });
+    let Reply::Value(prepared) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("exec.prepare must return a value");
+    };
+    let agent_id = prepared["agent_id"].as_str().unwrap().to_string();
+    let fields = engine
+        .store
+        .ownership_fields(&AgentId(agent_id.clone()))
+        .unwrap()
+        .unwrap();
+    // Simulate PID reuse: same pid, wrong start ticks in the row.
+    engine
+        .store
+        .record_in_place_ownership(
+            &AgentId(agent_id.clone()),
+            fields.generation,
+            fields.owner_nonce.as_deref().unwrap(),
+            fields.boot_id.as_deref().unwrap(),
+            sleeper.id(),
+            fields.root_start_ticks.unwrap() as u64 + 999_999,
+            fields.cgroup.as_deref().unwrap(),
+            fields.provider.as_deref().unwrap_or("codex"),
+            fields.signature.as_deref().unwrap_or(""),
+        )
+        .unwrap();
+    let err = request(&mut engine, "stop", json!({"id": agent_id})).unwrap_err();
+    assert!(err.message.contains("identity mismatch"), "{err:?}");
+    assert!(backend.0.lock().unwrap().cgroup_kills.is_empty());
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.state,
+        ReservationState::Starting,
+        "not released on mismatch"
+    );
+
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}
+
+#[test]
+fn sweep_releases_queued_exec_with_gone_client_immediately() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let dead_pid = sleeper.id();
+    let ticks = vivarium_sys::procfs::evidence(dead_pid)
+        .unwrap()
+        .unwrap()
+        .process
+        .start_ticks;
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+    let now = chrono::Utc::now().timestamp();
+    let created = engine
+        .store
+        .create_reservation(
+            crate::store::NewReservation {
+                id: Some("exec-d2dead0".into()),
+                reserved_bytes: 256 * MIB,
+                ttl_s: Some(crate::store::RESERVATION_TTL_DEFAULT_S),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(created.state, ReservationState::Queued);
+    let agent = AgentId("d2dead0".into());
+    engine
+        .store
+        .record_in_place_ownership(
+            &agent,
+            created.generation,
+            "nonce0",
+            &vivarium_sys::ownership::boot_id().unwrap(),
+            dead_pid,
+            ticks,
+            "/user.slice/user-1000.slice/user@1000.service/vvtest.slice/agent-d2dead0.scope",
+            "codex",
+            "",
+        )
+        .unwrap();
+    engine.reconcile_execs();
+    let record = engine.store.reservation("exec-d2dead0").unwrap().unwrap();
+    assert!(
+        record.state.is_terminal(),
+        "dead-client queued exec must release without the 120s grace: {record:?}"
+    );
+}
+
+#[test]
+fn sweep_never_releases_queued_exec_with_live_client() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let ticks = vivarium_sys::procfs::evidence(sleeper.id())
+        .unwrap()
+        .unwrap()
+        .process
+        .start_ticks;
+    let now = chrono::Utc::now().timestamp();
+    let created = engine
+        .store
+        .create_reservation(
+            crate::store::NewReservation {
+                id: Some("exec-d2live0".into()),
+                reserved_bytes: 256 * MIB,
+                ttl_s: Some(crate::store::RESERVATION_TTL_DEFAULT_S),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    let agent = AgentId("d2live0".into());
+    engine
+        .store
+        .record_in_place_ownership(
+            &agent,
+            created.generation,
+            "nonce0",
+            &vivarium_sys::ownership::boot_id().unwrap(),
+            sleeper.id(),
+            ticks,
+            "/user.slice/user-1000.slice/user@1000.service/vvtest.slice/agent-d2live0.scope",
+            "codex",
+            "",
+        )
+        .unwrap();
+    engine.reconcile_execs();
+    let record = engine.store.reservation("exec-d2live0").unwrap().unwrap();
+    assert_eq!(
+        record.state,
+        ReservationState::Queued,
+        "live client queued exec must never be released by the sweep"
+    );
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}
+
+#[test]
+fn reconcile_derives_scope_path_when_recorded_empty() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep")
+        .arg("30")
+        .env("VIVARIUM_OWNER_NONCE", "testnonce123")
+        .spawn()
+        .unwrap();
+    let params = json!({
+        "agent": "codex",
+        "worktree": dir.path(),
+        "pid": sleeper.id(),
+        "program": "/bin/cat",
+        "io_mode": "stdio",
+        "idempotency_key": "exec-derived-key",
+    });
+    let Reply::Value(prepared) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("exec.prepare must return a value");
+    };
+    let agent_id = prepared["agent_id"].as_str().unwrap().to_string();
+    let fields = engine
+        .store
+        .ownership_fields(&AgentId(agent_id.clone()))
+        .unwrap()
+        .unwrap();
+    engine
+        .store
+        .record_in_place_ownership(
+            &AgentId(agent_id.clone()),
+            fields.generation,
+            "testnonce123",
+            fields.boot_id.as_deref().unwrap(),
+            sleeper.id(),
+            fields.root_start_ticks.unwrap() as u64,
+            "",
+            fields.provider.as_deref().unwrap_or("codex"),
+            fields.signature.as_deref().unwrap_or(""),
+        )
+        .unwrap();
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+    backend.0.lock().unwrap().exec_ended = true;
+    engine.reconcile_execs();
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, ReservationState::Released);
+    let derived = vivarium_sys::cgroup::agent_scope_path(
+        "vivarium.slice",
+        &vivarium_sys::tmux::unit(&AgentId(agent_id.clone())),
+    );
+    let groups = backend.0.lock().unwrap().exec_ended_groups.clone();
+    assert!(
+        groups.iter().any(|g| g == &derived && derived.is_some()),
+        "ended check must use the derived scope path, got {groups:?} derived={derived:?}"
+    );
+}
+
+#[test]
+fn tick_with_queued_exec_head_does_not_fail() {
+    // D4: a queued exec ticket at the queue head must not abort
+    // the tick with "agent not found" (it has no Agent row).
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(1400 * MB);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = exec_params(
+        dir.path(),
+        sleeper.id(),
+        "exec-tick-queued-key",
+        Some("tick-token-12345"),
+    );
+    let Reply::Value(queued) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(queued["state"], json!("queued"), "{queued}");
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    let rows = engine.store.reservations().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].state,
+        vivarium_core::runtime_model::ReservationState::Queued
+    );
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}
+
+#[test]
+fn tick_admitted_exec_then_replay_claims_once_without_double_count() {
+    // D4: tick decide() may consume the exec ticket and count its
+    // reserve in the ledger before the client replay. The replay
+    // must claim exactly once (no Duplicate error, no double
+    // count), and the tick itself must not fail.
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(1400 * MB);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = exec_params(
+        dir.path(),
+        sleeper.id(),
+        "exec-tick-admitted-key",
+        Some("tick-token-67890"),
+    );
+    let Reply::Value(queued) = engine.handle(0, "exec.prepare", params.clone()).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(queued["state"], json!("queued"), "{queued}");
+    let agent_id = queued["agent_id"].as_str().unwrap().to_owned();
+    let agent = AgentId(agent_id.clone());
+
+    backend.0.lock().unwrap().available = Some(7000 * MB);
+    let baseline = {
+        let sample = engine.sample_admission_memory();
+        engine
+            .admission
+            .check_memory(&sample, None)
+            .available_for_new_bytes
+    };
+    engine.tick().unwrap();
+    assert_eq!(
+        engine.admission.queue_position(&agent),
+        None,
+        "tick decide consumed the exec ticket"
+    );
+    let after_tick = {
+        let sample = engine.sample_admission_memory();
+        engine
+            .admission
+            .check_memory(&sample, None)
+            .available_for_new_bytes
+    };
+    assert_eq!(
+        after_tick,
+        baseline - i128::from(256 * MIB),
+        "ledger counts the exec reserve exactly once after tick decide"
+    );
+
+    let Reply::Value(claimed) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("claimed reply value");
+    };
+    assert_eq!(claimed["state"], json!("claimed"), "{claimed}");
+    assert_eq!(
+        engine.store.reservations().unwrap().len(),
+        1,
+        "exactly one reservation"
+    );
+    let after_claim = {
+        let sample = engine.sample_admission_memory();
+        engine
+            .admission
+            .check_memory(&sample, None)
+            .available_for_new_bytes
+    };
+    assert_eq!(
+        after_claim, after_tick,
+        "replay claim must not double-count"
+    );
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}
+
+#[test]
+fn run_agent_behind_queued_exec_head_is_admitted_and_ticks_stay_ok() {
+    // D4 head-of-line: ticks must not abort on the exec head while
+    // a run agent waits behind it; the run agent is admitted once
+    // capacity frees.
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(1400 * MB);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = exec_params(
+        dir.path(),
+        sleeper.id(),
+        "exec-head-key",
+        Some("head-token-123456"),
+    );
+    let Reply::Value(queued) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(queued["state"], json!("queued"), "{queued}");
+    // Queue a run agent behind the exec head directly in the
+    // admission queue (RPC run submission is covered elsewhere).
+    let mut run_agent = row(dir.path());
+    run_agent.state = AgentState::Queued;
+    run_agent.estimate = 256 * MIB;
+    let run_id = run_agent.id.clone();
+    engine.agents.insert(run_id.clone(), run_agent.clone());
+    engine.store.save(&run_agent, None).unwrap();
+    let sample = engine.sample_admission_memory();
+    let decision = engine
+        .admission
+        .submit(
+            vivarium_core::admission::Job {
+                id: run_id.clone(),
+                priority: vivarium_core::Priority::Interactive,
+                expected_peak_bytes: Some(256 * MIB),
+            },
+            sample,
+        )
+        .unwrap();
+    assert!(
+        !decision.admitted(),
+        "run must queue behind capacity: {decision:?}"
+    );
+    backend.0.lock().unwrap().available = Some(7000 * MB);
+    for _ in 0..5 {
+        engine.tick().unwrap();
+    }
+    engine.await_work();
+    let agent = engine.get(&run_id).unwrap();
+    assert_ne!(
+        agent.state,
+        AgentState::Queued,
+        "run agent behind the exec head must be admitted"
+    );
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}
+
+#[test]
+fn stop_exec_root_gone_kills_scope_only_when_inode_matches() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    for (inode_delta, expect_kill) in [(0u64, true), (1u64, false)] {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+        let backend = FakePlatform::default();
+        let mut engine = Engine::new(backend.clone(), paths).unwrap();
+        let mut sleeper = Command::new("sleep")
+            .arg("30")
+            .env("VIVARIUM_OWNER_NONCE", "testnonce123")
+            .spawn()
+            .unwrap();
+        let params = json!({
+            "agent": "codex",
+            "worktree": dir.path(),
+            "pid": sleeper.id(),
+            "program": "/bin/cat",
+            "io_mode": "stdio",
+            "idempotency_key": "exec-rootgone-key",
+        });
+        let Reply::Value(prepared) = engine.handle(0, "exec.prepare", params).unwrap() else {
+            panic!("exec.prepare must return a value");
+        };
+        let agent_id = prepared["agent_id"].as_str().unwrap().to_string();
+        let agent = AgentId(agent_id.clone());
+        let fields = engine.store.ownership_fields(&agent).unwrap().unwrap();
+        // Point the recorded scope at the real root cgroup (inode
+        // available in tests) with the aligned nonce, mimicking a
+        // filled row whose root then exits leaving scope children.
+        engine
+            .store
+            .record_in_place_ownership(
+                &agent,
+                fields.generation,
+                "testnonce123",
+                fields.boot_id.as_deref().unwrap(),
+                sleeper.id(),
+                fields.root_start_ticks.unwrap() as u64,
+                "/",
+                fields.provider.as_deref().unwrap_or("codex"),
+                fields.signature.as_deref().unwrap_or(""),
+            )
+            .unwrap();
+        let live_inode = vivarium_sys::cgroup::inode_of("/").unwrap();
+        engine
+            .store
+            .fill_in_place_cgroup(&agent, "/", live_inode + inode_delta)
+            .unwrap();
+        sleeper.kill().unwrap();
+        let _ = sleeper.wait();
+
+        let stopped = request(&mut engine, "stop", json!({"id": agent_id}));
+        if expect_kill {
+            assert!(stopped.is_ok(), "{stopped:?}");
+            assert_eq!(backend.0.lock().unwrap().cgroup_kills, ["/".to_string()]);
+            backend.0.lock().unwrap().exec_ended = true;
+            engine.reconcile_execs();
+            let record = engine
+                .store
+                .reservation(&format!("exec-{agent_id}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.state, ReservationState::Released);
+        } else {
+            let err = stopped.unwrap_err();
+            assert!(err.message.contains("identity mismatch"), "{err:?}");
+            assert!(backend.0.lock().unwrap().cgroup_kills.is_empty());
+            let record = engine
+                .store
+                .reservation(&format!("exec-{agent_id}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.state, ReservationState::Starting);
+        }
+    }
+}
+
+#[test]
+fn exec_reject_policy_replay_refuses_and_ends_reservation() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(
+        &paths.config,
+        "[admission]\non_capacity_lost = \"reject\"\n[agents.codex]\nmemory_reserve_mb=256\n",
+    )
+    .unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(1400 * MB);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = exec_params(
+        dir.path(),
+        sleeper.id(),
+        "exec-reject-key",
+        Some("reject-token-1234"),
+    );
+    let Reply::Value(queued) = engine.handle(0, "exec.prepare", params.clone()).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(queued["state"], json!("queued"), "{queued}");
+    let agent_id = queued["agent_id"].as_str().unwrap().to_owned();
+    let agent = AgentId(agent_id.clone());
+
+    // Capacity collapses below the reserve (slice ceiling under
+    // the reserve); tick decide rejects and removes the ticket
+    // (store row remains for now).
+    backend.0.lock().unwrap().cgroup_limit = Some(empty_cgroup(128 * MIB));
+    engine.tick().unwrap();
+    assert_eq!(
+        engine.admission.queue_position(&agent),
+        None,
+        "reject policy must remove the exec ticket"
+    );
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.state,
+        ReservationState::Rejected,
+        "tick capacity policy already ended the row: {record:?}"
+    );
+
+    // Capacity returns; the replay must still refuse with the
+    // direct capacity shape (CLI exit 78), not loop forever on a
+    // generic terminal error.
+    backend.0.lock().unwrap().cgroup_limit = None;
+    backend.0.lock().unwrap().available = Some(7000 * MB);
+    let err = engine.handle(0, "exec.prepare", params).unwrap_err();
+    assert_eq!(
+        err.code,
+        vivarium_core::runtime_model::RpcErrorCode::Capacity.code(),
+        "{err:?}"
+    );
+    assert!(err.message.starts_with("capacity: "), "{}", err.message);
+    assert_eq!(
+        err.data.as_ref().and_then(|data| data["code"].as_str()),
+        Some("capacity"),
+        "{err:?}"
+    );
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        record.state.is_terminal(),
+        "rejected exec reservation must end, got {:?}",
+        record.state
+    );
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}
+
+#[test]
+fn exec_wait_policy_replay_stays_queued() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(1400 * MB);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = exec_params(
+        dir.path(),
+        sleeper.id(),
+        "exec-wait-key",
+        Some("wait-token-123456"),
+    );
+    let Reply::Value(queued) = engine.handle(0, "exec.prepare", params.clone()).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(queued["state"], json!("queued"), "{queued}");
+    engine.tick().unwrap();
+    let Reply::Value(again) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(again["state"], json!("queued"), "{again}");
+    let rows = engine.store.reservations().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, ReservationState::Queued);
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
 }

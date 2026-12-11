@@ -112,6 +112,19 @@ impl<B: super::super::Backend> Engine<B> {
             .admission
             .floor_bytes(reserve)
             .max(vivarium_core::MIB);
+        // D3: requested hard limits travel with the pending launch
+        // and are applied to the supervisor scope before GO.
+        let mut limits = super::super::admission::requested_limits(
+            &early_config,
+            &request.agent,
+            self.backend.platform().cpu_cores(),
+        )
+        .map_err(public_error)?;
+        // R2 parity with run: swap capped at 0 alongside a max.
+        if limits.memory_max_bytes.is_some() && self.caps.delegated_memory && self.caps.swap {
+            limits.memory_swap_max_bytes = Some(0);
+        }
+        limits.ensure_covers(reserve)?;
         let sample = self.sample_admission_memory();
         let memory = self.admission.check_memory(&sample, Some(reserve));
         if memory.exceeds_capacity(reserve) {
@@ -188,6 +201,7 @@ impl<B: super::super::Backend> Engine<B> {
                 request,
                 argv_hex,
                 slice_name: self.startup_slice.clone(),
+                limits,
                 stdin_fd,
                 stdout_fd,
                 stderr_fd,
@@ -247,6 +261,7 @@ impl<B: super::super::Backend> Engine<B> {
             stdin_fd,
             stdout_fd,
             stderr_fd,
+            &limits,
         );
         match result {
             Ok((mut worker, reply_fds)) => {
@@ -308,6 +323,7 @@ impl<B: super::super::Backend> Engine<B> {
         stdin_fd: Option<OwnedFd>,
         stdout_fd: Option<OwnedFd>,
         stderr_fd: Option<OwnedFd>,
+        limits: &super::super::admission::RequestedLimits,
     ) -> Result<(SpawnWorker, Vec<OwnedFd>), RpcError> {
         let nonce = vivarium_sys::random_hex_bytes(32)
             .map_err(|_| anyhow::anyhow!("cannot generate random bytes"))
@@ -361,6 +377,25 @@ impl<B: super::super::Backend> Engine<B> {
             format!("--setenv=VIVARIUM_OWNER_NONCE={nonce}").into(),
             format!("--setenv=VIVARIUM_AGENT_ID={}", agent.0).into(),
         ];
+        if let Some(max) = limits.memory_max_bytes {
+            argv.push(format!("--property=MemoryMax={max}").into());
+        }
+        if let Some(swap) = limits.memory_swap_max_bytes {
+            argv.push(format!("--property=MemorySwapMax={swap}").into());
+        }
+        if let Some((quota, period)) = limits.cpu_max {
+            argv.push(
+                format!(
+                    "--property=CPUQuota={}",
+                    vivarium_sys::cgroup::cpu_quota_percent(quota, period)
+                )
+                .into(),
+            );
+            argv.push(format!("--property=CPUQuotaPeriodSec={period}us").into());
+        }
+        if let Some(weight) = limits.cpu_weight {
+            argv.push(format!("--property=CPUWeight={weight}").into());
+        }
         if no_expand {
             argv.push("--expand-environment=no".into());
         }
@@ -427,6 +462,24 @@ impl<B: super::super::Backend> Engine<B> {
             }
         };
         let inode = vivarium_sys::cgroup::inode_of(&cgroup_rel);
+        // D3 read-back (fail-closed): the kernel limits in the
+        // verified scope must equal the requested ones before GO;
+        // the workload has not executed yet at this point.
+        let limits_dir = vivarium_sys::cgroup::absolute(&cgroup_rel)
+            .ok_or_else(|| RpcError::domain("spawn scope cgroup path invalid"))?;
+        if let Err(err) = vivarium_sys::cgroup::limits_match(
+            &limits_dir,
+            limits.memory_max_bytes,
+            None,
+            limits.memory_swap_max_bytes,
+            limits.cpu_max,
+            limits.cpu_weight,
+        ) {
+            let _ = child.kill();
+            return Err(RpcError::domain(format!(
+                "spawn scope limits not applied: {err}"
+            )));
+        }
         let spawn_signature = {
             let argv_strings: Vec<String> = argv_hex
                 .iter()

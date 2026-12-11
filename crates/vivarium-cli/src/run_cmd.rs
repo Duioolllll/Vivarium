@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use vivarium_core::runtime_model::{CLI_DAEMON_UNAVAILABLE_EXIT_CODE, CLI_REFUSAL_EXIT_CODE};
+use vivarium_core::runtime_model::{
+    CLI_DAEMON_UNAVAILABLE_EXIT_CODE, CLI_REFUSAL_EXIT_CODE, RpcErrorCode,
+};
 use vivarium_daemon::{Client, Paths, RpcError};
 
 fn random_hex(bytes: usize) -> Result<String> {
@@ -146,8 +148,24 @@ impl Session {
             json!({"worker_id": self.worker_id, "lease": self.lease}),
         ) {
             Ok(value) => Ok(Some(value)),
-            Err(error) if error.downcast_ref::<RpcError>().is_some() => Err(error),
-            Err(_) => Ok(None),
+            Err(error) => {
+                let Some(rpc) = error.downcast_ref::<RpcError>() else {
+                    return Ok(None);
+                };
+                if crate::exec_cmd::is_transient_rpc(rpc) {
+                    return Ok(None);
+                }
+                // Propagate only definitive daemon answers: the
+                // capacity refusal (R-D9 terminal status) and
+                // terminal-reservation domain errors (-32000). All
+                // other RPC errors keep the reconnect behaviour —
+                // propagating them would let a transient daemon
+                // overload kill a running workload (R-D9b).
+                if rpc.code == RpcErrorCode::Capacity.code() || rpc.code == -32000 {
+                    return Err(error);
+                }
+                Ok(None)
+            }
         }
     }
 

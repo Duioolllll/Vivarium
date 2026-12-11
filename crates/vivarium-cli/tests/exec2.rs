@@ -7,7 +7,7 @@
 //!
 //! BLOCKED in this environment (see task report).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -48,6 +48,7 @@ struct FakeDaemon {
     stop: Arc<AtomicBool>,
     queue_hold: Arc<AtomicBool>,
     status_refuse: Arc<AtomicBool>,
+    status_errors: Arc<Mutex<VecDeque<(i64, String)>>>,
     status_calls: Arc<AtomicUsize>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -60,6 +61,7 @@ impl FakeDaemon {
         let stop = Arc::new(AtomicBool::new(false));
         let queue_hold = Arc::new(AtomicBool::new(false));
         let status_refuse = Arc::new(AtomicBool::new(false));
+        let status_errors = Arc::new(Mutex::new(VecDeque::new()));
         let status_calls = Arc::new(AtomicUsize::new(0));
         let handle = Self::listen(
             runtime.to_path_buf(),
@@ -69,6 +71,7 @@ impl FakeDaemon {
             stop.clone(),
             queue_hold.clone(),
             status_refuse.clone(),
+            status_errors.clone(),
             status_calls.clone(),
         );
         Self {
@@ -78,6 +81,7 @@ impl FakeDaemon {
             stop,
             queue_hold,
             status_refuse,
+            status_errors,
             status_calls,
             handle: Some(handle),
         }
@@ -92,6 +96,7 @@ impl FakeDaemon {
         stop: Arc<AtomicBool>,
         queue_hold: Arc<AtomicBool>,
         status_refuse: Arc<AtomicBool>,
+        status_errors: Arc<Mutex<VecDeque<(i64, String)>>>,
         status_calls: Arc<AtomicUsize>,
     ) -> thread::JoinHandle<()> {
         let listener = UnixListener::bind(&socket).unwrap();
@@ -102,12 +107,21 @@ impl FakeDaemon {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                let (workers, counter, runtime, queue_hold, status_refuse, status_calls) = (
+                let (
+                    workers,
+                    counter,
+                    runtime,
+                    queue_hold,
+                    status_refuse,
+                    status_errors,
+                    status_calls,
+                ) = (
                     workers.clone(),
                     counter.clone(),
                     runtime.clone(),
                     queue_hold.clone(),
                     status_refuse.clone(),
+                    status_errors.clone(),
                     status_calls.clone(),
                 );
                 thread::spawn(move || {
@@ -118,6 +132,7 @@ impl FakeDaemon {
                         counter,
                         queue_hold,
                         status_refuse,
+                        status_errors,
                         status_calls,
                     )
                 });
@@ -143,6 +158,7 @@ impl FakeDaemon {
             self.stop.clone(),
             self.queue_hold.clone(),
             self.status_refuse.clone(),
+            self.status_errors.clone(),
             self.status_calls.clone(),
         ));
     }
@@ -219,6 +235,7 @@ impl LineReader {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_conn(
     stream: UnixStream,
     runtime: PathBuf,
@@ -226,6 +243,7 @@ fn serve_conn(
     counter: Arc<Mutex<u64>>,
     queue_hold: Arc<AtomicBool>,
     status_refuse: Arc<AtomicBool>,
+    status_errors: Arc<Mutex<VecDeque<(i64, String)>>>,
     status_calls: Arc<AtomicUsize>,
 ) {
     let mut reader = LineReader { buffer: Vec::new() };
@@ -249,6 +267,7 @@ fn serve_conn(
             &counter,
             &queue_hold,
             &status_refuse,
+            &status_errors,
             &status_calls,
         );
         let envelope = match response {
@@ -284,6 +303,7 @@ fn handle(
     counter: &Arc<Mutex<u64>>,
     queue_hold: &AtomicBool,
     status_refuse: &AtomicBool,
+    status_errors: &Arc<Mutex<VecDeque<(i64, String)>>>,
     status_calls: &AtomicUsize,
 ) -> (MethodResult, Vec<OwnedFd>) {
     match method {
@@ -292,7 +312,14 @@ fn handle(
             Err(err) => (Err(err), Vec::new()),
         },
         "worker.status" => (
-            status_worker(params, workers, queue_hold, status_refuse, status_calls),
+            status_worker(
+                params,
+                workers,
+                queue_hold,
+                status_refuse,
+                status_errors,
+                status_calls,
+            ),
             Vec::new(),
         ),
         "worker.signal" => (signal_worker(params, workers), Vec::new()),
@@ -486,10 +513,14 @@ fn status_worker(
     workers: &Arc<Mutex<HashMap<String, FakeWorker>>>,
     queue_hold: &AtomicBool,
     status_refuse: &AtomicBool,
+    status_errors: &Arc<Mutex<VecDeque<(i64, String)>>>,
     status_calls: &AtomicUsize,
 ) -> MethodResult {
     status_calls.fetch_add(1, Ordering::Relaxed);
     let worker_id = lease_check(&params, workers)?;
+    if let Some((code, message)) = status_errors.lock().unwrap().pop_front() {
+        return Err((code, message));
+    }
     if status_refuse.load(Ordering::Relaxed) {
         return Err((
             -32013,
@@ -989,4 +1020,41 @@ fn d9_cli_rejected_queue_exits_78_promptly() {
             "{mode} CLI must exit with the capacity-refusal code 78, got {status:?}"
         );
     }
+}
+
+#[test]
+fn rd9b_running_stdio_survives_transient_status_errors() {
+    let fx = Fixture::new();
+    *fx.daemon.status_errors.lock().unwrap() = VecDeque::from([
+        (-32001, "vivarium daemon is busy, retry".to_string()),
+        (
+            -32000,
+            "vivarium daemon connection capacity reached".to_string(),
+        ),
+        (
+            -32002,
+            "vivarium daemon did not answer in time; the operation may still complete, check `vivarium ls`"
+                .to_string(),
+        ),
+    ]);
+    let mut child = fx
+        .command("stdio", &["/bin/cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = unsafe { File::from_raw_fd(child.stdout.take().unwrap().into_raw_fd()) };
+    let payload = b"hello\x00binary\xffworld";
+    stdin.write_all(payload).unwrap();
+    let got = read_exact(&stdout, payload.len(), Duration::from_secs(10));
+    assert_eq!(got, payload);
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "transient status errors must not kill a running workload: {output:?}"
+    );
 }

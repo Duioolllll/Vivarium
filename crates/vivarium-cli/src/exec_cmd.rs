@@ -72,6 +72,17 @@ fn direct_exec(command: &[OsString]) -> Result<i32> {
 
 /// Structured refusal mapping (D96): prefer `error.data.code` when
 /// present, fall back to the message text (v0.1-compatible output).
+/// Transient daemon RPC errors that callers may retry/reconnect
+/// on: BUSY (-32001, also sent at accept time), response timeout
+/// (-32002), and the connection-capacity overload (-32000 domain
+/// error distinguishable only by its message). Shared by the
+/// exec.prepare loop (R-D8) and run_cmd status polling (R-D9b) so
+/// a moment of daemon pressure cannot kill a waiting/running
+/// workload on either path.
+pub(crate) fn is_transient_rpc(rpc: &RpcError) -> bool {
+    rpc.is_busy() || rpc.is_timeout() || rpc.message == CONNECTION_CAPACITY_MESSAGE
+}
+
 fn refusal_exit(error: &anyhow::Error) -> Option<i32> {
     let rpc = error.downcast_ref::<RpcError>()?;
     use vivarium_core::runtime_model::RpcErrorCode;
@@ -157,9 +168,7 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
                 // connection-capacity overload (a -32000 domain error
                 // distinguishable only by this message, matched here
                 // in one place).
-                let transient = rpc.is_some_and(|rpc| {
-                    rpc.is_busy() || rpc.is_timeout() || rpc.message == CONNECTION_CAPACITY_MESSAGE
-                });
+                let transient = rpc.is_some_and(is_transient_rpc);
                 if !transient && rpc.is_some() {
                     // The daemon answered with a terminal RPC error
                     // for this reservation (failed/released/expired,

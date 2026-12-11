@@ -33,6 +33,7 @@ enum FakeMode {
     Admit,
     PlacementRefused,
     CapacityRefused,
+    QueuedThenTerminal,
 }
 
 struct FakeDaemon {
@@ -102,9 +103,27 @@ fn serve_one(mut stream: UnixStream, requests: Arc<Mutex<Vec<Value>>>, mode: Arc
             Ok(value) => value,
             Err(_) => return,
         };
-        requests.lock().unwrap().push(request.clone());
+        let prepare_count = {
+            let mut reqs = requests.lock().unwrap();
+            reqs.push(request.clone());
+            reqs.iter()
+                .filter(|r| r["method"] == "exec.prepare")
+                .count()
+        };
         let id = request["id"].clone();
         let response = match *mode.lock().unwrap() {
+            FakeMode::QueuedThenTerminal if prepare_count > 1 => json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {"code": -32000,
+                          "message": "exec reservation already failed"}
+            }),
+            FakeMode::QueuedThenTerminal => json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {
+                    "state": "queued",
+                    "lease_token": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                }
+            }),
             FakeMode::Admit => json!({
                 "jsonrpc": "2.0", "id": id,
                 "result": {
@@ -886,4 +905,42 @@ fn real_daemon_windows_refusal_and_daemon_absent_paths() {
     drop(daemon.0.kill());
     let _ = daemon.0.wait();
     std::mem::forget(daemon);
+}
+
+#[test]
+fn d8_terminal_reservation_after_queue_exits_promptly() {
+    let fx = Fixture::new();
+    let daemon = FakeDaemon::start(&fx.runtime);
+    daemon.set_mode(FakeMode::QueuedThenTerminal);
+    let mut child = fx
+        .exec(&[os("/usr/bin/python3"), os("-I"), fx.report.clone().into()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("CLI must exit promptly on a terminal reservation error");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        !status.success(),
+        "terminal reservation must exit non-zero promptly, got {status:?}"
+    );
+    let requests = daemon.requests.lock().unwrap();
+    let prepares = requests
+        .iter()
+        .filter(|r| r["method"] == "exec.prepare")
+        .count();
+    assert!(
+        prepares <= 3,
+        "terminal error must not be retried in a loop, saw {prepares} prepares"
+    );
 }

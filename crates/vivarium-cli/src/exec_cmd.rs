@@ -150,6 +150,14 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
                 if let Some(code) = refusal_exit(&error) {
                     return Ok(code);
                 }
+                if error.downcast_ref::<RpcError>().is_some() {
+                    // The daemon answered with an RPC error: it is
+                    // terminal for this reservation (failed/released/
+                    // expired, lease mismatch). Only transport errors
+                    // (connect/IO/EOF) are retryable via reconnect;
+                    // retrying a domain error loops forever.
+                    return Err(error);
+                }
                 if !ever_ok {
                     return Err(error);
                 }

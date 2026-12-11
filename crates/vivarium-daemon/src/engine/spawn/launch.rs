@@ -114,12 +114,16 @@ impl<B: super::super::Backend> Engine<B> {
             .max(vivarium_core::MIB);
         // D3: requested hard limits travel with the pending launch
         // and are applied to the supervisor scope before GO.
-        let limits = super::super::admission::requested_limits(
+        let mut limits = super::super::admission::requested_limits(
             &early_config,
             &request.agent,
             self.backend.platform().cpu_cores(),
         )
         .map_err(public_error)?;
+        // R2 parity with run: swap capped at 0 alongside a max.
+        if limits.memory_max_bytes.is_some() && self.caps.delegated_memory && self.caps.swap {
+            limits.memory_swap_max_bytes = Some(0);
+        }
         limits.ensure_covers(reserve)?;
         let sample = self.sample_admission_memory();
         let memory = self.admission.check_memory(&sample, Some(reserve));
@@ -375,11 +379,19 @@ impl<B: super::super::Backend> Engine<B> {
         ];
         if let Some(max) = limits.memory_max_bytes {
             argv.push(format!("--property=MemoryMax={max}").into());
-            argv.push(format!("--property=MemoryHigh={max}").into());
+        }
+        if let Some(swap) = limits.memory_swap_max_bytes {
+            argv.push(format!("--property=MemorySwapMax={swap}").into());
         }
         if let Some((quota, period)) = limits.cpu_max {
-            argv.push(format!("--property=CPUQuota={quota}us").into());
-            argv.push(format!("--property=CPUQuotaPeriod={period}us").into());
+            argv.push(
+                format!(
+                    "--property=CPUQuota={}",
+                    vivarium_sys::cgroup::cpu_quota_percent(quota, period)
+                )
+                .into(),
+            );
+            argv.push(format!("--property=CPUQuotaPeriodSec={period}us").into());
         }
         if let Some(weight) = limits.cpu_weight {
             argv.push(format!("--property=CPUWeight={weight}").into());
@@ -458,7 +470,8 @@ impl<B: super::super::Backend> Engine<B> {
         if let Err(err) = vivarium_sys::cgroup::limits_match(
             &limits_dir,
             limits.memory_max_bytes,
-            limits.memory_max_bytes,
+            None,
+            limits.memory_swap_max_bytes,
             limits.cpu_max,
             limits.cpu_weight,
         ) {

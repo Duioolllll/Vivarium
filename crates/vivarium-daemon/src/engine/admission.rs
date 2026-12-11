@@ -139,6 +139,7 @@ pub(super) fn cpu_quota(cores: f64, available: usize) -> Result<(u64, u64)> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct RequestedLimits {
     pub memory_max_bytes: Option<u64>,
+    pub memory_swap_max_bytes: Option<u64>,
     pub cpu_max: Option<(u64, u64)>,
     pub cpu_weight: Option<u32>,
 }
@@ -173,6 +174,7 @@ pub(super) fn requested_limits(
         .transpose()?;
     Ok(RequestedLimits {
         memory_max_bytes: provider.memory_max_mb.map(|mb| mb * MIB),
+        memory_swap_max_bytes: None,
         cpu_max,
         cpu_weight: provider.cpu_weight,
     })

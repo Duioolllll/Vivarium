@@ -761,6 +761,7 @@ pub fn limits_match(
     dir: &Path,
     memory_max: Option<u64>,
     memory_high: Option<u64>,
+    memory_swap_max: Option<u64>,
     cpu_max: Option<(u64, u64)>,
     cpu_weight: Option<u32>,
 ) -> Result<(), PlatformError> {
@@ -791,6 +792,7 @@ pub fn limits_match(
     }
     check_value(dir, "memory.max", memory_max)?;
     check_value(dir, "memory.high", memory_high)?;
+    check_value(dir, "memory.swap.max", memory_swap_max)?;
     if let Some((quota, period)) = cpu_max {
         let actual = knob(dir, "cpu.max")?;
         let mut parts = actual.split_whitespace();
@@ -818,6 +820,24 @@ pub fn kill_cgroup(group: &str) -> Result<(), PlatformError> {
         Ok(()) => Ok(()),
         Err(error) if missing(&error) => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+/// Format a cpu.max quota/period pair as a systemd `CPUQuota=`
+/// percentage (D3/R1). systemd accepts at most two decimal places
+/// (33.333% is rejected on 259; 33.33% reads back exact at period
+/// 100000), so the value is rounded to hundredths of a percent;
+/// kernel read-back compares exact and refuses on any residue.
+pub fn cpu_quota_percent(quota: u64, period: u64) -> String {
+    let scaled = (quota as u128 * 10_000 + (period as u128) / 2) / u128::from(period.max(1));
+    let whole = scaled / 100;
+    let frac = scaled % 100;
+    if frac == 0 {
+        format!("{whole}%")
+    } else if frac % 10 == 0 {
+        format!("{whole}.{}%", frac / 10)
+    } else {
+        format!("{whole}.{frac:02}%")
     }
 }
 
@@ -1259,18 +1279,19 @@ mod tests {
             group,
             Some(805_306_368),
             Some(805_306_368),
+            None,
             Some((50_000, 100_000)),
             Some(100),
         )
         .unwrap();
         // No requested limits always matches.
-        limits_match(group, None, None, None, None).unwrap();
+        limits_match(group, None, None, None, None, None).unwrap();
         // Mismatches: wrong bytes, unlimited kernel value, wrong cpu.
-        assert!(limits_match(group, Some(1024), None, None, None).is_err());
+        assert!(limits_match(group, Some(1024), None, None, None, None).is_err());
         fs::write(group.join("memory.max"), "max\n").unwrap();
-        assert!(limits_match(group, Some(805_306_368), None, None, None).is_err());
-        assert!(limits_match(group, None, None, Some((60_000, 100_000)), None).is_err());
-        assert!(limits_match(group, None, None, None, Some(200)).is_err());
+        assert!(limits_match(group, Some(805_306_368), None, None, None, None).is_err());
+        assert!(limits_match(group, None, None, None, Some((60_000, 100_000)), None).is_err());
+        assert!(limits_match(group, None, None, None, None, Some(200)).is_err());
     }
 }
 
@@ -1389,4 +1410,110 @@ fn kill_cgroup_ends_scope_processes_only() {
     );
     decoy.kill().unwrap();
     let _ = decoy.wait();
+}
+
+#[test]
+fn cpu_quota_percent_formats_systemd_percentages() {
+    assert_eq!(cpu_quota_percent(50_000, 100_000), "50%");
+    assert_eq!(cpu_quota_percent(100_000, 100_000), "100%");
+    assert_eq!(cpu_quota_percent(150_000, 100_000), "150%");
+    assert_eq!(cpu_quota_percent(200_000, 100_000), "200%");
+    assert_eq!(cpu_quota_percent(300_000, 100_000), "300%");
+    assert_eq!(cpu_quota_percent(33_330, 100_000), "33.33%");
+    assert_eq!(cpu_quota_percent(33_333, 100_000), "33.33%");
+    assert_eq!(cpu_quota_percent(1_000, 1_000_000), "0.1%");
+}
+
+#[test]
+#[ignore = "real-cgroup: creates real vvtest-* scopes with CPU/memory properties; run --ignored under memgate inside a vvtest scope"]
+fn cpu_and_swap_properties_read_back_real_cgroup() {
+    let slice_name = format!("vvtest-d123-cpu-{}.slice", std::process::id());
+    let created = std::process::Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &slice_name,
+            "fail",
+            "2",
+            "MemoryMax",
+            "t",
+            "1073741824",
+            "MemorySwapMax",
+            "t",
+            "0",
+            "0",
+        ])
+        .status()
+        .unwrap();
+    assert!(created.success(), "create transient slice {slice_name}");
+    struct SliceCleanup(String);
+    impl Drop for SliceCleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", &self.0])
+                .status();
+        }
+    }
+    let _cleanup = SliceCleanup(slice_name.clone());
+    let manager = user_manager_group().expect("user manager group");
+    let slice_dir = slice_under(
+        &Path::new(MOUNT).join(manager.trim_start_matches('/')),
+        &slice_name,
+    )
+    .expect("slice dir");
+    for (unit_suffix, percent, quota) in [
+        ("50pct", "50%", 50_000u64),
+        ("100pct", "100%", 100_000),
+        ("150pct", "150%", 150_000),
+        ("200pct", "200%", 200_000),
+        ("300pct", "300%", 300_000),
+    ] {
+        let unit = format!("vvtest-d123-{unit_suffix}.scope");
+        let mut child = std::process::Command::new("systemd-run")
+            .args([
+                "--user",
+                "--quiet",
+                "--collect",
+                "--scope",
+                &format!("--slice={slice_name}"),
+                &format!("--unit={unit}"),
+                &format!("--property=CPUQuota={percent}"),
+                "--property=CPUQuotaPeriodSec=100000us",
+                "--property=MemoryMax=67108864",
+                "--property=MemorySwapMax=0",
+                "--",
+                "sleep",
+                "10",
+            ])
+            .spawn()
+            .unwrap();
+        let dir = slice_dir.join(&unit);
+        let mut cpu_max = String::new();
+        for _ in 0..50 {
+            cpu_max = fs::read_to_string(dir.join("cpu.max")).unwrap_or_default();
+            if !cpu_max.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(cpu_max.trim(), format!("{quota} 100000"), "unit {unit}");
+        limits_match(
+            &dir,
+            Some(67_108_864),
+            None,
+            Some(0),
+            Some((quota, 100_000)),
+            None,
+        )
+        .unwrap_or_else(|err| panic!("limits_match failed for {unit}: {err}"));
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "stop", &unit])
+            .status();
+        let _ = child.wait();
+    }
 }

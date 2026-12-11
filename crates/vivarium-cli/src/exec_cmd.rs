@@ -34,17 +34,22 @@ fn is_probe(command: &[OsString]) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ScopeLimits {
     memory_max_bytes: Option<u64>,
+    memory_swap_max_bytes: Option<u64>,
     cpu_max: Option<(u64, u64)>,
     cpu_weight: Option<u32>,
 }
 
 impl ScopeLimits {
     fn any(&self) -> bool {
-        self.memory_max_bytes.is_some() || self.cpu_max.is_some() || self.cpu_weight.is_some()
+        self.memory_max_bytes.is_some()
+            || self.memory_swap_max_bytes.is_some()
+            || self.cpu_max.is_some()
+            || self.cpu_weight.is_some()
     }
     fn from_reply(prepared: &Value) -> Self {
         Self {
             memory_max_bytes: prepared["memory_max_bytes"].as_u64(),
+            memory_swap_max_bytes: prepared["memory_swap_max_bytes"].as_u64(),
             cpu_max: prepared["cpu_max"]
                 .as_array()
                 .and_then(|pair| Some((pair.first()?.as_u64()?, pair.get(1)?.as_u64()?))),
@@ -57,6 +62,7 @@ impl ScopeLimits {
         let parse = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
         Self {
             memory_max_bytes: parse("VIVARIUM_LIMIT_MEMORY_MAX"),
+            memory_swap_max_bytes: parse("VIVARIUM_LIMIT_MEMORY_SWAP_MAX"),
             cpu_max: match (
                 parse("VIVARIUM_LIMIT_CPU_QUOTA"),
                 parse("VIVARIUM_LIMIT_CPU_PERIOD"),
@@ -70,6 +76,7 @@ impl ScopeLimits {
     fn clear_env() {
         for name in [
             "VIVARIUM_LIMIT_MEMORY_MAX",
+            "VIVARIUM_LIMIT_MEMORY_SWAP_MAX",
             "VIVARIUM_LIMIT_CPU_QUOTA",
             "VIVARIUM_LIMIT_CPU_PERIOD",
             "VIVARIUM_LIMIT_CPU_WEIGHT",
@@ -108,12 +115,21 @@ fn scope_argv(
     ];
     if let Some(max) = limits.memory_max_bytes {
         argv.push(format!("--property=MemoryMax={max}").into());
-        argv.push(format!("--property=MemoryHigh={max}").into());
         argv.push(format!("--setenv=VIVARIUM_LIMIT_MEMORY_MAX={max}").into());
     }
+    if let Some(swap) = limits.memory_swap_max_bytes {
+        argv.push(format!("--property=MemorySwapMax={swap}").into());
+        argv.push(format!("--setenv=VIVARIUM_LIMIT_MEMORY_SWAP_MAX={swap}").into());
+    }
     if let Some((quota, period)) = limits.cpu_max {
-        argv.push(format!("--property=CPUQuota={quota}us").into());
-        argv.push(format!("--property=CPUQuotaPeriod={period}us").into());
+        argv.push(
+            format!(
+                "--property=CPUQuota={}",
+                vivarium_sys::cgroup::cpu_quota_percent(quota, period)
+            )
+            .into(),
+        );
+        argv.push(format!("--property=CPUQuotaPeriodSec={period}us").into());
         argv.push(format!("--setenv=VIVARIUM_LIMIT_CPU_QUOTA={quota}").into());
         argv.push(format!("--setenv=VIVARIUM_LIMIT_CPU_PERIOD={period}").into());
     }
@@ -177,7 +193,8 @@ fn scope_check(payload: &[OsString]) -> Result<i32> {
     if let Err(error) = vivarium_sys::cgroup::limits_match(
         &dir,
         limits.memory_max_bytes,
-        limits.memory_max_bytes,
+        None,
+        limits.memory_swap_max_bytes,
         limits.cpu_max,
         limits.cpu_weight,
     ) {
@@ -428,6 +445,7 @@ mod tests {
         let command: Vec<OsString> = vec![OsString::from("/bin/echo"), OsString::from("hi")];
         let limits = ScopeLimits {
             memory_max_bytes: Some(768 * 1024 * 1024),
+            memory_swap_max_bytes: Some(0),
             cpu_max: Some((50_000, 100_000)),
             cpu_weight: Some(100),
         };
@@ -447,16 +465,22 @@ mod tests {
             "{argv:?}"
         );
         assert!(
-            argv.iter().any(|a| a == "--property=MemoryHigh=805306368"),
+            !argv
+                .iter()
+                .any(|a| a.as_bytes().starts_with(b"--property=MemoryHigh=")),
             "{argv:?}"
         );
         assert!(
-            argv.iter().any(|a| a == "--property=CPUQuota=50000us"),
+            argv.iter().any(|a| a == "--property=MemorySwapMax=0"),
+            "{argv:?}"
+        );
+        assert!(
+            argv.iter().any(|a| a == "--property=CPUQuota=50%"),
             "{argv:?}"
         );
         assert!(
             argv.iter()
-                .any(|a| a == "--property=CPUQuotaPeriod=100000us"),
+                .any(|a| a == "--property=CPUQuotaPeriodSec=100000us"),
             "{argv:?}"
         );
         assert!(

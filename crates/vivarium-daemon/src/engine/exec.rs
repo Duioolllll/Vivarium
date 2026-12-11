@@ -100,6 +100,9 @@ fn exec_prepare_reply(
     if let Some(max) = limits.memory_max_bytes {
         value["memory_max_bytes"] = json!(max);
     }
+    if let Some(swap) = limits.memory_swap_max_bytes {
+        value["memory_swap_max_bytes"] = json!(swap);
+    }
     if let Some((quota, period)) = limits.cpu_max {
         value["cpu_max"] = json!([quota, period]);
     }
@@ -206,9 +209,14 @@ pub(super) fn prepare_exec<B: Backend>(
     let reserve = config.admission.floor_bytes(reserve).max(MIB);
     // D3: provider hard limits travel to the CLI scope creator and
     // are read back inside the scope before the payload execve.
-    let limits =
+    let mut limits =
         super::admission::requested_limits(&config, &request.agent, backend.platform().cpu_cores())
             .map_err(public_error)?;
+    // R2 parity with run: cap swap at 0 alongside a memory max.
+    let caps = backend.platform().capabilities();
+    if limits.memory_max_bytes.is_some() && caps.delegated_memory && caps.swap {
+        limits.memory_swap_max_bytes = Some(0);
+    }
     limits.ensure_covers(reserve)?;
     let sample = super::enforce::build_admission_sample(backend.platform());
     let memory = vivarium_core::admission::Admission::new(config.admission)

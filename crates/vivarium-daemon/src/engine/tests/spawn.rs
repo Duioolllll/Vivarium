@@ -1096,8 +1096,8 @@ fn daemon_spawn_memory_max_property_and_readback() {
         "{logged}"
     );
     assert!(
-        logged.contains("--property=MemoryHigh=805306368"),
-        "{logged}"
+        !logged.contains("--property=MemoryHigh="),
+        "run-path parity: memory.high stays at max: {logged}"
     );
     drop(out_read);
 }

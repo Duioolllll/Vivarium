@@ -824,3 +824,181 @@ fn stop_exec_identity_mismatch_refuses_without_kill() {
     sleeper.kill().unwrap();
     let _ = sleeper.wait();
 }
+
+#[test]
+fn sweep_releases_queued_exec_with_gone_client_immediately() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let dead_pid = sleeper.id();
+    let ticks = vivarium_sys::procfs::evidence(dead_pid)
+        .unwrap()
+        .unwrap()
+        .process
+        .start_ticks;
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+    let now = chrono::Utc::now().timestamp();
+    let created = engine
+        .store
+        .create_reservation(
+            crate::store::NewReservation {
+                id: Some("exec-d2dead0".into()),
+                reserved_bytes: 256 * MIB,
+                ttl_s: Some(crate::store::RESERVATION_TTL_DEFAULT_S),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(created.state, ReservationState::Queued);
+    let agent = AgentId("d2dead0".into());
+    engine
+        .store
+        .record_in_place_ownership(
+            &agent,
+            created.generation,
+            "nonce0",
+            &vivarium_sys::ownership::boot_id().unwrap(),
+            dead_pid,
+            ticks,
+            "/user.slice/user-1000.slice/user@1000.service/vvtest.slice/agent-d2dead0.scope",
+            "codex",
+            "",
+        )
+        .unwrap();
+    engine.reconcile_execs();
+    let record = engine.store.reservation("exec-d2dead0").unwrap().unwrap();
+    assert!(
+        record.state.is_terminal(),
+        "dead-client queued exec must release without the 120s grace: {record:?}"
+    );
+}
+
+#[test]
+fn sweep_never_releases_queued_exec_with_live_client() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend, paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let ticks = vivarium_sys::procfs::evidence(sleeper.id())
+        .unwrap()
+        .unwrap()
+        .process
+        .start_ticks;
+    let now = chrono::Utc::now().timestamp();
+    let created = engine
+        .store
+        .create_reservation(
+            crate::store::NewReservation {
+                id: Some("exec-d2live0".into()),
+                reserved_bytes: 256 * MIB,
+                ttl_s: Some(crate::store::RESERVATION_TTL_DEFAULT_S),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    let agent = AgentId("d2live0".into());
+    engine
+        .store
+        .record_in_place_ownership(
+            &agent,
+            created.generation,
+            "nonce0",
+            &vivarium_sys::ownership::boot_id().unwrap(),
+            sleeper.id(),
+            ticks,
+            "/user.slice/user-1000.slice/user@1000.service/vvtest.slice/agent-d2live0.scope",
+            "codex",
+            "",
+        )
+        .unwrap();
+    engine.reconcile_execs();
+    let record = engine.store.reservation("exec-d2live0").unwrap().unwrap();
+    assert_eq!(
+        record.state,
+        ReservationState::Queued,
+        "live client queued exec must never be released by the sweep"
+    );
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}
+
+#[test]
+fn reconcile_derives_scope_path_when_recorded_empty() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep")
+        .arg("30")
+        .env("VIVARIUM_OWNER_NONCE", "testnonce123")
+        .spawn()
+        .unwrap();
+    let params = json!({
+        "agent": "codex",
+        "worktree": dir.path(),
+        "pid": sleeper.id(),
+        "program": "/bin/cat",
+        "io_mode": "stdio",
+        "idempotency_key": "exec-derived-key",
+    });
+    let Reply::Value(prepared) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("exec.prepare must return a value");
+    };
+    let agent_id = prepared["agent_id"].as_str().unwrap().to_string();
+    let fields = engine
+        .store
+        .ownership_fields(&AgentId(agent_id.clone()))
+        .unwrap()
+        .unwrap();
+    engine
+        .store
+        .record_in_place_ownership(
+            &AgentId(agent_id.clone()),
+            fields.generation,
+            "testnonce123",
+            fields.boot_id.as_deref().unwrap(),
+            sleeper.id(),
+            fields.root_start_ticks.unwrap() as u64,
+            "",
+            fields.provider.as_deref().unwrap_or("codex"),
+            fields.signature.as_deref().unwrap_or(""),
+        )
+        .unwrap();
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+    backend.0.lock().unwrap().exec_ended = true;
+    engine.reconcile_execs();
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, ReservationState::Released);
+    let derived = vivarium_sys::cgroup::agent_scope_path(
+        "vivarium.slice",
+        &vivarium_sys::tmux::unit(&AgentId(agent_id.clone())),
+    );
+    let groups = backend.0.lock().unwrap().exec_ended_groups.clone();
+    assert!(
+        groups.iter().any(|g| g == &derived && derived.is_some()),
+        "ended check must use the derived scope path, got {groups:?} derived={derived:?}"
+    );
+}

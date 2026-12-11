@@ -143,6 +143,30 @@ pub(super) fn exec_identity_matches(fields: &crate::store::OwnershipFields) -> b
         .any(|entry| entry == format!("VIVARIUM_OWNER_NONCE={nonce}").as_bytes())
 }
 
+/// Positive evidence the recorded client pid is gone on this boot:
+/// /proc has no such pid, or the pid was reused (different start
+/// ticks). Read errors are not evidence. Used only with an
+/// empty/absent scope check (D2 fast sweep).
+fn exec_client_gone(fields: &crate::store::OwnershipFields) -> bool {
+    let Some(pid) = fields.root_pid.and_then(|pid| u32::try_from(pid).ok()) else {
+        return false;
+    };
+    let Some(boot) = fields.boot_id.as_deref() else {
+        return false;
+    };
+    if vivarium_sys::ownership::boot_id().ok().as_deref() != Some(boot) {
+        return false;
+    }
+    match vivarium_sys::procfs::evidence(pid) {
+        Ok(None) => true,
+        Ok(Some(evidence)) => fields
+            .root_start_ticks
+            .map(|ticks| evidence.process.start_ticks != ticks as u64)
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
 /// `vivarium exec` admission request (Standalone × InPlaceExec slice).
 /// `pid` is the wrapper process that will exec in place; `program` is
 /// the workload argv[0] as text (placement probing only).
@@ -786,6 +810,20 @@ impl<B: Backend> Engine<B> {
     /// exec/spawn reservations past the grace bound (crash between
     /// create/claim/record, hung/SIGSTOPped wrapper). Positive
     /// evidence only: live identity keeps holding.
+    /// Recorded cgroup path, or the path derived from the startup
+    /// slice + unit when the row predates a successful recording
+    /// (empty string). Used for end-evidence checks so an ended
+    /// exec still releases promptly (D2a).
+    fn effective_exec_cgroup(&self, fields: &crate::store::OwnershipFields) -> Option<String> {
+        match fields.cgroup.as_deref() {
+            Some(cgroup) if !cgroup.is_empty() => Some(cgroup.to_owned()),
+            _ => vivarium_sys::cgroup::agent_scope_path(
+                &self.startup_slice,
+                &vivarium_sys::tmux::unit(&fields.agent),
+            ),
+        }
+    }
+
     fn sweep_exec_leaks(&mut self) {
         const SWEEP_GRACE_S: i64 = 120;
         let now = chrono::Utc::now().timestamp();
@@ -830,12 +868,23 @@ impl<B: Backend> Engine<B> {
                 },
                 vivarium_core::runtime_model::ReservationState::Queued
                 | vivarium_core::runtime_model::ReservationState::Reserved => {
-                    if !stale {
-                        false
-                    } else {
-                        match &fields {
-                            None => true,
-                            Some(fields) => !exec_identity_matches(fields),
+                    match &fields {
+                        None => stale,
+                        Some(fields) => {
+                            // Fast path (D2): client pid positively gone
+                            // on this boot AND scope empty/absent ->
+                            // release without the grace. A live or
+                            // preparing client (pid alive) never matches.
+                            let effective = self.effective_exec_cgroup(fields);
+                            let fast = exec_client_gone(fields)
+                                && effective.as_deref().is_some_and(|group| {
+                                    matches!(
+                                        vivarium_sys::cgroup::populated_state_of(group),
+                                        vivarium_sys::cgroup::PopulatedState::Empty
+                                            | vivarium_sys::cgroup::PopulatedState::Absent
+                                    )
+                                });
+                            fast || (stale && !exec_identity_matches(fields))
                         }
                     }
                 }
@@ -920,11 +969,12 @@ impl<B: Backend> Engine<B> {
             if record.state.is_terminal() {
                 continue;
             }
+            let effective_cgroup = self.effective_exec_cgroup(&fields);
             if self.backend.exec_workload_ended(
                 fields.root_pid.and_then(|pid| u32::try_from(pid).ok()),
                 fields.root_start_ticks.map(|ticks| ticks as u64),
                 fields.boot_id.as_deref(),
-                fields.cgroup.as_deref(),
+                effective_cgroup.as_deref(),
             ) {
                 // Release: Active -> Released; Starting needs Stop
                 // then Exit through the frozen machine.

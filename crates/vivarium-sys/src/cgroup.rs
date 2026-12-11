@@ -92,12 +92,23 @@ pub fn slice_under(manager: &Path, slice: &str) -> Option<PathBuf> {
 pub fn user_manager_group() -> Option<String> {
     let text = fs::read_to_string("/proc/self/cgroup").ok()?;
     let line = text.lines().find(|line| line.starts_with("0::"))?;
-    let marker = format!("user@{}.service", crate::current_uid());
+    truncate_user_manager_group(&line[3..])
+}
+
+/// Truncate a cgroup path after its `user@<uid>.service` component.
+/// Matches any numeric uid (not the caller's euid): inside a user
+/// namespace the daemon's euid maps to 0 while its cgroup still
+/// lives under the host `user@<host-uid>.service` (D2/s8 wedge).
+fn truncate_user_manager_group(path: &str) -> Option<String> {
     let mut group = String::new();
-    for component in line[3..].split('/').filter(|part| !part.is_empty()) {
+    for component in path.split('/').filter(|part| !part.is_empty()) {
         group.push('/');
         group.push_str(component);
-        if component == marker {
+        let is_manager = component
+            .strip_prefix("user@")
+            .and_then(|rest| rest.strip_suffix(".service"))
+            .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()));
+        if is_manager {
             return Some(group);
         }
     }
@@ -944,6 +955,33 @@ mod tests {
             swap_total: 0,
             swap_free: 0,
         }
+    }
+
+    #[test]
+    fn user_manager_group_truncation_matches_any_uid() {
+        // Inside a user namespace the daemon euid is 0 while its
+        // cgroup still sits under the host user@<uid>.service (D2).
+        assert_eq!(
+            truncate_user_manager_group(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/a.scope"
+            )
+            .as_deref(),
+            Some("/user.slice/user-1000.slice/user@1000.service")
+        );
+        assert_eq!(
+            truncate_user_manager_group("/user.slice/user-0.slice/user@0.service/x.scope")
+                .as_deref(),
+            Some("/user.slice/user-0.slice/user@0.service")
+        );
+        assert_eq!(
+            truncate_user_manager_group("/user.slice/user-1000.slice/x.scope"),
+            None
+        );
+        assert_eq!(
+            truncate_user_manager_group("/user@abc.service/x.scope"),
+            None
+        );
+        assert_eq!(truncate_user_manager_group("/"), None);
     }
 
     #[test]

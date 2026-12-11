@@ -1,0 +1,22 @@
+[package]
+name = "vv-daemonspawn-spike"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone spike crate: explicitly NOT a member of the Vivarium workspace.
+[workspace]
+
+[dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "daemon"
+path = "src/bin/daemon.rs"
+
+[[bin]]
+name = "client"
+path = "src/bin/client.rs"
+
+[[bin]]
+name = "workload"
+path = "src/bin/workload.rs"

@@ -151,6 +151,10 @@ impl Monitor {
                     } else {
                         EndUsage::default()
                     },
+                    // Recovery sweep: exit_code consults the supervisor
+                    // status file first (only when generation/boot_id/
+                    // root identity match the DB record) and consumes it;
+                    // missing/ignored files fall back to the v0.1 path.
                     exit_code: if exited {
                         backend.exit_code(record)
                     } else {
@@ -318,6 +322,31 @@ fn controls_match(action: &Action, controls: &PressureControls, agent: &Agent) -
     }
 }
 
+/// Build an admission sample from platform reads (F5 fail-closed:
+/// an unreadable required domain yields a
+/// `domain_metrics_unavailable` sample). Used on the scheduler
+/// thread and in Lifecycle workers (B5); callers inject PSI.
+pub(super) fn build_admission_sample(platform: &dyn vivarium_core::Platform) -> AdmissionSample {
+    let Ok(host) = platform.host_memory() else {
+        return AdmissionSample::UNAVAILABLE;
+    };
+    match platform.admission_cgroup_limits() {
+        Ok(limits) => AdmissionSample::from_cgroup(host, Ok(limits)),
+        Err(error) => {
+            let unknown = vivarium_core::admission::AdmissionDomainSnapshot {
+                domain: "/".to_owned(),
+                control: vivarium_core::admission::MemoryControl::Max,
+                limit_bytes: None,
+                current_bytes: Metric::Unavailable,
+                a_bytes: Metric::Unavailable,
+            };
+            let mut sample = AdmissionSample::from_domains(host, Ok(vec![unknown]));
+            sample.cgroup_fallback_reason = Some(format!("domain_metrics_unavailable: {error}"));
+            sample
+        }
+    }
+}
+
 impl<B: Backend> Engine<B> {
     #[cfg(test)]
     pub(super) fn tick(&mut self) -> Result<()> {
@@ -327,6 +356,9 @@ impl<B: Backend> Engine<B> {
     pub(super) fn tick_at(&mut self, now: Duration) -> Result<()> {
         self.reload_pending_history(now);
         vivarium_sys::reap_deferred_commands();
+        self.reconcile_execs();
+        self.reconcile_spawns();
+        self.reconcile_spawns();
         self.reconcile_orphaned_starts();
         self.retry_pending_restore(now);
         self.update_gate_tracking();
@@ -396,9 +428,10 @@ impl<B: Backend> Engine<B> {
             }
         }
 
-        if let Some(host) = host.filter(|_| self.admission.has_queued()) {
+        if let Some(_host) = host.filter(|_| self.admission.has_queued()) {
             self.refresh_agent_admission_usage();
-            let sample = self.admission_sample(host, memory_psi);
+            let mut sample = build_admission_sample(self.backend.platform());
+            sample.memory_psi = memory_psi;
             while self.workers.lifecycle_available() {
                 let Some(decision) = self
                     .admission
@@ -406,10 +439,50 @@ impl<B: Backend> Engine<B> {
                 else {
                     break;
                 };
+                // E2-R3: DaemonSpawn queue entries share this decide
+                // order. A pending spawn has no Agent row: when the
+                // head is a spawn, promotion happens in
+                // reconcile_spawns (recheck) — never apply_admission.
+                let is_pending_spawn = self
+                    .spawns
+                    .values()
+                    .any(|worker| worker.pending.is_some() && worker.agent == decision.id);
+                if is_pending_spawn {
+                    self.record_admission(
+                        "admission",
+                        Some(&decision.id),
+                        decision.reason.as_str(),
+                        &decision.memory,
+                    );
+                    break;
+                }
+                // D4: exec queue entries also have no Agent row.
+                // decide() may already have consumed the ticket and
+                // counted the reserve in the ledger; promotion is
+                // the client's replay claim, never apply_admission.
+                // Record and break like spawns instead of failing
+                // the whole tick on `get` (which also skipped the
+                // capacity-diagnostics refresh below).
+                let is_exec_ticket = !self.agents.contains_key(&decision.id)
+                    && self
+                        .store
+                        .reservation(&format!("exec-{}", decision.id.0))
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if is_exec_ticket {
+                    self.record_admission(
+                        "admission",
+                        Some(&decision.id),
+                        decision.reason.as_str(),
+                        &decision.memory,
+                    );
+                    break;
+                }
                 if !decision.admitted() {
                     let agent = self.get(&decision.id)?;
                     if (decision.reason == Reason::ReservationExceedsCapacity
-                        || has_capacity_reason(&agent))
+                        || agent.capacity_reason)
                         && self.update_queue_reason(agent, decision.reason, &decision.memory)?
                     {
                         self.record_admission(
@@ -620,20 +693,12 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn sample_admission_memory(&mut self) -> AdmissionSample {
-        let Ok(host) = self.backend.platform().host_memory() else {
-            return AdmissionSample::UNAVAILABLE;
-        };
-        let memory_psi = if self.admission.uses_memory_psi() {
+        let mut sample = build_admission_sample(self.backend.platform());
+        sample.memory_psi = if self.admission.uses_memory_psi() {
             self.psi(PsiResource::Memory)
         } else {
             Metric::Unavailable
         };
-        self.admission_sample(host, memory_psi)
-    }
-
-    fn admission_sample(&mut self, host: HostMemory, memory_psi: Metric<Psi>) -> AdmissionSample {
-        let mut sample =
-            AdmissionSample::from_cgroup(host, self.backend.platform().admission_cgroup_limits());
         if let Some(reason) = sample
             .cgroup_fallback_reason
             .as_deref()
@@ -641,11 +706,10 @@ impl<B: Backend> Engine<B> {
         {
             let _ = writeln!(
                 std::io::stderr(),
-                "vivarium: using host memory bounds for admission: {reason}"
+                "vivarium: admission domain metrics unavailable; refusing new admissions: {reason}"
             );
             self.logged_cgroup_fallback = true;
         }
-        sample.memory_psi = memory_psi;
         sample
     }
 
@@ -663,7 +727,7 @@ impl<B: Backend> Engine<B> {
                 let agent = self.agents.get(id)?;
                 let reason = if memory.exceeds_capacity(bytes) {
                     Reason::ReservationExceedsCapacity
-                } else if has_capacity_reason(agent) {
+                } else if agent.capacity_reason {
                     Reason::QueueOrder
                 } else {
                     return None;
@@ -694,7 +758,7 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn psi(&self, resource: PsiResource) -> Metric<Psi> {
+    pub(super) fn psi(&self, resource: PsiResource) -> Metric<Psi> {
         self.backend
             .platform()
             .host_psi(resource)

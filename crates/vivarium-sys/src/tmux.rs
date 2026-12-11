@@ -6,7 +6,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -25,6 +24,7 @@ pub(crate) const PREPARING_ENV: &str = "VIVARIUM_PREPARING_TOKEN";
 const SOCKET_NAME: &str = "runtime";
 const NO_SESSION_BUS: &str = "unix:path=/dev/null/vivarium-session-bus";
 pub(crate) const ENTRYPOINT: &str = "--vivarium-pane";
+pub(crate) const SPAWN_ENTRYPOINT: &str = "--vivarium-supervise";
 pub(crate) const GO: &str = "launch.json";
 pub(crate) const STARTED: &str = "started.json";
 pub(crate) const EXITED: &str = "exited";
@@ -55,7 +55,7 @@ pub(crate) fn command(dir: &Path) -> Command {
     cmd
 }
 
-pub(crate) fn unit(agent: &AgentId) -> String {
+pub fn unit(agent: &AgentId) -> String {
     format!("agent-{agent}.scope")
 }
 
@@ -69,6 +69,7 @@ pub(crate) fn create(
     agent: &AgentId,
     token: &str,
     scoped: bool,
+    slice: &str,
 ) -> Result<String, PlatformError> {
     let mut pane_args = [
         dir.as_os_str().to_owned(),
@@ -77,27 +78,27 @@ pub(crate) fn create(
     let mut cmd = if scoped {
         let mut tmux_tmp = OsString::from("TMUX_TMPDIR=");
         tmux_tmp.push(dir);
+        // D95: one version decision for every systemd-run path.
+        let no_expand = crate::systemd_run_no_expand_supported();
         let mut cmd = Command::new("systemd-run");
         cmd.args([
             "--user",
             "--scope",
             "--collect",
-            "--slice=vivarium.slice",
+            &format!("--slice={slice}"),
             "--property=Delegate=yes",
             "--unit",
             &unit(agent),
-            "--",
-            "/usr/bin/env",
-            "-u",
-            "TMUX",
-            "-u",
-            "TMUX_PANE",
-        ])
-        .arg(scope_argument(&tmux_tmp))
-        .arg(format!("DBUS_SESSION_BUS_ADDRESS={NO_SESSION_BUS}"))
-        .arg("tmux")
-        .args(tmux_args());
-        pane_args = pane_args.map(|arg| scope_argument(&arg));
+        ]);
+        if no_expand {
+            cmd.arg("--expand-environment=no");
+        }
+        cmd.args(["--", "/usr/bin/env", "-u", "TMUX", "-u", "TMUX_PANE"])
+            .arg(crate::systemd_run_escape_arg(&tmux_tmp, no_expand))
+            .arg(format!("DBUS_SESSION_BUS_ADDRESS={NO_SESSION_BUS}"))
+            .arg("tmux")
+            .args(tmux_args());
+        pane_args = pane_args.map(|arg| crate::systemd_run_escape_arg(&arg, no_expand));
         cmd
     } else {
         command(dir)
@@ -135,19 +136,6 @@ pub(crate) fn create(
         return Err(other("tmux did not return a session ID"));
     }
     Ok(session_id)
-}
-
-fn scope_argument(argument: &OsStr) -> OsString {
-    // systemd-run expands command arguments. Double literal dollar signs,
-    // including on releases before --expand-environment was introduced.
-    let mut escaped = Vec::new();
-    for byte in argument.as_bytes() {
-        escaped.push(*byte);
-        if *byte == b'$' {
-            escaped.push(*byte);
-        }
-    }
-    OsString::from_vec(escaped)
 }
 
 #[derive(Debug)]
@@ -292,6 +280,12 @@ pub(crate) struct Launch {
     pub(crate) argv: Vec<String>,
     pub(crate) path: PathBuf,
     pub(crate) session_bus: Option<String>,
+    /// Slot/launch generation copied into the supervisor status file.
+    #[serde(default)]
+    pub(crate) generation: u64,
+    /// Boot id recorded at prepare time, copied into the status file.
+    #[serde(default)]
+    pub(crate) boot_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -312,7 +306,26 @@ pub(crate) struct Started {
 /// binary main when present. The pane stays a subreaper for its whole lifetime.
 pub fn pane_entrypoint() -> Option<Result<(), PlatformError>> {
     let mut args = env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new(ENTRYPOINT)) {
+    let first = args.next()?;
+    if first.as_os_str() == OsStr::new(SPAWN_ENTRYPOINT) {
+        let run = (|| {
+            let dir = args
+                .next()
+                .map(PathBuf::from)
+                .ok_or_else(|| other("missing spawn supervisor directory"))?;
+            if args.next().is_some() {
+                return Err(other("unexpected spawn supervisor arguments"));
+            }
+            crate::spawn::run(&dir)
+        })();
+        if let Err(err) = &run {
+            if let Some(dir) = env::args_os().nth(2).map(PathBuf::from) {
+                let _ = crate::atomic_write(&dir.join(BOOTSTRAP_ERROR), err.to_string().as_bytes());
+            }
+        }
+        return Some(run);
+    }
+    if first.as_os_str() != OsStr::new(ENTRYPOINT) {
         return None;
     }
     let run = (|| {
@@ -341,6 +354,10 @@ fn supervise(dir: &Path) -> Result<(), PlatformError> {
         let _ = crate::atomic_write(&dir.join(SPAWN_FAILED), b"");
     })?;
     let child_pid = child.id();
+    let child_ticks = procfs::process(child_pid)
+        .ok()
+        .flatten()
+        .map(|p| p.start_ticks);
     let publish = procfs::process(child_pid).and_then(|process| {
         crate::write_json(
             &dir.join(STARTED),
@@ -354,13 +371,37 @@ fn supervise(dir: &Path) -> Result<(), PlatformError> {
     // Even a failed publication must keep this anchor alive while children run.
     let status = reap(dir, child_pid)?;
     publish?;
+    let launch: Option<Launch> = crate::read_json(&dir.join(GO)).ok();
+    // Best effort and before EXITED: the daemon reads EXITED first. The
+    // status file is extra evidence for recovery after a daemon restart;
+    // a failure here leaves the v0.1 EXITED path untouched.
+    if let Some(launch_ref) = &launch {
+        let boot_id = if launch_ref.boot_id.is_empty() {
+            crate::ownership::boot_id().unwrap_or_default()
+        } else {
+            launch_ref.boot_id.clone()
+        };
+        let record = crate::supervise::from_wait_status(
+            launch_ref.generation,
+            boot_id,
+            launch_ref.pid,
+            launch_ref.ticks,
+            child_pid,
+            child_ticks,
+            status,
+            crate::supervise::now_epoch_secs(),
+        );
+        if let Err(err) = crate::supervise::write_status(dir, &record) {
+            eprintln!("vivarium: cannot write supervisor status: {err}");
+        }
+    }
     // Best effort and before EXITED: the daemon reads EXITED first.
-    if let Ok(Launch {
+    if let Some(Launch {
         limit_group: Some((group, inode)),
         ..
-    }) = crate::read_json(&dir.join(GO))
+    }) = &launch
     {
-        let _ = record_exit_memory(dir, &group, inode);
+        let _ = record_exit_memory(dir, group, *inode);
     }
     crate::atomic_write(&dir.join(EXITED), status.to_string().as_bytes())?;
     Ok(())
@@ -423,20 +464,62 @@ fn start_workload(dir: &Path) -> Result<Child, PlatformError> {
     } else {
         command.env_remove("DBUS_SESSION_BUS_ADDRESS");
     }
-    if let Some((group, inode)) = &launch.workload {
-        let group = cgroup::Dir::open(group, *inode)?;
-        let path = group.path().join(cgroup::MAIN).join("cgroup.procs");
-        let file = OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .map_err(|e| io_error(&path, e))?;
-        // SAFETY: write is async-signal-safe and 0 migrates the caller. The
-        // pre-opened fd is kept alive by the closure until exec or command drop.
-        unsafe {
-            command.pre_exec(move || join_main(&file));
+    let join_file = match &launch.workload {
+        Some((group, inode)) => {
+            let group = cgroup::Dir::open(group, *inode)?;
+            let path = group.path().join(cgroup::MAIN).join("cgroup.procs");
+            Some(
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| io_error(&path, e))?,
+            )
         }
+        None => None,
+    };
+    // SAFETY: both operations are async-signal-safe; the pre-opened cgroup
+    // fd is kept alive by the closure until exec or command drop. Signal
+    // reset runs before exec so the workload never inherits a SIG_IGN
+    // disposition (notably SIGPIPE, which the Rust runtime ignores).
+    unsafe {
+        command.pre_exec(move || {
+            reset_ignored_signals()?;
+            match &join_file {
+                Some(file) => join_main(file),
+                None => Ok(()),
+            }
+        });
     }
     command.spawn().map_err(|e| io_error(Path::new(program), e))
+}
+
+/// Reset every inherited SIG_IGN disposition (at least SIGPIPE, which the
+/// Rust runtime ignores in the supervisor) to the default before exec
+/// (ARCH §2.4, found by SP-1). Async-signal-safe: `sigaction` queries and
+/// sets only. Installed handlers are left alone (they reset on exec).
+pub fn reset_ignored_signals() -> io::Result<()> {
+    for signal in 1..=31 {
+        if signal == libc::SIGKILL || signal == libc::SIGSTOP {
+            continue;
+        }
+        // SAFETY: old_action is a writable sigaction; new_action is null
+        // for the query.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut old) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if old.sa_sigaction == libc::SIG_IGN {
+                let mut default: libc::sigaction = std::mem::zeroed();
+                default.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut default.sa_mask);
+                if libc::sigaction(signal, &default, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn install_reaper(dir: &Path) -> Result<(), PlatformError> {
@@ -467,7 +550,7 @@ fn join_main(file: &File) -> io::Result<()> {
     }
 }
 
-fn reap(dir: &Path, main_pid: u32) -> Result<i32, PlatformError> {
+pub(crate) fn reap(dir: &Path, main_pid: u32) -> Result<i32, PlatformError> {
     let mut main_status = None;
     loop {
         let mut status = 0;
@@ -486,6 +569,68 @@ fn reap(dir: &Path, main_pid: u32) -> Result<i32, PlatformError> {
                 return main_status.ok_or_else(|| other("missing workload exit status"))
             }
             _ => return Err(io_error(dir, error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// /proc/self/status SigIgn mask of a child spawned the supervisor's
+    /// way, with or without the pre-exec SIG_IGN reset.
+    fn child_sigign_mask(reset: bool) -> u64 {
+        let mut command = Command::new("sh");
+        command.args(["-c", "grep '^SigIgn:' /proc/self/status"]);
+        if reset {
+            // SAFETY: reset_ignored_signals only calls async-signal-safe
+            // sigaction in the child between fork and exec.
+            unsafe {
+                command.pre_exec(reset_ignored_signals);
+            }
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let hex = text.strip_prefix("SigIgn:").expect("SigIgn line").trim();
+        u64::from_str_radix(hex, 16).unwrap()
+    }
+
+    #[test]
+    fn child_launched_the_supervisor_way_sees_sigpipe_default() {
+        // `Command::spawn` itself resets SIGPIPE in its child, so use
+        // SIGUSR1 (signal 10 -> bit 9), which nothing resets, to prove the
+        // supervisor's generic SIG_IGN reset: ignore it in this process,
+        // spawn the control child (inherits the ignore) and the
+        // supervisor-way child (pre-exec reset to default), then restore.
+        let signal = libc::SIGUSR1;
+        // SAFETY: plain sigaction query/set on one signal in this process.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut old), 0);
+            let mut ignore: libc::sigaction = std::mem::zeroed();
+            ignore.sa_sigaction = libc::SIG_IGN;
+            libc::sigemptyset(&mut ignore.sa_mask);
+            assert_eq!(libc::sigaction(signal, &ignore, std::ptr::null_mut()), 0);
+            let inherited = child_sigign_mask(false);
+            let reset = child_sigign_mask(true);
+            assert_eq!(libc::sigaction(signal, &old, std::ptr::null_mut()), 0);
+            assert_ne!(
+                inherited & (1u64 << (signal - 1)),
+                0,
+                "control child should inherit ignored SIGUSR1, mask={inherited:#x}"
+            );
+            assert_eq!(
+                reset & (1u64 << (signal - 1)),
+                0,
+                "supervisor child must not inherit ignored SIGUSR1, mask={reset:#x}"
+            );
+            assert_eq!(
+                reset & (1u64 << (libc::SIGPIPE - 1)),
+                0,
+                "supervisor child must see SIGPIPE default, mask={reset:#x}"
+            );
         }
     }
 }

@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vivarium_core::{AgentId, Limits, Metric, Platform, PlatformError, PsiResource, MIB};
-use vivarium_sys::{cgroup, procfs, tmux, LinuxPlatform};
+use vivarium_sys::{cgroup, procfs, tmux, LinuxBackend, LinuxPlatform};
 
 const PAYLOAD: &str = r#"
 import os, signal, sys, time
@@ -35,9 +35,76 @@ for i in range(2000):
     time.sleep(0.02)
 "#;
 
+/// Test slice `MemoryMax` (512 MiB): bounds only the agent scopes this
+/// fixture creates under it, never the test binary itself.
+const TEST_SLICE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+fn slice_control_group(name: &str) -> Option<String> {
+    let output = Command::new("systemctl")
+        .args(["--user", "show", "-p", "ControlGroup", "--value", name])
+        .output()
+        .ok()?;
+    let group = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!group.is_empty()).then_some(group)
+}
+
+fn slice_peak_bytes(name: &str) -> Option<u64> {
+    let group = slice_control_group(name)?;
+    fs::read_to_string(
+        Path::new(cgroup::MOUNT)
+            .join(group.trim_start_matches('/'))
+            .join("memory.peak"),
+    )
+    .ok()?
+    .trim()
+    .parse()
+    .ok()
+}
+
+/// Create the fixture's transient `vvtest-*` slice (D78/D93 isolation).
+/// No unit file and no `systemctl --user daemon-reload`: the slice is a
+/// transient unit in the user manager and is stopped by the fixture.
+fn start_test_slice(name: &str) {
+    let output = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            name,
+            "fail",
+            "2",
+            "MemoryMax",
+            "t",
+            &TEST_SLICE_MAX_BYTES.to_string(),
+            "MemorySwapMax",
+            "t",
+            "0",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "transient slice {name} not started: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    eventually(|| slice_peak_bytes(name).map(|_| ()));
+}
+
+fn stop_test_slice(name: &str) {
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", name])
+        .output();
+}
+
 struct Fixture {
     root: PathBuf,
     agent: AgentId,
+    slice: String,
 }
 
 impl Fixture {
@@ -50,15 +117,25 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!("vsy-{key}"));
         DirBuilder::new().mode(0o700).create(&root).unwrap();
         let agent = AgentId(format!("vivarium-test-{key}"));
-        Self { root, agent }
+        // `_`, not `-`, inside the unique part: systemd treats every `-` in a
+        // slice name as a parent level, so a dashed suffix left one empty
+        // per-run parent slice (`vvtest-p2-<pid>.slice`) active per run.
+        let slice = format!("vvtest-p2-{}.slice", key.replace('-', "_"));
+        start_test_slice(&slice);
+        Self { root, agent, slice }
     }
 
     fn platform(&self) -> LinuxPlatform {
-        LinuxPlatform::with_pane_executable(
-            self.root.join("p"),
-            env!("CARGO_BIN_EXE_vivarium-pane"),
+        // The adapter has no *_and_slice constructor; build the backend
+        // directly and wrap it (test-fixture workaround, no product change).
+        LinuxPlatform::from_backend(
+            LinuxBackend::with_pane_executable_and_slice(
+                self.root.join("p"),
+                env!("CARGO_BIN_EXE_vivarium-pane"),
+                self.slice.clone(),
+            )
+            .unwrap(),
         )
-        .unwrap()
     }
 
     fn argv(&self) -> Vec<String> {
@@ -124,6 +201,13 @@ impl Drop for Fixture {
                 }
             }
         }
+        if let Some(peak) = slice_peak_bytes(&self.slice) {
+            println!(
+                "VVTEST_SLICE_PEAK slice={} peak_bytes={peak} max_bytes={TEST_SLICE_MAX_BYTES}",
+                self.slice
+            );
+        }
+        stop_test_slice(&self.slice);
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -235,9 +319,14 @@ fn delegated_lifecycle() {
     let agent_group = pane_group.parent().unwrap();
     let group = agent_group.parent().unwrap();
     let scope = group.parent().unwrap();
-    assert!(record
-        .cgroup
-        .contains("/vivarium.slice/agent-vivarium-test-"));
+    assert!(
+        record
+            .cgroup
+            .contains(&format!("/{}/agent-vivarium-test-", fixture.slice)),
+        "cgroup {} is not under the test slice {}",
+        record.cgroup,
+        fixture.slice
+    );
     assert_eq!(
         fs::read_to_string(group.join("memory.max")).unwrap().trim(),
         (128 * MIB).to_string()

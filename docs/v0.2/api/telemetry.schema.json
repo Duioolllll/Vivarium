@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "vivarium/telemetry.schema.json",
+  "title": "Vivarium telemetry record, schema v1",
+  "description": "One telemetry snapshot record (ARCHITECTURE §7). A reading that cannot be measured is {\"unavailable\": \"<reason>\"}, never 0; an estimated reading carries \"approximate\": true. Reserved (memory_reserved_bytes) and current (memory_current_bytes) usage are always distinct keys.",
+  "type": "object",
+  "required": ["schema", "seq", "ts", "path", "scope", "metrics"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "description": "Telemetry schema version.",
+      "const": 1
+    },
+    "seq": {
+      "description": "Monotonically increasing sequence number, shared with the v0.1 events.follow stream.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "ts": {
+      "description": "Sample time, RFC 3339 UTC.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "path": { "$ref": "#/$defs/path" },
+    "scope": {
+      "description": "Hierarchy level this record describes.",
+      "enum": ["host", "harness", "session", "worker", "build", "docker"]
+    },
+    "placement": {
+      "description": "Placement strategy of the worker, when the record is about a worker.",
+      "enum": ["standalone", "nested", "adopt"]
+    },
+    "metrics": {
+      "description": "Metrics by name (memory_current_bytes, memory_reserved_bytes, memory_limit_effective_bytes, cpu_percent, ...).",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/metric" }
+    }
+  },
+  "$defs": {
+    "path": {
+      "description": "Position in the Host -> Harness -> Session -> Worker hierarchy. session is null/absent when unknown (the session aggregate is then unavailable); worker is absent above worker scope.",
+      "type": "object",
+      "required": ["host", "harness"],
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "description": "First 16 chars of sha256 of the machine id.",
+          "type": "string"
+        },
+        "harness": {
+          "description": "Harness instance id; \"vivarium-cli\" when started without a harness.",
+          "type": "string"
+        },
+        "session": { "type": ["string", "null"] },
+        "worker": { "type": ["string", "null"] }
+      }
+    },
+    "metric": {
+      "description": "A measured value, an approximate (estimated) value, or an unavailable reason. Exactly one of value/unavailable is present.",
+      "type": "object",
+      "properties": {
+        "value": { "type": "number" },
+        "approximate": {
+          "description": "Present and true only for estimated readings.",
+          "type": "boolean",
+          "const": true
+        },
+        "bound_by": {
+          "description": "Optional provenance: the cgroup/path that bound this reading (e.g. memory_limit_effective_bytes).",
+          "type": "string"
+        },
+        "unavailable": {
+          "description": "Why the reading could not be measured; carries the reason instead of a fabricated 0.",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["value"],
+          "not": { "required": ["unavailable"] }
+        },
+        {
+          "required": ["unavailable"],
+          "not": { "required": ["value"] }
+        }
+      ]
+    }
+  }
+}

@@ -71,6 +71,7 @@ WSL2에서 메모리를 2.5 GiB로 제한하고 스왑 없이 합성 작업 6개
 |---|---|
 | `vivarium init` | 초기 설정 |
 | `vivarium run <agent>` | 에이전트 실행 또는 대기 |
+| `vivarium exec --agent <agent> --worktree <path> -- <cmd>` | admission을 거쳐 명령을 같은 PID로 실행 |
 | `vivarium attach <id>` | 에이전트 터미널 접속 |
 | `vivarium top` / `vivarium ls` | 자원 사용량 및 상태 확인 |
 | `vivarium stop <id>` | 에이전트 종료 |
@@ -81,6 +82,7 @@ WSL2에서 메모리를 2.5 GiB로 제한하고 스왑 없이 합성 작업 6개
 ## 한계
 
 - Vivarium을 통해 실행한 에이전트만 관리합니다.
+- 공급자(모델) 세션을 추적하거나 재개하지는 아직 않습니다. v0.2 설계 문서의 일부 기능은 구현되지 않았습니다. [기술 문서](docs/reference.ko.md)를 참고하세요.
 - 체크포인트는 Git 추적 파일과 지정한 미추적 파일을 보존합니다. RAM과 AI 대화 상태를 복원하지는 않습니다.
 - Docker 컨테이너는 메모리 계산에 포함하지만 직접 제어하지 않습니다. 원격 Docker, Docker Desktop 및 엔드포인트 변경 시에는 계산에 한계가 있습니다.
 - cgroup 위임이 필요하며, 현재 WSL2에서 검증했습니다. 장시간 스트레스 테스트는 아직 진행하지 않았습니다.

@@ -1,0 +1,13 @@
+optional admission fallback	# v0.1 crates/vivarium-cli/src/linux.rs:300
+optional agent degraded	# v0.1 crates/vivarium-cli/src/linux.rs:321
+required PSI	# v0.1 crates/vivarium-cli/src/linux.rs:281
+required admission memory	# v0.1 crates/vivarium-cli/src/linux.rs:286
+required admission total	# v0.1 crates/vivarium-cli/src/linux.rs:296
+required cgroup v2	# v0.1 crates/vivarium-cli/src/linux.rs:274
+required daemon socket	# v0.1 crates/vivarium-cli/src/linux.rs:318
+required delegated (mem/pids/cpu/io)	# v0.1 crates/vivarium-cli/src/linux.rs:277
+required git	# v0.1 crates/vivarium-cli/src/linux.rs:306
+required inside git repo	# v0.1 crates/vivarium-cli/src/linux.rs:307
+required memory.reclaim	# v0.1 crates/vivarium-cli/src/linux.rs:280
+required process control	# v0.1 crates/vivarium-cli/src/linux.rs:310
+required tmux	# v0.1 crates/vivarium-cli/src/linux.rs:305

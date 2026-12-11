@@ -1081,6 +1081,7 @@ dependencies = [
  "toml",
  "vivarium-core",
  "vivarium-daemon",
+ "vivarium-providers",
  "vivarium-sys",
 ]
 
@@ -1109,7 +1110,34 @@ dependencies = [
  "thiserror",
  "toml",
  "vivarium-core",
+ "vivarium-mock-agent",
+ "vivarium-providers",
  "vivarium-sys",
+]
+
+[[package]]
+name = "vivarium-mock-agent"
+version = "0.1.0-dev"
+dependencies = [
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "vivarium-core",
+ "vivarium-providers",
+]
+
+[[package]]
+name = "vivarium-providers"
+version = "0.1.0-dev"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+ "vivarium-core",
 ]
 
 [[package]]

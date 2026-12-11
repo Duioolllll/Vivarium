@@ -5,7 +5,7 @@
 
 
 
-<p align="center"><b>在一台机器上运行更多 AI 编程智能体，而不会导致系统卡死。</b></p>
+<p align="center"><b>在一台机器上运行更多 AI 编程智能体，并配合内存准入与干净停止。</b></p>
 
 <p align="center">
   <a href="#quick-start">快速开始</a> ·
@@ -39,11 +39,11 @@ vivarium top                           # who is running, how much they use, why 
 ## 为什么选择 Vivarium
 
 - **无需修改智能体。** 无需 MCP 服务器，无需提示词指令，也无需记住包装脚本。Vivarium 启动智能体并控制其整个进程树。
-- **你的桌面保持可用。** 新智能体和繁重构建会等待内存，而不是一拥而上。交互式会话始终优先。
-- **所有占用内存的内容都会计入。** 智能体、其构建（包括构建遗留的进程）以及它们启动的 Docker 容器都计入同一个内存预算，因此不会被重复计数，也不会被遗漏。
-- **需要停止时不会丢失任何工作。** 在因内存原因停止智能体之前，会对其工作树进行快照。之后它会回到队列，并在有空间时恢复。
+- **你的桌面保持响应。** 新智能体和繁重构建会等待准入，而不是一拥而上。交互式会话优先。准入能降低主机内存压力，但并不保证主机永远不会内存耗尽。
+- **一个内存预算。** 智能体、其构建（包括构建遗留的进程）以及它们启动的 Docker 容器都计入同一个准入预算。预留量只计算未使用部分，因此已在使用的内存不会被重复计数；无法测量的使用量按零计算。
+- **内存驱逐前先快照工作。** 在因内存原因停止智能体之前，会把其工作树保存为提交快照（已跟踪文件加上列出的未跟踪文件；模型的对话状态不会恢复）。之后它会回到队列，并在有空间时恢复。
 - **它只操作自己启动的进程。** 只有三份独立记录一致表明某个进程属于 Vivarium 时，才会控制该进程。其他一切都不会被触碰。
-- **干净的停止。** 停止智能体时不会留下游离进程，包括那些试图脱离控制的进程。
+- **委派路径上的干净停止。** 停止智能体会结束其整个 cgroup 进程树；已对八个内置 CLI 的空闲状态进行验证。此候选版本尚不支持停止 `exec`/DaemonSpawn 工作负载。在进程组回退路径上，改变进程组的进程可以逃逸（见已知限制）。
 
 <a id="quick-start"></a>
 
@@ -87,7 +87,7 @@ daemon socket           available
 
 如果缺少 cgroup 委派，Vivarium 会回退到进程组，并在此处告知你。无法测量的值会显示为 unavailable，而绝不会显示为 0。
 
-**或者让安装向导来完成。** `vivarium init` 会打开一个五步终端界面：它会检测这台机器和你 `PATH` 中的智能体 CLI（Codex、OpenCode、Claude Code、Gemini CLI），提出一个资源策略（`conservative`、`balanced` 或 `performance`），让你调整每个智能体的设置，并在写入任何内容之前显示配置。添加 `--start-daemon` 还可以安装并启动 systemd 用户服务。对于脚本，可以使用 `vivarium init --non-interactive --policy balanced --yes`；`--dry-run` 会打印提议的配置而不保存。
+**或者让安装向导来完成。** `vivarium init` 会打开一个五步终端界面：它会检测这台机器和你 `PATH` 中的智能体 CLI（Codex、OpenCode、Claude Code、Gemini CLI、Copilot、Qwen Code、Cursor、Aider），提出一个资源策略（`conservative`、`balanced` 或 `performance`），让你调整每个智能体的设置，并在写入任何内容之前显示配置。添加 `--start-daemon` 还可以安装并启动 systemd 用户服务。对于脚本，可以使用 `vivarium init --non-interactive --policy balanced --yes`；`--dry-run` 会打印提议的配置而不保存。
 
 **3. 在登录时启动守护进程**
 
@@ -135,7 +135,7 @@ $$
 A-H-\sum_{i=1}^{n}\max(0,R_i-U_i)\geq R_{\mathrm{new}}
 $$
 
-$`A`$ 和 $`H`$ 始终来自同一域。Vivarium 会评估每个域 $`d \in D`$：主机，以及 `vivarium.slice` 及其祖先中具有有限 `memory.max` 或 `memory.high` 的那些域。最严格的域决定有效预算：
+$`A`$ 和 $`H`$ 始终来自同一域。Vivarium 会评估每个域 $`d \in D`$：主机，以及已配置的 slice（默认为 `vivarium.slice`；只能在全局配置中用 `slice = "…"` 修改）及其祖先中具有有限 `memory.max` 或 `memory.high` 的那些域。最严格的域决定有效预算：
 
 $$
 B_{\mathrm{eff}}=\min_{d\in D}(A_d-H_d)
@@ -156,13 +156,13 @@ $$
 | $`U_i`$ | 预留 $`i`$ 已占用的内存 | 正在启动的智能体为零，已委派的智能体和构建为 `memory.current`，容器为 `docker stats`。缺少的用量按零计。 |
 | $`R_{\mathrm{new}}`$ | 新智能体或构建的预留量 | 默认情况下为过去运行的 p90，没有历史时为 1.5GB。可选的估算设置会选择一个分位数，将其乘以 `estimate_gamma`，并应用下限 `estimate_min_mb`。当历史为空时，已配置的回退值将取代分位数。 |
 
-只计算每个预留量中未使用的部分，可以避免重复计算工作负载已经占用的内存。决策逐一进行，被准入的智能体会立即预留，因此一波请求不会全部同时通过。其他一切都在队列中等待，交互式优先于后台。如果无法读取 cgroup 文件，则只使用主机域。`vivarium doctor` 和准入事件会报告哪个域约束了预算。如果某个预留量即使在没有其他任何内容运行的情况下也放不下——即大于 $`\min_{d\in D}(T_d-H_d)`$，其中 $`T_d`$ 是该域的总量——那么在你运行该智能体时就会被拒绝，而不会无限期等待。
+只计算每个预留量中未使用的部分，可以避免重复计算工作负载已经占用的内存。决策逐一进行，被准入的智能体会立即预留，因此一波请求不会全部同时通过。其他一切都在队列中等待，交互式优先于后台。如果无法读取必需域的限制或使用量，新的工作会等待，而不是仅凭主机数值获准（fail-closed，原因 `domain_metrics_unavailable`）；仅因测量失败不会停止正在运行的工作。`vivarium doctor` 和准入事件会报告哪个域约束了预算。如果某个预留量即使在没有其他任何内容运行的情况下也放不下——即大于 $`\min_{d\in D}(T_d-H_d)`$，其中 $`T_d`$ 是该域的总量——那么在你运行该智能体时就会被拒绝，而不会无限期等待。
 
 动态余量和估算膨胀默认关闭。这些可选系数尚未针对实际工作负载进行验证。余量设置适用于整个守护进程，并从全局配置中读取。
 
 当主机是约束域时，一台操作系统占用 4GB 的 16GB 机器在扣除余量后还剩 9.6GB 可供智能体使用。按每个智能体 2.5GB 计算，六个请求中有三个会立即启动，另外三个等待。
 
-每个智能体还会获得一个硬性内存上限（其估算值的 2×），因此失控的智能体会撞上自己的上限，而不会把整台机器一起拖垮。
+每个智能体还会获得一个硬性内存上限（默认为其估算值的 2×，`hard_limit_factor`）。因此失控的智能体会先撞上自己的 cgroup 上限。这限制的是智能体，并不保证主机不会发生 OOM。
 
 <a id="build-gate-heavy-commands-take-turns"></a>
 
@@ -231,7 +231,8 @@ Vivarium 只在自己的数据库记录、tmux 会话元数据以及 `/proc`（�
 
 | 命令 | 功能 |
 |---|---|
-| `vivarium run <agent> [--prio interactive\|background]` | 在当前仓库中启动智能体，或将其排队 |
+| `vivarium run <agent> [--prio interactive\|background] [--memory-reserve <大小>] [--memory-max <大小>] [--cpu-max <核数\|%>] [--mode terminal\|stdio\|pty]` | 在当前仓库中启动智能体，或将其排队 |
+| `vivarium exec --agent <agent> --worktree <path> -- <cmd>` | 在准入下以相同 PID 原地运行命令（无 tmux） |
 | `vivarium ls` | 列出智能体及其状态、优先级和原因 |
 | `vivarium top` | 实时视图：状态、内存、CPU、压力、停止原因 |
 | `vivarium attach <id>` | 打开智能体的终端 |
@@ -271,12 +272,19 @@ Vivarium 只在自己的数据库记录、tmux 会话元数据以及 `/proc`（�
 
 | 智能体 | 状态 |
 |---|---|
-| Codex | 已支持。状态来自其 `notify` 钩子，仅设置在工作树中；你的 Codex 配置永远不会被修改 |
-| OpenCode | 已支持。在你的配置中添加带 `cmd = "opencode"` 的 `[agents.opencode]` |
-| Claude Code, Gemini CLI | 以完整的资源控制运行；`vivarium init` 在你的 `PATH` 中找到 `claude` 或 `gemini` 时会添加它们。状态钩子正在计划中 |
-| 任何其他终端 CLI | 添加带 `cmd = "..."` 的 `[agents.<name>]` |
+| Codex | 已在真实 CLI 上验证 L2（0.172.0）：无头执行、结构化事件、会话 ID、恢复连续性、取消、退出码。在终端模式下，状态还来自仅设置在工作树中的 `notify` 钩子；你的 Codex 配置不会被修改 |
+| Claude Code | 已在真实 CLI 上验证 L2（2.1.339）：无头 stream-json 解析、会话 ID、恢复连续性、取消、退出码 |
+| Gemini CLI | 已验证终端模式空闲状态（进程树包含、限制、停止、重启）。无头模式被阻断：验证主机上未登录 |
+| OpenCode | 部分验证：终端空闲已验证。无头事件解析和会话 ID 位置已确认，但验证主机上没有连接的提供商（免费模型上限），因此真实回合尚未验证 |
+| Copilot | 已在真实 CLI 上验证 L2（横幅 1.0.124／会话 1.0.123）：无头执行、结构化事件、会话 ID、恢复连续性、取消、退出码 |
+| Qwen Code | 已验证终端模式空闲状态。无头模式被阻断：验证主机上未配置认证类型 |
+| Cursor | 已验证终端模式空闲状态。无头模式被阻断：验证主机上未登录 |
+| Aider | 已验证终端模式空闲状态。无头模式被阻断：验证主机上没有 API 密钥。Aider 上游没有结构化输出和会话 ID |
+| 任何其他终端 CLI | 添加带 `cmd = "..."` 的 `[agents.<name>]`（通用适配器：仅 L1 资源控制） |
 
-每个智能体都获得相同的准入、构建门禁、压力处理、快照和干净停止。Codex 还会通过其 `notify` 钩子报告状态。对于每个智能体，Vivarium 都会读取 tmux 窗格：被识别的批准提示会显示为 `WaitingInput`，一段时间没有活动会显示为 `Idle`。任何智能体自己的钩子都可以通过 `vivarium event` 报告状态。
+上表中的“已验证”指用 Vivarium 适配器的解析器检查了真实 CLI 自身的协议。Vivarium 目前还不会自行跟踪提供方的会话 ID 或恢复提供方的会话。
+
+每个智能体都获得相同的准入、构建门禁、压力处理、快照和干净停止。对于每个智能体，Vivarium 都会读取 tmux 窗格：被识别的批准提示会显示为 `WaitingInput`，一段时间没有活动会显示为 `Idle`。任何智能体自己的钩子都可以通过 `vivarium event` 报告状态。
 
 <a id="configuration"></a>
 
@@ -287,6 +295,8 @@ Vivarium 只在自己的数据库记录、tmux 会话元数据以及 `/proc`（�
 启动时，包括排队后或 `vivarium resume` 时，Vivarium 会将已保存的智能体命令和钩子与当前全局配置以及内置默认值进行检查。如果任一项不同，或者智能体定义已被移除，启动会以 `provider_changed` 失败。请恢复先前受信任的定义，或启动一个新智能体以使用更新后的命令或钩子。恢复时仍会继续使用该智能体已保存的资源设置。
 
 ```toml
+slice = "vivarium.slice"     # workload slice name (global config only)
+
 [admission]
 headroom = 0.15              # share of each memory domain kept free for you
 dynamic_headroom = false
@@ -373,7 +383,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --ignored   # real cgroups, gate and Docker; needs a systemd user session
 ```
 
-该工作区有四个 crate：`vivarium-core`（调度逻辑，无 I/O）、`vivarium-sys`（Linux 平台层）、`vivarium-daemon`（套接字 API、SQLite、调度循环）和 `vivarium-cli`（即 `vivarium` 二进制文件）。设计文档位于 [`docs/design`](docs/design/vivarium-resource-scheduler.md)（韩语）。
+该工作区有六个 crate：`vivarium-core`（调度逻辑，无 I/O）、`vivarium-sys`（Linux 平台层）、`vivarium-daemon`（套接字 API、SQLite、调度循环）、`vivarium-providers`（各 CLI 适配器）、`vivarium-mock-agent`（测试智能体）和 `vivarium-cli`（即 `vivarium` 二进制文件）。设计文档位于 [`docs/design`](docs/design/vivarium-resource-scheduler.md)（韩语）。
 
 ---
 
@@ -393,7 +403,7 @@ cargo test --workspace -- --ignored   # real cgroups, gate and Docker; needs a s
 
 ### v0.1 中的已知限制
 
-- **WSL `PATH` 垫片。** 在每次智能体启动时，守护进程会扫描其自身 `PATH` 上的每个目录，并为每个匹配的可执行文件写入一个垫片——在默认的 `* build` 和 `* test` 模式下，就是它找到的每个可执行文件。从交互式 WSL shell 启动的守护进程通常在其 `PATH` 中有 `/mnt/c` 下的 Windows 目录，检查那里的数千个文件会很慢。在一台 WSL2 主机上，这意味着 6,822 个垫片，每次智能体启动约需 21 s，而移除 `/mnt/` 目录后约为 1,370 个垫片和 0.6 s。请使用一个省略 `/mnt/` 但保留智能体所需的 Linux 目录的 `PATH` 启动守护进程（第 3 步展示了 systemd 服务的做法）。权衡是：Windows 可执行文件（例如 `dotnet.exe`）随后既不会被找到，也不会在智能体内部被构建门禁。限制扫描范围计划在 v0.2 中实现。
+- **WSL `PATH` 垫片。** 在每次智能体启动时，守护进程会扫描其自身 `PATH` 上的每个目录，并为每个匹配的可执行文件写入一个垫片——在默认的 `* build` 和 `* test` 模式下，就是它找到的每个可执行文件。从交互式 WSL shell 启动的守护进程通常在其 `PATH` 中有 `/mnt/c` 下的 Windows 目录，检查那里的数千个文件会很慢。在一台 WSL2 主机上，这意味着 6,822 个垫片，每次智能体启动约需 21 s，而移除 `/mnt/` 目录后约为 1,370 个垫片和 0.6 s。请使用一个省略 `/mnt/` 但保留智能体所需的 Linux 目录的 `PATH` 启动守护进程（第 3 步展示了 systemd 服务的做法）。权衡是：Windows 可执行文件（例如 `dotnet.exe`）随后既不会被找到，也不会在智能体内部被构建门禁。限制扫描范围尚未实现（计划缓存，D59/D90）。
 - **预留量在容量下降后依然存活。** 如果智能体排队后准入容量下降——例如因为 cgroup 限制被降低——该预留既不会被拒绝也不会失败：智能体保持 `Queued` 状态，保留其排队位置，并显示原因 `reservation_exceeds_capacity (Reservation of … MiB exceeds admission capacity of … MiB. Lower memory_reserve_mb, raise the cgroup memory limit, or reduce headroom.)`。只有当容量允许时，它才能再次被准入；如果你不想继续等待，请使用 `vivarium stop <id>` 停止它。
-- **Docker 守护进程靠套接字区分，而不是靠身份。** Vivarium 通过连接它时所使用的套接字或上下文来识别一个 Docker 守护进程。如果某个已跟踪容器启动时所使用的上下文或套接字后来连接到一个不同的守护进程，而该容器仍在运行（例如上下文被重新指向或套接字符号链接被替换），那个守护进程的容器列表就不会包含它。对于本主机上的守护进程，只要该容器的 cgroup 仍然有人占用，Vivarium 就会保留预留。对于其 cgroup 在此处不可见的容器（远程守护进程、Docker Desktop 的虚拟机），或使用自定义 cgroup 父级的容器，预留可能会被提前释放，而一个列出具有相同完整 ID 的容器的替代守护进程可能导致不再计入。反过来，在这样的切换之后，同一容器偶尔可能会被重复计入。按 ID 识别守护进程计划在 v0.2 中实现。
+- **Docker 守护进程靠套接字区分，而不是靠身份。** Vivarium 通过连接它时所使用的套接字或上下文来识别一个 Docker 守护进程。如果某个已跟踪容器启动时所使用的上下文或套接字后来连接到一个不同的守护进程，而该容器仍在运行（例如上下文被重新指向或套接字符号链接被替换），那个守护进程的容器列表就不会包含它。对于本主机上的守护进程，只要该容器的 cgroup 仍然有人占用，Vivarium 就会保留预留。对于其 cgroup 在此处不可见的容器（远程守护进程、Docker Desktop 的虚拟机），或使用自定义 cgroup 父级的容器，预留可能会被提前释放，而一个列出具有相同完整 ID 的容器的替代守护进程可能导致不再计入。反过来，在这样的切换之后，同一容器偶尔可能会被重复计入。按 ID 识别守护进程的功能尚未实现。
 - **停止正在启动的智能体。** 对处于 `Starting` 状态的智能体执行 `vivarium stop` 不会中断已经在运行的启动步骤——包括垫片安装，因为取消只在启动步骤之间检查。停止会在该步骤完成时生效。在我们的测量中，WSL 守护进程的 `PATH` 中有 Windows 目录时，这需要长达约 17 s，而使用精简的 `PATH` 时则远少于一秒；守护进程为每个停止请求提供最长 240 s，而默认情况下 CLI 会等待回复最长 270 s（`VIVARIUM_RPC_TIMEOUT_SECS` 可以调高这个值，`0` 表示禁用）。如果 CLI 停止等待，该停止请求仍会记录在守护进程中。

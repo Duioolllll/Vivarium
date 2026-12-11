@@ -38,11 +38,11 @@ vivarium top                           # who is running, how much they use, why 
 ## Why Vivarium
 
 - **No agent changes.** No MCP server, no prompt instructions, no wrapper scripts to remember. Vivarium launches the agent and controls its whole process tree.
-- **Admission and build scheduling.** New agents and heavy builds wait for memory instead of piling on. Interactive sessions are prioritised.
-- **Memory accounting.** Agents, their builds (including processes a build leaves behind) and Docker containers they start all go into the same memory budget, subject to the limitations below.
-- **Worktree checkpoints before eviction.** Before an agent is stopped for memory, its worktree is snapshotted. It goes back to the queue and resumes when there is room again.
+- **Room before noise.** New agents and heavy builds wait for admission instead of piling on; interactive sessions go first. Admission reduces host memory pressure; it does not guarantee the host can never run out of memory.
+- **One memory budget.** Agents, their builds (including processes a build leaves behind) and Docker containers they start are counted in the same admission budget. A reservation counts only its unused portion, so memory already in use is not counted twice; usage that cannot be measured counts as zero.
+- **Work is snapshotted before memory eviction.** Before an agent is stopped for memory, its worktree is saved as a commit snapshot (tracked files plus listed untracked files; the model's conversation is not restored). It goes back to the queue and resumes when there is room again.
 - **It only touches what it started.** A process is controlled only when three independent records agree it belongs to Vivarium. Everything else is left alone.
-- **Process-tree cleanup.** Delegated cgroups support cleanup of detached descendants; process-group fallback has weaker coverage.
+- **Clean stops in the delegated path.** Stopping an agent ends its whole cgroup tree, verified for the eight built-in CLIs at idle. Stopping `exec`/DaemonSpawn workloads is not yet supported in this release candidate. On the process-group fallback path, a process that changes groups can escape (see Known limits).
 
 ## Quick start
 
@@ -84,7 +84,7 @@ daemon socket           available
 
 If cgroup delegation is missing, Vivarium falls back to process groups and tells you so here. Values it cannot measure are shown as unavailable, never as 0.
 
-**Or let the setup wizard do it.** `vivarium init` opens a five-step terminal UI: it detects this machine and the agent CLIs on your `PATH` (Codex, OpenCode, Claude Code, Gemini CLI), proposes a resource policy (`conservative`, `balanced` or `performance`), lets you adjust each agent's settings, and shows the config before it writes anything. Add `--start-daemon` to install and start the systemd user service as well. For scripts, use `vivarium init --non-interactive --policy balanced --yes`; `--dry-run` prints the proposed config without saving it.
+**Or let the setup wizard do it.** `vivarium init` opens a five-step terminal UI: it detects this machine and the agent CLIs on your `PATH` (Codex, OpenCode, Claude Code, Gemini CLI, Copilot, Qwen Code, Cursor, Aider), proposes a resource policy (`conservative`, `balanced` or `performance`), lets you adjust each agent's settings, and shows the config before it writes anything. Add `--start-daemon` to install and start the systemd user service as well. For scripts, use `vivarium init --non-interactive --policy balanced --yes`; `--dry-run` prints the proposed config without saving it.
 
 **3. Start the daemon at login**
 
@@ -128,7 +128,7 @@ $$
 A-H-\sum_{i=1}^{n}\max(0,R_i-U_i)\geq R_{\mathrm{new}}
 $$
 
-$`A`$ and $`H`$ always come from the same domain. Vivarium evaluates every domain $`d \in D`$: the host and each of `vivarium.slice` and its ancestors that has a finite `memory.max` or `memory.high`. The tightest domain sets the effective budget:
+$`A`$ and $`H`$ always come from the same domain. Vivarium evaluates every domain $`d \in D`$: the host and each of the configured slice (`vivarium.slice` by default; settable only in the global config as `slice = "…"`) and its ancestors that has a finite `memory.max` or `memory.high`. The tightest domain sets the effective budget:
 
 $$
 B_{\mathrm{eff}}=\min_{d\in D}(A_d-H_d)
@@ -149,13 +149,13 @@ This is the first inequality with $`A`$ and $`H`$ taken from the binding domain.
 | $`U_i`$ | memory already in use by reservation $`i`$ | Zero for starting agents, `memory.current` for delegated agents and builds, and `docker stats` for containers. Missing usage counts as zero. |
 | $`R_{\mathrm{new}}`$ | reservation for a new agent or build | By default, p90 of past runs or 1.5GB without history. The optional estimate settings select a quantile, multiply it by `estimate_gamma`, and apply the floor `estimate_min_mb`. The configured fallback takes the quantile's place when history is empty. |
 
-Counting only the unused portion of each reservation avoids double-counting memory workloads already hold. Decisions happen one at a time and an admitted agent is reserved immediately, so a burst of requests cannot all slip through at once. Everything else waits in a queue, interactive before background. If cgroup files cannot be read, only the host domain is used. `vivarium doctor` and admission events report which domain bound the budget. A reservation that could not fit even with nothing else running, larger than $`\min_{d\in D}(T_d-H_d)`$ where $`T_d`$ is the domain's total, is rejected when you run the agent instead of waiting forever.
+Counting only the unused portion of each reservation avoids double-counting memory workloads already hold. Decisions happen one at a time and an admitted agent is reserved immediately, so a burst of requests cannot all slip through at once. Everything else waits in a queue, interactive before background. If a required domain's limit or usage cannot be read, new work waits instead of being admitted on host figures alone (fail-closed, reason `domain_metrics_unavailable`); running work is not stopped for measurement failure alone. `vivarium doctor` and admission events report which domain bound the budget. A reservation that could not fit even with nothing else running, larger than $`\min_{d\in D}(T_d-H_d)`$ where $`T_d`$ is the domain's total, is rejected when you run the agent instead of waiting forever.
 
 Dynamic headroom and estimate inflation are off by default. The optional coefficients have yet to be validated against workloads. Headroom settings apply daemon-wide and are read from the global configuration.
 
 When the host is the binding domain, a 16GB machine with 4GB used by the OS leaves 9.6GB for agents after headroom. At 2.5GB per agent, three of six requests start right away and three wait.
 
-Each agent also gets a hard memory cap (2× its estimate), so a runaway agent hits its own limit instead of taking the machine down with it.
+Each agent also gets a hard memory cap (2× its estimate by default, `hard_limit_factor`), so a runaway agent hits its own cgroup limit first. This bounds the agent; it is not a guarantee against host-level OOM.
 
 ### Build gate: heavy commands take turns
 
@@ -212,7 +212,8 @@ Vivarium acts on a process only when its own database record, the tmux session m
 
 | Command | What it does |
 |---|---|
-| `vivarium run <agent> [--prio interactive\|background]` | Start an agent in the current repo, or queue it |
+| `vivarium run <agent> [--prio interactive\|background] [--memory-reserve <size>] [--memory-max <size>] [--cpu-max <cores\|%>] [--mode terminal\|stdio\|pty]` | Start an agent in the current repo, or queue it |
+| `vivarium exec --agent <agent> --worktree <path> -- <cmd>` | Run a command in place under admission (same PID, no tmux) |
 | `vivarium ls` | List agents with state, priority and reason |
 | `vivarium top` | Live view: state, memory, CPU, pressure, why it stopped |
 | `vivarium attach <id>` | Open the agent's terminal |
@@ -248,12 +249,19 @@ A build that has exited but left processes running is shown next to its agent as
 
 | Agent | Status |
 |---|---|
-| Codex | Supported. State comes from its `notify` hook, set in the worktree only; your Codex config is never modified |
-| OpenCode | Supported. Add `[agents.opencode]` with `cmd = "opencode"` to your config |
-| Claude Code, Gemini CLI | Run with full resource control; `vivarium init` adds them when it finds `claude` or `gemini` on your `PATH`. State hooks are planned |
-| Any other terminal CLI | Add `[agents.<name>]` with `cmd = "..."` |
+| Codex | L2 verified on the real CLI (0.172.0): headless execution, structured events, session id, resume continuity, cancellation, exit codes. In terminal mode, state also comes from its `notify` hook, set in the worktree only; your Codex config is never modified |
+| Claude Code | L2 verified on the real CLI (2.1.339): headless stream-json parsing, session id, resume continuity, cancellation, exit codes |
+| Gemini CLI | Terminal mode verified at idle (tree contained, limits, stop, restart). Headless is blocked: not logged in on the verification host |
+| OpenCode | Partial: terminal idle verified; headless events parse and the session id is located, but no provider is connected on the verification host (free-model limit), so real turns are unverified |
+| Copilot | L2 verified on the real CLI (1.0.124 banner / 1.0.123 session): headless execution, structured events, session id, resume continuity, cancellation, exit codes |
+| Qwen Code | Terminal mode verified at idle. Headless blocked: no auth type configured on the verification host |
+| Cursor | Terminal mode verified at idle. Headless blocked: not logged in on the verification host |
+| Aider | Terminal mode verified at idle. Headless blocked: no API key on the verification host. Aider has no structured output or session id upstream |
+| Any other terminal CLI | Add `[agents.<name>]` with `cmd = "..."` (generic adapter: L1 resource control only) |
 
-Every agent gets the same admission, build gate, pressure handling, snapshots and clean stops. Codex also reports its state through its `notify` hook. For every agent, Vivarium reads the tmux pane: a recognised approval prompt shows as `WaitingInput`, and no activity for a while shows as `Idle`. Any agent's own hooks can report states with `vivarium event`.
+"Verified" above describes the real CLI's own protocol (checked against Vivarium's adapter parsers). Vivarium does not yet track provider session ids or resume provider sessions itself yet.
+
+Every agent gets the same admission, build gate, pressure handling, snapshots and clean stops. For every agent, Vivarium reads the tmux pane: a recognised approval prompt shows as `WaitingInput`, and no activity for a while shows as `Idle`. Any agent's own hooks can report states with `vivarium event`.
 
 ## Configuration
 
@@ -262,6 +270,8 @@ Global settings live in `~/.config/vivarium/vivarium.toml`. A repo can override 
 At launch, including after queueing or `vivarium resume`, Vivarium checks the saved agent command and hooks against the current global configuration and built-in defaults. If either differs or the agent definition was removed, the launch fails with `provider_changed`. Restore the previous trusted definition or start a new agent to use the updated command or hooks. Resuming continues to use the agent's saved resource settings.
 
 ```toml
+slice = "vivarium.slice"     # workload slice name (global config only)
+
 [admission]
 headroom = 0.15              # share of each memory domain kept free for you
 dynamic_headroom = false
@@ -342,7 +352,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --ignored   # real cgroups, gate and Docker; needs a systemd user session
 ```
 
-The workspace has four crates: `vivarium-core` (scheduling logic, no I/O), `vivarium-sys` (Linux platform layer), `vivarium-daemon` (socket API, SQLite, scheduler loop) and `vivarium-cli` (the `vivarium` binary). The design document is in [`docs/design`](design/vivarium-resource-scheduler.md) (Korean).
+The workspace has six crates: `vivarium-core` (scheduling logic, no I/O), `vivarium-sys` (Linux platform layer), `vivarium-daemon` (socket API, SQLite, scheduler loop), `vivarium-providers` (per-CLI adapters), `vivarium-mock-agent` (test agent) and `vivarium-cli` (the `vivarium` binary). The design document is in [`docs/design`](design/vivarium-resource-scheduler.md) (Korean).
 
 ---
 
@@ -358,7 +368,7 @@ The workspace has four crates: `vivarium-core` (scheduling logic, no I/O), `viva
 
 ### Known limits in v0.1
 
-- **WSL `PATH` shims.** At each agent launch the daemon scans every directory on its own `PATH` and writes a shim for each matching executable — with the default `* build` and `* test` patterns, every executable it finds. A daemon started from an interactive WSL shell usually has Windows directories under `/mnt/c` on its `PATH`, and checking thousands of files there is slow. On one WSL2 host this meant 6,822 shims and about 21 s per agent start, against about 1,370 shims and 0.6 s with the `/mnt/` directories removed. Start the daemon with a `PATH` that leaves out `/mnt/` but keeps the Linux directories your agents need (step 3 shows this for the systemd service). The trade-off: Windows executables such as `dotnet.exe` are then neither found nor build-gated inside agents. Limiting the scan is planned for v0.2.
+- **WSL `PATH` shims.** At each agent launch the daemon scans every directory on its own `PATH` and writes a shim for each matching executable — with the default `* build` and `* test` patterns, every executable it finds. A daemon started from an interactive WSL shell usually has Windows directories under `/mnt/c` on its `PATH`, and checking thousands of files there is slow. On one WSL2 host this meant 6,822 shims and about 21 s per agent start, against about 1,370 shims and 0.6 s with the `/mnt/` directories removed. Start the daemon with a `PATH` that leaves out `/mnt/` but keeps the Linux directories your agents need (step 3 shows this for the systemd service). The trade-off: Windows executables such as `dotnet.exe` are then neither found nor build-gated inside agents. Limiting the scan is not yet implemented (scan cache planned, D59/D90).
 - **Reservations outliving a capacity drop.** If admission capacity drops after an agent has queued — e.g. because a cgroup limit was lowered — the reservation is neither rejected nor failed: the agent stays `Queued`, keeps its place in line, and shows the reason `reservation_exceeds_capacity (Reservation of … MiB exceeds admission capacity of … MiB. Lower memory_reserve_mb, raise the cgroup memory limit, or reduce headroom.)`. It can be admitted again only when capacity allows; stop it with `vivarium stop <id>` if you do not want to keep waiting.
-- **Docker daemons are told apart by socket, not by identity.** Vivarium recognises a Docker daemon by the socket or context it reaches it through. If the context or socket a tracked container was started through later reaches a different daemon while the container still runs (for example a repointed context or socket symlink), that daemon's container list does not include it. For a daemon on this host, Vivarium keeps the reservation while the container's cgroup is still populated. For containers whose cgroups are not visible here (remote daemons, Docker Desktop's VM) or that use a custom cgroup parent, the reservation can be released early, and a replacement daemon that lists a container with the same full ID can stop the charge. In the other direction, the same container can occasionally be charged twice after such a switch. Identifying daemons by their ID is planned for v0.2.
+- **Docker daemons are told apart by socket, not by identity.** Vivarium recognises a Docker daemon by the socket or context it reaches it through. If the context or socket a tracked container was started through later reaches a different daemon while the container still runs (for example a repointed context or socket symlink), that daemon's container list does not include it. For a daemon on this host, Vivarium keeps the reservation while the container's cgroup is still populated. For containers whose cgroups are not visible here (remote daemons, Docker Desktop's VM) or that use a custom cgroup parent, the reservation can be released early, and a replacement daemon that lists a container with the same full ID can stop the charge. In the other direction, the same container can occasionally be charged twice after such a switch. Identifying daemons by their ID is not implemented yet.
 - **Stopping a starting agent.** `vivarium stop` on a `Starting` agent does not interrupt the launch step already running — shim installation included, because cancellation is checked only between launch steps. The stop takes effect when that step finishes. With Windows directories on a WSL daemon's `PATH` this took up to about 17 s in our measurements, against well under a second with a trimmed `PATH`; the daemon gives each stop request up to 240 s, and by default the CLI waits up to 270 s for the reply (`VIVARIUM_RPC_TIMEOUT_SECS` can raise this, `0` disables it). If the CLI stops waiting, the stop stays recorded in the daemon.

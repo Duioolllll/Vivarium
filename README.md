@@ -67,6 +67,7 @@ Scheduling increased total completion time because workloads waited in the queue
 |---|---|
 | `vivarium init` | Configure the daemon |
 | `vivarium run <agent>` | Start or queue an agent |
+| `vivarium exec --agent <agent> --worktree <path> -- <cmd>` | Run a command in place under admission (same PID) |
 | `vivarium attach <id>` | Open its terminal |
 | `vivarium top` / `vivarium ls` | Monitor agents |
 | `vivarium stop <id>` | Stop an agent |
@@ -77,6 +78,7 @@ Scheduling increased total completion time because workloads waited in the queue
 ## Limitations
 
 - Only agents launched through Vivarium are managed. It does not automatically take over existing sessions.
+- Vivarium does not track or resume provider (model) sessions yet. Some features in the v0.2 design documents are not implemented; see the [technical reference](docs/reference.md).
 - Checkpoints save tracked files and explicitly configured untracked files, not RAM or model conversation state.
 - Docker memory is accounted for, not controlled. Remote Docker, Docker Desktop and endpoint changes have accounting limitations.
 - Full cgroup enforcement requires delegation. WSL2 is the tested platform; long-running stress testing is still pending.

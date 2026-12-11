@@ -66,13 +66,37 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
 }
 
 fn optional_text(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(contents) => Ok(Some(contents)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    // O_NONBLOCK so opening a FIFO cannot block daemon start forever;
+    // the regular-file check below then rejects it promptly. Symlinks
+    // are followed (v0.1 read_to_string followed them; only the
+    // repository config refuses a final symlink, see optional_repo_text).
+    let file = match File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            Err(error).with_context(|| format!("failed to read config ({})", path.display()))
+            return Err(error)
+                .with_context(|| format!("failed to read config ({})", path.display()))
         }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to read config ({})", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
     }
+    let mut contents = String::new();
+    (&file)
+        .take(REPO_CONFIG_MAX_BYTES + 1)
+        .read_to_string(&mut contents)
+        .with_context(|| format!("failed to read config ({})", path.display()))?;
+    if contents.len() as u64 > REPO_CONFIG_MAX_BYTES {
+        bail!("{} exceeds the 1 MiB size limit", path.display());
+    }
+    Ok(Some(contents))
 }
 
 /// Matches `vivarium config`, which reads the repository file without following
@@ -113,6 +137,13 @@ fn optional_repo_text(path: &Path) -> Result<Option<String>> {
         bail!("{} exceeds the 1 MiB size limit", path.display());
     }
     Ok(Some(contents))
+}
+
+/// Slice unit name from the trusted global config only (D93).
+/// Repository config is never consulted here.
+pub fn configured_slice(global: &Path) -> Result<String> {
+    let text = optional_text(global)?;
+    Ok(Config::from_toml(text.as_deref(), None)?.slice)
 }
 
 pub(crate) fn load_config(global: &Path, repo: Option<&Path>) -> Result<Config> {
@@ -307,11 +338,14 @@ fn codex_notify(worktree: &Path, cli: &Path, agent: &AgentId) -> Result<String> 
 }
 
 pub(crate) fn executable(name: &OsStr) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|path| {
-            fs::metadata(path.join(name)).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
-        })
-    })
+    // Shared locate rule (providers probe). Difference from the previous
+    // join-search: a relative multi-component name is now checked
+    // directly instead of under each PATH dir. All current callers pass
+    // bare names ("tmux", "git"), where the semantics are identical.
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    vivarium_providers::locate_executable(Path::new(name), &dirs).is_some()
 }
 
 /// Resolve the configured executable before the per-agent PATH shims are added.
@@ -394,7 +428,7 @@ fn fingerprint(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
         return Some(hash);
     }
     // FNV-1a is stable across process restarts and requires no extra dependency.
-    let mut hash = 0xcbf29ce484222325_u64;
+    let mut hash = vivarium_core::history::FNV1A64_INIT;
     let mut buffer = [0; 8192];
     let mut reader = (&mut file).take(MAX_SIZE + 1);
     let mut len = 0;
@@ -404,9 +438,7 @@ fn fingerprint(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
             break;
         }
         len += count as u64;
-        for byte in &buffer[..count] {
-            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
-        }
+        hash = vivarium_core::history::fnv1a64_update(hash, &buffer[..count]);
     }
     if len != metadata.len() || key(&file.metadata().ok()?) != expected {
         return None;
@@ -469,6 +501,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn fifo_global_config_fails_promptly() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("vivarium.toml");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let started = Instant::now();
+        let error = configured_slice(&fifo).unwrap_err().to_string();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "FIFO global config must fail promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn symlinked_global_config_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.toml");
+        fs::write(&target, "slice = \"vvtest-linked.slice\"\n").unwrap();
+        let link = dir.path().join("vivarium.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(configured_slice(&link).unwrap(), "vvtest-linked.slice");
+    }
 
     #[test]
     fn fingerprint_rejects_a_replaced_executable() {

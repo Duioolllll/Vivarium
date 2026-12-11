@@ -4,11 +4,12 @@
 pub mod docker;
 mod engine;
 mod integration;
+mod providers;
 mod rpc;
 mod store;
 
 pub use engine::{AgentView, Backend, Daemon, Launch};
-pub use integration::{gate_wait_limit, matches_shim, Paths};
-pub use rpc::{Client, RpcError};
+pub use integration::{configured_slice, gate_wait_limit, matches_shim, Paths};
+pub use rpc::{Client, RpcError, CONNECTION_CAPACITY_MESSAGE};
 
 pub const GATE_TEMPFAIL: i32 = 75;

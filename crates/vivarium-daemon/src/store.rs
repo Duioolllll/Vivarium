@@ -1,205 +1,57 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde::{Deserialize, Serialize};
-use vivarium_core::config::{AgentConfig, ResourceSources};
-use vivarium_core::gate::{BuildCgroup, GateKey};
-use vivarium_core::history::{BinaryIdentity, BoundSample, SampleOutcome};
-use vivarium_core::{
-    AgentId, AgentState, Event, MemoryEvents, OwnershipRecord, PlatformError, Priority,
-};
-use vivarium_sys::worktree::{CheckpointRegistration, RestoreOutcome, RestorePlan, RestoreUpdate};
+#[cfg(test)]
+use vivarium_core::config::ResourceSources;
+#[cfg(test)]
+use vivarium_core::history::{BinaryIdentity, SampleOutcome};
+#[cfg(test)]
+use vivarium_core::runtime_model::{reservation_transition, ReservationEvent, ReservationState};
+use vivarium_core::{AgentId, Event, PlatformError};
+#[cfg(test)]
+use vivarium_core::{AgentState, OwnershipRecord, Priority};
+#[cfg(test)]
+use vivarium_providers::{RestartKind, ResumeUnsupported};
+use vivarium_sys::worktree::CheckpointRegistration;
+#[cfg(test)]
+use vivarium_sys::worktree::{RestorePlan, RestoreUpdate};
 
-use crate::docker::Reservation;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Agent {
-    pub id: AgentId,
-    pub provider: String,
-    #[serde(default)]
-    pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub resume_requests: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub restore_requests: BTreeMap<String, (u64, u64)>,
-    pub repo: PathBuf,
-    pub worktree: Option<PathBuf>,
-    #[serde(default)]
-    pub worktree_setup_required: bool,
-    pub ownership: Option<OwnershipRecord>,
-    pub state: AgentState,
-    pub priority: Priority,
-    pub estimate: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uncapped_estimate: Option<u64>,
-    pub memory_max: u64,
-    #[serde(default)]
-    pub cpu_weight: Option<u32>,
-    #[serde(default)]
-    pub cpu_max: Option<(u64, u64)>,
-    #[serde(default)]
-    pub resource_sources: ResourceSources,
-    #[serde(default)]
-    pub command: Option<AgentConfig>,
-    #[serde(default)]
-    pub launch: Option<AgentLaunch>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<SampleOutcome>,
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub throttle: Throttle,
-    // Set before stopping the workload so recovery can resume an interrupted stop.
-    #[serde(default)]
-    pub stop_intent: Option<StopIntent>,
-}
-
-impl Agent {
-    pub fn cpu_weight_under(&self, pressure: Option<u32>) -> Option<u32> {
-        match (self.cpu_weight, pressure) {
-            (Some(manual), Some(pressure)) => Some(manual.min(pressure)),
-            (manual, pressure) => manual.or(pressure),
-        }
-    }
-
-    pub fn cpu_max_under(&self, pressure: Option<(u64, u64)>) -> Option<(u64, u64)> {
-        match (self.cpu_max, pressure) {
-            (Some(manual), Some(pressure)) => {
-                let manual_rate = u128::from(manual.0) * u128::from(pressure.1);
-                let pressure_rate = u128::from(pressure.0) * u128::from(manual.1);
-                Some(if manual_rate <= pressure_rate {
-                    manual
-                } else {
-                    pressure
-                })
-            }
-            (manual, pressure) => manual.or(pressure),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct AgentLaunch {
-    pub seq: i64,
-    pub scoped: bool,
-    pub start_events: Option<MemoryEvents>,
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub(crate) struct FinishedSample {
-    pub outcome: SampleOutcome,
-    pub peak: Option<u64>,
-    pub cpu: Option<u64>,
-    pub limit: Option<u64>,
-    pub finished_at: i64,
-}
-
-impl FinishedSample {
-    pub fn sample_id(launch: i64) -> String {
-        format!("launch:{launch}")
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct Throttle {
-    pub memory_high: bool,
-    pub cpu_freeze: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct StopIntent {
-    pub state: AgentState,
-    pub reason: String,
-    pub checkpoint: Option<u64>,
-    #[serde(default)]
-    pub started: bool,
-}
-
-impl StopIntent {
-    pub fn uncheckpointed_eviction(&self) -> bool {
-        self.state == AgentState::Evicted && self.checkpoint.is_none()
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Sample {
-    pub peak_bytes: u64,
-    pub cpu_usec: u64,
-    #[serde(default)]
-    pub memory_source: UsageSource,
-    #[serde(default)]
-    pub cpu_source: UsageSource,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum UsageSource {
-    #[default]
-    Unknown,
-    Cgroup,
-    Wait4,
-}
-
-impl UsageSource {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Unknown => "unknown",
-            Self::Cgroup => "cgroup",
-            Self::Wait4 => "wait4",
-        }
-    }
-}
-
-impl From<String> for UsageSource {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "cgroup" => Self::Cgroup,
-            "wait4" => Self::Wait4,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Build {
-    pub cgroup: BuildCgroup,
-    pub agent: AgentId,
-    pub key: GateKey,
-    pub signature: String,
-    pub estimate: u64,
-    pub command: Option<crate::docker::ProcessIdentity>,
-    pub lingering: bool,
-    pub fallback_sample: Option<Sample>,
-    pub peak: Option<u64>,
-    pub cpu: Option<u64>,
-    #[serde(skip)]
-    pub current: Option<u64>,
-}
-
-impl Build {
-    pub fn id(&self) -> String {
-        self.cgroup.path.to_string_lossy().into_owned()
-    }
-
-    pub fn observe(&mut self, usage: &vivarium_core::gate::BuildUsage) {
-        self.current = usage.memory_current;
-        self.peak = self.peak.max(usage.memory_peak);
-        self.cpu = self.cpu.max(usage.cpu_usage_usec);
-    }
-}
-
+#[cfg(test)]
+use crate::providers::WorkFileStatus;
+#[cfg(test)]
+use vivarium_core::config::CapacityLostPolicy;
 const RESTORE_RECEIPTS: usize = 1024;
 
 pub(crate) struct Store(Connection);
 
-pub(crate) struct PendingRestore {
-    pub request_id: Option<String>,
-    pub target: u64,
-    pub plan: RestorePlan,
-}
+mod agents;
+mod builds;
+mod ownership;
+mod reservations;
+mod restarts;
+mod restores;
+mod samples;
+mod schema;
+
+#[cfg(test)]
+pub(crate) use agents::AgentLaunch;
+pub(crate) use agents::{Agent, StopIntent};
+pub(crate) use builds::Build;
+
+pub(crate) use samples::{FinishedSample, Sample, Throttle, UsageSource};
+
+pub(crate) use ownership::OwnershipFields;
+
+pub(crate) use reservations::{
+    hash_lease_token, NewReservation, ReservationError, ReservationRecord, MAX_IDEMPOTENCY_KEY_LEN,
+    MAX_LEASE_TOKEN_LEN, MIN_LEASE_TOKEN_LEN, RESERVATION_TTL_DEFAULT_S,
+};
+#[cfg(test)]
+pub(crate) use reservations::{
+    reservation_params_hash, sha256_hex, IDEMPOTENCY_RETENTION_S, RESERVATION_TTL_MAX_S,
+};
 
 pub(crate) struct CheckpointRow<'a> {
     store: &'a Store,
@@ -280,279 +132,6 @@ impl CheckpointRegistration for CheckpointRow<'_> {
 }
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)?;
-        db.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             CREATE TABLE IF NOT EXISTS agents (
-                 id TEXT PRIMARY KEY,
-                 record TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS events (
-                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                 json TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS history (
-                 seq INTEGER PRIMARY KEY,
-                 signature TEXT NOT NULL,
-                 peak_bytes INTEGER NOT NULL,
-                 cpu_usec INTEGER NOT NULL,
-                 memory_source TEXT NOT NULL DEFAULT 'unknown',
-                 cpu_source TEXT NOT NULL DEFAULT 'unknown',
-                 outcome TEXT NOT NULL DEFAULT 'unknown',
-                 launch_seq INTEGER,
-                 memory_limit TEXT,
-                 finished_at INTEGER,
-                 sample_id TEXT
-             );
-             CREATE INDEX IF NOT EXISTS history_signature ON history (signature, seq);
-             CREATE TABLE IF NOT EXISTS agent_launches (
-                 seq INTEGER PRIMARY KEY,
-                 signature TEXT NOT NULL,
-                 binary TEXT,
-                 manual_max TEXT
-             );
-             CREATE INDEX IF NOT EXISTS launches_command ON agent_launches (signature, binary, seq);
-             CREATE TABLE IF NOT EXISTS docker_reservations (
-                 id TEXT PRIMARY KEY,
-                 record TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS builds (
-                 id TEXT PRIMARY KEY,
-                 record TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS snapshots (
-                 agent TEXT NOT NULL,
-                 number INTEGER NOT NULL,
-                 ts TEXT NOT NULL,
-                 PRIMARY KEY (agent, number)
-             );",
-        )?;
-        // The two parent schemas added different history columns independently
-        // of user_version, so either can need this repair at any version.
-        for (column, definition) in [
-            ("memory_source", "TEXT NOT NULL DEFAULT 'unknown'"),
-            ("cpu_source", "TEXT NOT NULL DEFAULT 'unknown'"),
-            ("outcome", "TEXT NOT NULL DEFAULT 'unknown'"),
-            ("launch_seq", "INTEGER"),
-            ("memory_limit", "TEXT"),
-            ("finished_at", "INTEGER"),
-            ("sample_id", "TEXT"),
-        ] {
-            if !db.query_row(
-                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('history') WHERE name = ?1)",
-                [column],
-                |row| row.get::<_, bool>(0),
-            )? {
-                db.execute(
-                    &format!("ALTER TABLE history ADD COLUMN {column} {definition}"),
-                    [],
-                )?;
-            }
-        }
-        db.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS history_sample_id
-             ON history (sample_id) WHERE sample_id IS NOT NULL;",
-        )?;
-        // Version 1 adds oom_killed to the existing open TEXT domain and
-        // exposes the outcome in the agent JSON. Older records need no rewrite.
-        let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-        if version < 2 {
-            let tx = db.unchecked_transaction()?;
-            for (column, definition) in [
-                ("oid", "TEXT"),
-                ("status", "TEXT NOT NULL DEFAULT 'complete'"),
-            ] {
-                if !tx.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info('snapshots') WHERE name = ?1)",
-                    [column],
-                    |row| row.get::<_, bool>(0),
-                )? {
-                    tx.execute(
-                        &format!("ALTER TABLE snapshots ADD COLUMN {column} {definition}"),
-                        [],
-                    )?;
-                }
-            }
-            tx.pragma_update(None, "user_version", 2)?;
-            tx.commit()?;
-        }
-        if version < 3 {
-            let tx = db.unchecked_transaction()?;
-            tx.execute_batch(
-                "CREATE TABLE restore_operations (
-                     seq INTEGER PRIMARY KEY,
-                     agent TEXT NOT NULL,
-                     request_id TEXT,
-                     target INTEGER NOT NULL,
-                     saved INTEGER NOT NULL,
-                     before_tree TEXT NOT NULL,
-                     after_tree TEXT NOT NULL,
-                     complete INTEGER NOT NULL DEFAULT 0,
-                     UNIQUE (agent, request_id)
-                 );
-                 CREATE UNIQUE INDEX restore_pending ON restore_operations (agent) WHERE NOT complete;",
-            )?;
-            tx.pragma_update(None, "user_version", 3)?;
-            tx.commit()?;
-        }
-        if version < 4 {
-            let tx = db.unchecked_transaction()?;
-            tx.execute_batch(
-                "ALTER TABLE restore_operations ADD COLUMN completion_seq INTEGER;
-                 UPDATE restore_operations SET completion_seq = seq WHERE complete;",
-            )?;
-            tx.pragma_update(None, "user_version", 4)?;
-            tx.commit()?;
-        }
-        if version < 5 {
-            let tx = db.unchecked_transaction()?;
-            tx.execute_batch(
-                "ALTER TABLE restore_operations ADD COLUMN after_index TEXT;
-                 ALTER TABLE restore_operations ADD COLUMN preserved TEXT;
-                 CREATE TABLE restore_snapshots (
-                     agent TEXT NOT NULL,
-                     request_id TEXT NOT NULL,
-                     target INTEGER NOT NULL,
-                     saved INTEGER NOT NULL,
-                     PRIMARY KEY (agent, request_id)
-                 );",
-            )?;
-            tx.pragma_update(None, "user_version", 5)?;
-            tx.commit()?;
-        }
-        if version < 6 {
-            let tx = db.unchecked_transaction()?;
-            tx.execute_batch(
-                "CREATE TABLE pending_history (
-                     launch_seq INTEGER PRIMARY KEY,
-                     sample TEXT NOT NULL
-                 );",
-            )?;
-            tx.pragma_update(None, "user_version", 6)?;
-            tx.commit()?;
-        }
-        Ok(Self(db))
-    }
-
-    pub fn connect(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        Ok(Self(db))
-    }
-
-    pub fn agent(&self, id: &AgentId) -> Result<Agent> {
-        let record: String =
-            self.0
-                .query_row("SELECT record FROM agents WHERE id = ?1", [&id.0], |row| {
-                    row.get(0)
-                })?;
-        Ok(serde_json::from_str(&record)?)
-    }
-
-    // State and stop intent belong to the scheduler. Publish only launch
-    // evidence, so a concurrent stop intent survives either write order.
-    pub fn prepare_launch(&self, id: &AgentId, worktree: &Path) -> Result<()> {
-        Self::write_launch(&self.0, id, worktree, None, None)
-    }
-
-    pub fn register_launch(
-        &mut self,
-        record: &OwnershipRecord,
-        signature: &str,
-        binary: Option<&BinaryIdentity>,
-        manual_max: Option<u64>,
-        scoped: bool,
-        start_events: Option<MemoryEvents>,
-    ) -> Result<()> {
-        let tx = self.0.transaction()?;
-        tx.execute(
-            "INSERT INTO agent_launches (signature, binary, manual_max) VALUES (?1, ?2, ?3)",
-            params![
-                signature,
-                binary.map(serde_json::to_string).transpose()?,
-                manual_max.map(|n| n.to_string())
-            ],
-        )?;
-        let launch = AgentLaunch {
-            seq: tx.last_insert_rowid(),
-            scoped,
-            start_events,
-        };
-        Self::write_launch(
-            &tx,
-            &record.agent,
-            &record.worktree,
-            Some(record),
-            Some(launch),
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    fn write_launch(
-        db: &Connection,
-        id: &AgentId,
-        worktree: &Path,
-        record: Option<&OwnershipRecord>,
-        launch: Option<AgentLaunch>,
-    ) -> Result<()> {
-        let count = db.execute(
-            "UPDATE agents SET record = json_set(record, '$.worktree', json(?2),
-                 '$.ownership', json(?3), '$.reason', ?4, '$.launch', json(?5),
-                 '$.worktree_setup_required', json('true'))
-             WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
-            params![
-                id.0,
-                serde_json::to_string(worktree)?,
-                serde_json::to_string(&record)?,
-                if record.is_some() {
-                    "launch_prepared"
-                } else {
-                    "launching"
-                },
-                serde_json::to_string(&launch)?,
-            ],
-        )?;
-        anyhow::ensure!(count == 1, "agent is no longer starting");
-        Ok(())
-    }
-
-    pub fn cancel_launch(&self, id: &AgentId, intent: &StopIntent) -> Result<()> {
-        let count = self.0.execute(
-            "UPDATE agents SET record = json_set(record, '$.stop_intent', json(?2))
-             WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
-            params![id.0, serde_json::to_string(intent)?],
-        )?;
-        anyhow::ensure!(count == 1, "agent is no longer starting");
-        Ok(())
-    }
-
-    pub fn record_starting_resume(&self, id: &AgentId, request_id: &str) -> Result<()> {
-        let count = self.0.execute(
-            "UPDATE agents SET record = json_set(record, '$.resume_requests',
-                 json_insert(COALESCE(json_extract(record, '$.resume_requests'), '[]'), '$[#]', ?2))
-             WHERE id = ?1 AND json_extract(record, '$.state') = 'Starting'",
-            params![id.0, request_id],
-        )?;
-        anyhow::ensure!(count == 1, "agent is no longer starting");
-        Ok(())
-    }
-
-    // Only the worker about to terminate may cross this boundary. A concurrent
-    // user stop can replace the intent, in which case it needs no emergency marker.
-    pub fn begin_emergency_stop(&self, record: &OwnershipRecord) -> Result<()> {
-        self.0.execute(
-            "UPDATE agents SET record = json_set(record, '$.stop_intent.started', json('true'))
-             WHERE id = ?1 AND json_extract(record, '$.ownership') = json(?2)
-               AND json_extract(record, '$.stop_intent.state') = 'Evicted'
-               AND json_extract(record, '$.stop_intent.checkpoint') IS NULL",
-            params![record.agent.0, serde_json::to_string(record)?],
-        )?;
-        Ok(())
-    }
-
     pub fn event(&self, event: &Event) -> Result<i64> {
         self.0.execute(
             "INSERT INTO events (json) VALUES (?1)",
@@ -565,216 +144,6 @@ impl Store {
         self.0.execute(
             "UPDATE events SET json = json_set(json, '$.count', ?2) WHERE seq = ?1",
             params![seq, count],
-        )?;
-        Ok(())
-    }
-
-    pub fn agents(&self) -> Result<Vec<Agent>> {
-        let mut statement = self.0.prepare("SELECT record FROM agents ORDER BY rowid")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
-    }
-
-    pub fn docker_reservations(&self) -> Result<BTreeMap<String, Reservation>> {
-        let mut statement = self
-            .0
-            .prepare("SELECT id, record FROM docker_reservations")?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        rows.map(|row| {
-            let (id, record) = row?;
-            Ok((id, serde_json::from_str(&record)?))
-        })
-        .collect()
-    }
-
-    pub fn builds(&self) -> Result<BTreeMap<PathBuf, Build>> {
-        let mut statement = self.0.prepare("SELECT record FROM builds")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|row| {
-            let build: Build = serde_json::from_str(&row?)?;
-            Ok((build.cgroup.path.clone(), build))
-        })
-        .collect()
-    }
-
-    pub fn save_build(&mut self, build: &Build, event: Option<&Event>) -> Result<()> {
-        let tx = self.0.transaction()?;
-        tx.execute(
-            "INSERT INTO builds (id, record) VALUES (?1, ?2)
-             ON CONFLICT (id) DO UPDATE SET record = excluded.record",
-            params![build.id(), serde_json::to_string(build)?],
-        )?;
-        if let Some(event) = event {
-            Self::insert_event(&tx, event)?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn finish_build(&mut self, build: &Build, sample: Option<&Sample>) -> Result<()> {
-        let tx = self.0.transaction()?;
-        tx.execute("DELETE FROM builds WHERE id = ?1", [build.id()])?;
-        if let Some(sample) = sample {
-            Self::insert_sample(&tx, &build.signature, sample)?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn update_docker(
-        &mut self,
-        remove: &[String],
-        upsert: &BTreeMap<String, Reservation>,
-    ) -> Result<()> {
-        if remove.is_empty() && upsert.is_empty() {
-            return Ok(());
-        }
-        let tx = self.0.transaction()?;
-        for id in remove {
-            tx.execute("DELETE FROM docker_reservations WHERE id = ?1", [id])?;
-        }
-        for (id, record) in upsert {
-            tx.execute(
-                "INSERT INTO docker_reservations (id, record) VALUES (?1, ?2)
-                 ON CONFLICT (id) DO UPDATE SET record = excluded.record",
-                params![id, serde_json::to_string(record)?],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn save(&mut self, agent: &Agent, event: Option<&Event>) -> Result<()> {
-        self.save_with_history(agent, event, None).map(|_| ())
-    }
-
-    pub fn save_with_history(
-        &mut self,
-        agent: &Agent,
-        event: Option<&Event>,
-        history: Option<(i64, FinishedSample)>,
-    ) -> Result<Option<anyhow::Error>> {
-        self.save_agent(agent, event, history, None)
-    }
-
-    pub fn save_agent(
-        &mut self,
-        agent: &Agent,
-        event: Option<&Event>,
-        history: Option<(i64, FinishedSample)>,
-        restored: Option<u64>,
-    ) -> Result<Option<anyhow::Error>> {
-        let mut tx = self.0.transaction()?;
-        tx.execute(
-            "INSERT INTO agents (id, record) VALUES (?1, ?2)
-             ON CONFLICT (id) DO UPDATE SET record = excluded.record",
-            params![agent.id.0, serde_json::to_string(agent)?],
-        )?;
-        if let Some(event) = event {
-            Self::insert_event(&tx, event)?;
-        }
-        let mut history_error = None;
-        if let Some((launch, sample)) = history {
-            // Commit the sample with the terminal state if moving it to history fails.
-            tx.execute(
-                "INSERT INTO pending_history (launch_seq, sample) VALUES (?1, ?2)
-                 ON CONFLICT (launch_seq) DO NOTHING",
-                params![launch, serde_json::to_string(&sample)?],
-            )?;
-            let savepoint = tx.savepoint()?;
-            match Self::drain_finished_sample(&savepoint, launch) {
-                Ok(()) => savepoint.commit()?,
-                Err(err) => {
-                    savepoint.finish()?;
-                    history_error = Some(err);
-                }
-            }
-        }
-        if let Some(saved) = restored {
-            let changed = tx.execute(
-                "UPDATE restore_operations SET complete = 1,
-                     completion_seq = (SELECT COALESCE(MAX(completion_seq), 0) + 1 FROM restore_operations)
-                 WHERE agent = ?1 AND saved = ?2 AND NOT complete
-                   AND (after_index IS NULL OR preserved IS NOT NULL)",
-                params![agent.id.0, saved],
-            )?;
-            anyhow::ensure!(changed == 1, "restore journal entry is missing");
-            tx.execute(
-                "DELETE FROM restore_operations WHERE complete AND request_id IS NULL",
-                [],
-            )?;
-            tx.execute(
-                "DELETE FROM restore_operations WHERE seq IN (
-                    SELECT seq FROM restore_operations WHERE complete
-                    ORDER BY completion_seq DESC LIMIT -1 OFFSET ?1
-                 )",
-                [RESTORE_RECEIPTS],
-            )?;
-        }
-        tx.commit()?;
-        Ok(history_error)
-    }
-
-    pub fn pending_history(&self, limit: usize) -> Result<Vec<i64>> {
-        let mut statement = self
-            .0
-            .prepare("SELECT launch_seq FROM pending_history ORDER BY launch_seq LIMIT ?1")?;
-        let launches = statement.query_map([limit], |row| row.get(0))?;
-        Ok(launches.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn retry_finished_sample(&mut self, launch: i64) -> Result<()> {
-        // Take the write lock before reading so a concurrent replay can finish
-        // first without leaving this transaction with a stale read snapshot.
-        let tx = self
-            .0
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        Self::drain_finished_sample(&tx, launch)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    fn drain_finished_sample(db: &Connection, launch: i64) -> Result<()> {
-        let pending: Option<String> = db
-            .query_row(
-                "SELECT sample FROM pending_history WHERE launch_seq = ?1",
-                [launch],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(pending) = pending {
-            Self::insert_finished_sample(db, launch, &serde_json::from_str(&pending)?)?;
-            db.execute(
-                "DELETE FROM pending_history WHERE launch_seq = ?1",
-                [launch],
-            )?;
-        }
-        Ok(())
-    }
-
-    fn insert_finished_sample(
-        db: &Connection,
-        launch: i64,
-        sample: &FinishedSample,
-    ) -> rusqlite::Result<()> {
-        db.execute(
-            "INSERT INTO history (signature, peak_bytes, cpu_usec, memory_source, cpu_source,
-                outcome, launch_seq, memory_limit, finished_at, sample_id)
-             SELECT signature, ?2, ?3, ?4, ?5, ?6, seq, ?7, ?8, ?9 FROM agent_launches WHERE seq = ?1
-             ON CONFLICT (sample_id) WHERE sample_id IS NOT NULL DO NOTHING",
-            params![
-                launch,
-                sample.peak.unwrap_or(0),
-                sample.cpu.unwrap_or(0),
-                if sample.peak.is_some() { "cgroup" } else { "unknown" },
-                if sample.cpu.is_some() { "cgroup" } else { "unknown" },
-                sample.outcome.as_str(),
-                sample.limit.map(|n| n.to_string()),
-                sample.finished_at,
-                FinishedSample::sample_id(launch),
-            ],
         )?;
         Ok(())
     }
@@ -798,329 +167,6 @@ impl Store {
             Ok((sequence, serde_json::from_str(&json)?))
         })
         .collect()
-    }
-
-    pub fn sample(&self, signature: &str, sample: &Sample) -> Result<()> {
-        Self::insert_sample(&self.0, signature, sample)
-    }
-
-    pub fn sample_once(&self, signature: &str, sample: &Sample, sample_id: &str) -> Result<()> {
-        self.0.execute(
-            "INSERT OR IGNORE INTO history
-             (signature, peak_bytes, cpu_usec, memory_source, cpu_source, sample_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                signature,
-                sample.peak_bytes,
-                sample.cpu_usec,
-                sample.memory_source.as_str(),
-                sample.cpu_source.as_str(),
-                sample_id,
-            ],
-        )?;
-        Ok(())
-    }
-
-    fn insert_sample(db: &Connection, signature: &str, sample: &Sample) -> Result<()> {
-        db.execute(
-            "INSERT INTO history (signature, peak_bytes, cpu_usec, memory_source, cpu_source)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                signature,
-                sample.peak_bytes,
-                sample.cpu_usec,
-                sample.memory_source.as_str(),
-                sample.cpu_source.as_str()
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn samples(&self, signature: &str) -> Result<Vec<Sample>> {
-        let mut statement = self.0.prepare(
-            "SELECT peak_bytes, cpu_usec, memory_source, cpu_source FROM history
-             WHERE signature = ?1 ORDER BY seq DESC LIMIT 100",
-        )?;
-        let rows = statement.query_map([signature], |row| {
-            Ok(Sample {
-                peak_bytes: row.get(0)?,
-                cpu_usec: row.get(1)?,
-                memory_source: row.get::<_, String>(2)?.into(),
-                cpu_source: row.get::<_, String>(3)?.into(),
-            })
-        })?;
-        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
-    }
-
-    pub fn agent_peaks(&self, signature: &str, legacy: &str) -> Result<Vec<u64>> {
-        let mut statement = self.0.prepare(
-            "SELECT peak_bytes FROM history
-             WHERE signature IN (?1, ?2) AND outcome IN ('clean', 'unknown')
-               AND (launch_seq IS NULL OR memory_source != 'unknown')
-             ORDER BY seq DESC LIMIT 100",
-        )?;
-        let rows = statement.query_map([signature, legacy], |row| row.get(0))?;
-        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
-    }
-
-    pub fn bound_samples(
-        &self,
-        signature: &str,
-        binary: &BinaryIdentity,
-        ttl_runs: u64,
-    ) -> Result<Vec<BoundSample>> {
-        let mut statement = self.0.prepare(
-            "WITH recent AS (
-                 SELECT seq, manual_max, row_number() OVER (ORDER BY seq DESC) - 1 AS later
-                 FROM agent_launches WHERE signature = ?1 AND binary = ?2
-                 ORDER BY seq DESC LIMIT ?3
-             )
-             SELECT h.outcome, h.peak_bytes, h.memory_source, h.memory_limit,
-                    recent.manual_max, h.finished_at, recent.later
-             FROM history h JOIN recent ON h.launch_seq = recent.seq
-             WHERE h.signature = ?1 ORDER BY recent.seq",
-        )?;
-        let field = |row: &rusqlite::Row<'_>, index| -> rusqlite::Result<Option<u64>> {
-            Ok(row
-                .get::<_, Option<String>>(index)?
-                .and_then(|s| s.parse().ok()))
-        };
-        let rows = statement.query_map(
-            params![
-                signature,
-                serde_json::to_string(binary)?,
-                i64::try_from(ttl_runs).unwrap_or(i64::MAX)
-            ],
-            |row| {
-                Ok(BoundSample {
-                    outcome: SampleOutcome::from_str_or_unknown(&row.get::<_, String>(0)?),
-                    peak: if row.get::<_, String>(2)? == "unknown" {
-                        None
-                    } else {
-                        Some(row.get(1)?)
-                    },
-                    memory_limit: field(row, 3)?,
-                    manual_max: field(row, 4)?,
-                    finished_at: row.get(5)?,
-                    later_launches: row.get(6)?,
-                })
-            },
-        )?;
-        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
-    }
-
-    pub fn journal_restore(
-        &self,
-        agent: &AgentId,
-        request_id: Option<&str>,
-        target: u64,
-        update: RestoreUpdate<'_>,
-    ) -> Result<()> {
-        match update {
-            RestoreUpdate::Prepared(plan) => self.prepare_restore(agent, request_id, target, plan),
-            RestoreUpdate::CheckoutReady(result) => self.record_restore_checkout(agent, result),
-        }
-    }
-
-    pub fn record_restore_checkout(&self, agent: &AgentId, result: &RestoreOutcome) -> Result<()> {
-        // Git paths can contain arbitrary non-NUL bytes. Preserve them across a restart.
-        // Recovery can add staged paths to a previously recorded checkout.
-        let paths: Vec<_> = result
-            .preserved
-            .iter()
-            .map(|path| path.as_os_str().as_bytes())
-            .collect();
-        let changed = self.0.execute(
-            "UPDATE restore_operations SET preserved = ?3
-             WHERE agent = ?1 AND saved = ?2 AND NOT complete",
-            params![agent.0, result.saved, serde_json::to_string(&paths)?],
-        )?;
-        anyhow::ensure!(changed == 1, "restore checkout journal entry is missing");
-        Ok(())
-    }
-
-    pub fn prepare_restore(
-        &self,
-        agent: &AgentId,
-        request_id: Option<&str>,
-        target: u64,
-        plan: &RestorePlan,
-    ) -> Result<()> {
-        let tx = self.0.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO restore_operations
-                (agent, request_id, target, saved, before_tree, after_tree, after_index)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                agent.0,
-                request_id,
-                target,
-                plan.saved,
-                plan.before,
-                plan.after,
-                plan.after_index
-            ],
-        )?;
-        tx.execute(
-            "DELETE FROM restore_snapshots WHERE agent = ?1 AND request_id = ?2 AND saved = ?3",
-            params![agent.0, request_id, plan.saved],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn pending_restore(&self, agent: &AgentId) -> Result<Option<PendingRestore>> {
-        let row = self
-            .0
-            .query_row(
-                "SELECT request_id, target, saved, before_tree, after_tree, after_index, preserved
-                 FROM restore_operations WHERE agent = ?1 AND NOT complete",
-                [&agent.0],
-                |row| {
-                    Ok((
-                        PendingRestore {
-                            request_id: row.get(0)?,
-                            target: row.get(1)?,
-                            plan: RestorePlan {
-                                saved: row.get(2)?,
-                                before: row.get(3)?,
-                                after: row.get(4)?,
-                                after_index: row.get(5)?,
-                                checkout_ready: None,
-                            },
-                        },
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                },
-            )
-            .optional()?;
-        row.map(|(mut pending, paths)| {
-            pending.plan.checkout_ready =
-                paths.as_deref().map(Self::preserved_paths).transpose()?;
-            Ok(pending)
-        })
-        .transpose()
-    }
-
-    fn preserved_paths(paths: &str) -> Result<Vec<PathBuf>> {
-        let paths: Vec<Vec<u8>> = serde_json::from_str(paths)?;
-        Ok(paths
-            .into_iter()
-            .map(|path| OsString::from_vec(path).into())
-            .collect())
-    }
-
-    pub fn restore_result(
-        &self,
-        agent: &AgentId,
-        request_id: &str,
-    ) -> Result<Option<(u64, RestoreOutcome)>> {
-        let row = self
-            .0
-            .query_row(
-                "SELECT target, saved, preserved FROM restore_operations
-                 WHERE agent = ?1 AND request_id = ?2 AND complete",
-                params![agent.0, request_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?)),
-            )
-            .optional()?;
-        row.map(|(target, saved, paths)| {
-            let preserved = paths
-                .as_deref()
-                .map(Self::preserved_paths)
-                .transpose()?
-                .unwrap_or_default();
-            Ok((target, RestoreOutcome { saved, preserved }))
-        })
-        .transpose()
-    }
-
-    pub fn checkpoint_registration<'a>(&'a self, agent: &'a AgentId) -> CheckpointRow<'a> {
-        CheckpointRow {
-            store: self,
-            agent,
-            restore: None,
-        }
-    }
-
-    pub fn restore_registration<'a>(
-        &'a self,
-        agent: &'a AgentId,
-        request_id: Option<&'a str>,
-        target: u64,
-    ) -> CheckpointRow<'a> {
-        CheckpointRow {
-            store: self,
-            agent,
-            restore: request_id.map(|id| (id, target)),
-        }
-    }
-
-    pub fn reconcile_checkpoints(
-        &self,
-        agent: &AgentId,
-        refs: &BTreeMap<u64, String>,
-    ) -> Result<()> {
-        let tx = self.0.unchecked_transaction()?;
-        let mut orphans: BTreeSet<_> = refs.keys().copied().collect();
-        let rows = {
-            let mut stmt =
-                tx.prepare("SELECT number, oid, status FROM snapshots WHERE agent = ?1")?;
-            let rows = stmt.query_map([&agent.0], |row| {
-                Ok((
-                    row.get::<_, u64>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (number, oid, status) in rows {
-            orphans.remove(&number);
-            let matching_ref = refs
-                .get(&number)
-                .filter(|commit| oid.as_ref().map_or(true, |oid| oid == *commit));
-            let next = if matching_ref.is_some() {
-                "complete"
-            } else {
-                "failed"
-            };
-            if status != next || oid.is_none() && matching_ref.is_some() {
-                tx.execute(
-                    "UPDATE snapshots SET status = ?3, oid = COALESCE(oid, ?4)
-                     WHERE agent = ?1 AND number = ?2",
-                    params![agent.0, number, next, matching_ref],
-                )?;
-            }
-        }
-        tx.commit()?;
-        for number in orphans {
-            eprintln!(
-                "vivarium: leaving unregistered checkpoint ref refs/vivarium/{agent}/cp-{number}"
-            );
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn snapshot(&self, agent: &AgentId, number: u64, ts: &str) -> Result<()> {
-        self.0.execute(
-            "INSERT OR IGNORE INTO snapshots (agent, number, ts) VALUES (?1, ?2, ?3)",
-            params![agent.0, number, ts],
-        )?;
-        Ok(())
-    }
-
-    pub fn has_snapshot(&self, agent: &AgentId, number: u64) -> Result<bool> {
-        Ok(self
-            .0
-            .query_row(
-                "SELECT 1 FROM snapshots WHERE agent = ?1 AND number = ?2 AND status = 'complete'",
-                params![agent.0, number],
-                |row| row.get::<_, u8>(0),
-            )
-            .optional()?
-            .is_some())
     }
 }
 
@@ -1269,7 +315,19 @@ mod tests {
                     .0
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap();
-                assert_eq!(version_after, 6);
+                assert_eq!(version_after, 11);
+                for table in ["provider_session_ids", "agent_restarts"] {
+                    let exists: bool = store
+                        .0
+                        .query_row(
+                            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                             WHERE type = 'table' AND name = ?1)",
+                            [table],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(exists, "migration 10 table {table}");
+                }
                 let has_unique_partial_index: bool = store
                     .0
                     .query_row(
@@ -1333,6 +391,107 @@ mod tests {
                     assert_eq!(dedup.len(), 1);
                     assert_eq!(dedup[0].peak_bytes, 500);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn migration_10_applies_on_migration_8_and_9_shaped_databases() {
+        // Migration 9 is reserved for the paused A-6 work; migration 10
+        // must land cleanly on a current migration-8 DB and on a DB
+        // already stamped 9 with foreign tables present.
+        for version in [8_i64, 9_i64] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            {
+                let old = Connection::open(&path).unwrap();
+                old.execute_batch(
+                    "CREATE TABLE agents (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+                     CREATE TABLE agent_ownership (agent TEXT PRIMARY KEY);",
+                )
+                .unwrap();
+                if version == 9 {
+                    old.execute_batch("CREATE TABLE a6_reserved_marker (x TEXT);")
+                        .unwrap();
+                }
+                old.pragma_update(None, "user_version", version).unwrap();
+            }
+            let agent_id = AgentId("w4-agent".into());
+            for _ in 0..2 {
+                let mut store = Store::open(&path).unwrap();
+                let version_after = store
+                    .0
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap();
+                assert_eq!(version_after, 11, "from version {version}");
+
+                if store.session_id_for_launch(11).unwrap().is_none() {
+                    assert_eq!(store.latest_session_id(&agent_id).unwrap(), None);
+                }
+                store.record_session_id(11, &agent_id, "sess-1").unwrap();
+                store.record_session_id(12, &agent_id, "sess-1").unwrap();
+                assert_eq!(
+                    store.session_id_for_launch(11).unwrap().as_deref(),
+                    Some("sess-1")
+                );
+                assert_eq!(
+                    store.latest_session_id(&agent_id).unwrap().as_deref(),
+                    Some("sess-1")
+                );
+                store
+                    .record_restart(
+                        12,
+                        &agent_id,
+                        RestartKind::SessionResume,
+                        None,
+                        WorkFileStatus::PreservedByCheckpoint,
+                        Some("sess-1"),
+                    )
+                    .unwrap();
+                store
+                    .record_restart(
+                        13,
+                        &agent_id,
+                        RestartKind::ProcessRerun,
+                        Some(&ResumeUnsupported::NotSupported("generic".into())),
+                        WorkFileStatus::Unknown,
+                        None,
+                    )
+                    .unwrap();
+                let resumed = store.restart_for_launch(12).unwrap().unwrap();
+                assert_eq!(resumed.agent, agent_id);
+                assert_eq!(resumed.kind, RestartKind::SessionResume);
+                assert_eq!(resumed.diagnostic, None);
+                assert_eq!(
+                    resumed.work_file_status,
+                    WorkFileStatus::PreservedByCheckpoint
+                );
+                assert_eq!(resumed.resumed_session_id.as_deref(), Some("sess-1"));
+                let rerun = store.restart_for_launch(13).unwrap().unwrap();
+                assert_eq!(rerun.kind, RestartKind::ProcessRerun);
+                assert_eq!(
+                    rerun.diagnostic,
+                    Some(ResumeUnsupported::NotSupported("generic".into()))
+                );
+                assert_eq!(rerun.work_file_status, WorkFileStatus::Unknown);
+                assert_eq!(rerun.resumed_session_id, None);
+                assert!(store.restart_for_launch(99).unwrap().is_none());
+
+                // Pending-restart clearing is guarded on Starting.
+                let agent: Agent = serde_json::from_value(serde_json::json!({
+                    "id": agent_id, "provider": "codex", "repo": "/repo",
+                    "state": "Starting", "priority": "interactive",
+                    "estimate": 100, "memory_max": 100,
+                    "pending_restart": {"work_files": "preserved_by_checkpoint"}
+                }))
+                .unwrap();
+                store.save(&agent, None).unwrap();
+                store.clear_pending_restart(&agent_id).unwrap();
+                assert_eq!(store.agent(&agent_id).unwrap().pending_restart, None);
+                let mut running = store.agent(&agent_id).unwrap();
+                running.state = AgentState::Running;
+                store.save(&running, None).unwrap();
+                assert!(store.clear_pending_restart(&agent_id).is_err());
             }
         }
     }
@@ -1929,7 +1088,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            11
         );
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "id": "test", "provider": "test-agent", "repo": "/repo",
@@ -1995,5 +1154,924 @@ mod tests {
                 .unwrap(),
             99
         );
+    }
+
+    fn reservation_store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("db")).unwrap();
+        (directory, store)
+    }
+
+    fn new_reservation(id: &str, bytes: u64) -> NewReservation {
+        NewReservation {
+            id: Some(id.into()),
+            reserved_bytes: bytes,
+            ..NewReservation::default()
+        }
+    }
+
+    #[test]
+    fn migration7_preserves_v6_rows_and_reopen_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        // Build a v6-shaped database the way Store::open leaves one at
+        // version 6, minus the migration-7 tables, with v0.1 rows in it.
+        let mut store = Store::open(&path).unwrap();
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": "old-agent", "provider": "codex", "repo": "/repo",
+            "state": "Done", "priority": "interactive", "estimate": 100, "memory_max": 200
+        }))
+        .unwrap();
+        store.save(&agent, None).unwrap();
+        store
+            .sample_once(
+                "sig",
+                &Sample {
+                    peak_bytes: 600,
+                    cpu_usec: 95,
+                    memory_source: UsageSource::Cgroup,
+                    cpu_source: UsageSource::Cgroup,
+                },
+                "sample-1",
+            )
+            .unwrap();
+        store
+            .0
+            .execute_batch("DROP TABLE reservations; DROP TABLE idempotency_keys;")
+            .unwrap();
+        store.0.pragma_update(None, "user_version", 6).unwrap();
+        drop(store);
+
+        for _ in 0..2 {
+            let mut store = Store::open(&path).unwrap();
+            let version: u32 = store
+                .0
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 11);
+            // v0.1 rows are intact.
+            assert_eq!(
+                store.agent(&AgentId("old-agent".into())).unwrap().id.0,
+                "old-agent"
+            );
+            assert_eq!(store.samples("sig").unwrap().len(), 1);
+            // New tables exist and start empty.
+            assert!(store.reservations().unwrap().is_empty());
+            let idem: i64 = store
+                .0
+                .query_row("SELECT COUNT(*) FROM idempotency_keys", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(idem, 0);
+            // And the new tables are usable after migration.
+            let created = store
+                .create_reservation(new_reservation("after-migration", 10), 100)
+                .unwrap();
+            assert_eq!(created.state, ReservationState::Queued);
+            store.0.execute("DELETE FROM reservations", []).unwrap();
+        }
+    }
+
+    #[test]
+    fn migration8_backfills_terminal_fields_and_reopen_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        // Build a v7-shaped database: a v0.1 agent row carrying an
+        // ownership record, plus one agent with no ownership at all.
+        let mut store = Store::open(&path).unwrap();
+        let owned: Agent = serde_json::from_value(serde_json::json!({
+            "id": "owned-agent", "provider": "codex", "repo": "/repo",
+            "state": "Done", "priority": "interactive", "estimate": 100, "memory_max": 200,
+            "ownership": {
+                "agent": "owned-agent", "owner_token": "tok-1",
+                "tmux_socket": "/sock", "tmux_session": "$1",
+                "root_pid": 4242, "root_start_ticks": 98765,
+                "cgroup": "system.slice/agent-owned-agent.scope/workload/pane",
+                "worktree": "/wt"
+            },
+            "launch": {"seq": 17, "scoped": true, "start_events": null}
+        }))
+        .unwrap();
+        let plain: Agent = serde_json::from_value(serde_json::json!({
+            "id": "plain-agent", "provider": "codex", "repo": "/repo",
+            "state": "Done", "priority": "interactive", "estimate": 100, "memory_max": 200
+        }))
+        .unwrap();
+        store.save(&owned, None).unwrap();
+        store.save(&plain, None).unwrap();
+        store.0.execute("DROP TABLE agent_ownership", []).unwrap();
+        store.0.pragma_update(None, "user_version", 7).unwrap();
+        drop(store);
+
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            let version: u32 = store
+                .0
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 11);
+            let fields = store
+                .ownership_fields(&AgentId("owned-agent".into()))
+                .unwrap()
+                .expect("migrated ownership row");
+            assert_eq!(fields.generation, 17);
+            assert_eq!(fields.placement, "standalone");
+            assert_eq!(fields.launch, "terminal");
+            assert_eq!(fields.leg, "terminal");
+            // New identity fields are unknown for migrated rows.
+            assert_eq!(fields.owner_nonce, None);
+            assert_eq!(fields.boot_id, None);
+            assert_eq!(fields.cgroup_inode, None);
+            assert_eq!(fields.host_cgroup, None);
+            // Identity the v0.1 record already had is carried over.
+            assert_eq!(fields.root_pid, Some(4242));
+            assert_eq!(fields.root_start_ticks, Some(98765));
+            assert_eq!(
+                fields.cgroup.as_deref(),
+                Some("system.slice/agent-owned-agent.scope/workload/pane")
+            );
+            // No ownership record -> no v0.2 row.
+            assert!(store
+                .ownership_fields(&AgentId("plain-agent".into()))
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn ownership_fields_round_trip_through_register_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": "roundtrip", "provider": "test-agent", "repo": directory.path(),
+            "state": "Starting", "priority": "interactive", "estimate": 100, "memory_max": 100,
+            "worktree": directory.path()
+        }))
+        .unwrap();
+        store.save(&agent, None).unwrap();
+        let record = OwnershipRecord {
+            agent: AgentId("roundtrip".into()),
+            owner_token: "nonce-tok".into(),
+            tmux_socket: "/sock".into(),
+            tmux_session: "$3".into(),
+            root_pid: 777,
+            root_start_ticks: 31337,
+            cgroup: "system.slice/agent-roundtrip.scope/workload/pane".into(),
+            worktree: directory.path().to_path_buf(),
+        };
+        store
+            .register_launch(&record, "target", None, None, true, None)
+            .unwrap();
+        let seq = store.agent(&record.agent).unwrap().launch.unwrap().seq;
+        let fields = store.ownership_fields(&record.agent).unwrap().unwrap();
+        assert_eq!(fields.generation, seq);
+        assert_eq!(fields.placement, "standalone");
+        assert_eq!(fields.launch, "terminal");
+        assert_eq!(fields.leg, "terminal");
+        assert_eq!(fields.owner_nonce.as_deref(), Some("nonce-tok"));
+        assert_eq!(fields.boot_id, None);
+        assert_eq!(fields.cgroup_inode, None);
+
+        // The launcher fills in what it knows; unknowns never clear it.
+        store
+            .fill_ownership_identity(&record.agent, Some("boot-xyz"), Some(123456))
+            .unwrap();
+        store
+            .fill_ownership_identity(&record.agent, None, None)
+            .unwrap();
+        let fields = store.ownership_fields(&record.agent).unwrap().unwrap();
+        assert_eq!(fields.boot_id.as_deref(), Some("boot-xyz"));
+        assert_eq!(fields.cgroup_inode, Some(123456));
+        assert_eq!(fields.host_cgroup, None);
+    }
+
+    #[test]
+    fn in_place_ownership_round_trip_and_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("db")).unwrap();
+        let agent = AgentId("a1b2c3".into());
+        store
+            .record_in_place_ownership(
+                &agent,
+                3,
+                "nonce-hex",
+                "boot-1",
+                4242,
+                99,
+                "/user.slice/user-1000.slice/vivarium.slice/agent-a1b2c3.scope",
+                "codex",
+                "sig-a1b2c3",
+            )
+            .unwrap();
+        let fields = store.ownership_fields(&agent).unwrap().unwrap();
+        assert_eq!(fields.generation, 3);
+        assert_eq!(fields.placement, "standalone");
+        assert_eq!(fields.launch, "in_place_exec");
+        assert_eq!(fields.leg, "in_place");
+        assert_eq!(fields.owner_nonce.as_deref(), Some("nonce-hex"));
+        assert_eq!(fields.boot_id.as_deref(), Some("boot-1"));
+        assert_eq!(fields.cgroup_inode, None);
+        assert_eq!(fields.root_pid, Some(4242));
+        assert_eq!(fields.root_start_ticks, Some(99));
+        assert_eq!(
+            fields.cgroup.as_deref(),
+            Some("/user.slice/user-1000.slice/vivarium.slice/agent-a1b2c3.scope")
+        );
+        let listed = store.in_place_ownerships().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].agent, agent);
+        // Terminal rows never appear in the InPlace listing.
+        store
+            .fill_in_place_cgroup(
+                &agent,
+                "/user.slice/user-1000.slice/vivarium.slice/agent-a1b2c3.scope",
+                777,
+            )
+            .unwrap();
+        let fields = store.ownership_fields(&agent).unwrap().unwrap();
+        assert_eq!(fields.cgroup_inode, Some(777));
+    }
+
+    #[test]
+    fn supervised_ownership_and_spawn_exit_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("db")).unwrap();
+        let agent = AgentId("b2c3d4".into());
+        store
+            .record_supervised_ownership(
+                &agent,
+                5,
+                "nonce-sup",
+                "boot-9",
+                5150,
+                1234,
+                "/user.slice/user-1000.slice/vvtest-x.slice/agent-b2c3d4.scope",
+                Some(31337),
+                "codex",
+                "sig-b2c3d4",
+            )
+            .unwrap();
+        let fields = store.ownership_fields(&agent).unwrap().unwrap();
+        assert_eq!(fields.launch, "daemon_spawn");
+        assert_eq!(fields.leg, "supervised");
+        assert_eq!(fields.provider.as_deref(), Some("codex"));
+        assert_eq!(fields.signature.as_deref(), Some("sig-b2c3d4"));
+        assert_eq!(fields.root_pid, Some(5150));
+        assert_eq!(fields.root_start_ticks, Some(1234));
+        assert_eq!(fields.cgroup_inode, Some(31337));
+        let listed = store.supervised_ownerships().unwrap();
+        assert_eq!(listed, vec![fields]);
+        assert!(store.in_place_ownerships().unwrap().is_empty());
+
+        assert_eq!(store.spawn_exit("spawn-b2c3d4").unwrap(), None);
+        store
+            .record_spawn_exit("spawn-b2c3d4", Some(7), None, 7 << 8)
+            .unwrap();
+        // First delivery wins; a duplicate never rewrites history.
+        store
+            .record_spawn_exit("spawn-b2c3d4", Some(0), None, 0)
+            .unwrap();
+        assert_eq!(
+            store.spawn_exit("spawn-b2c3d4").unwrap(),
+            Some((Some(7), None, 7 << 8))
+        );
+    }
+
+    #[test]
+    fn lease_tokens_are_stored_hashed_and_legacy_rows_rehashed() {
+        // M-9: only the SHA-256 digest is stored; claim compares
+        // digests; legacy plaintext rows are rehashed on open.
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // FIPS 180-4 vectors beyond one block: empty input, the 448-bit
+        // two-block message, and a multi-block input with a length that
+        // is not a multiple of the block size.
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 1000]),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            let mut record = new_reservation("hashed", 100);
+            record.lease_token_hash = Some("plain-token-123".into());
+            let created = store.create_reservation(record, 1000).unwrap();
+            assert_eq!(
+                created.lease_token_hash.as_deref(),
+                Some(hash_lease_token("plain-token-123").as_str())
+            );
+            assert_ne!(created.lease_token_hash.as_deref(), Some("plain-token-123"));
+            let fitted = store
+                .fit_reservation("hashed", Some(created.generation), 1001)
+                .unwrap();
+            assert!(store
+                .claim_reservation("hashed", Some("wrong"), Some(fitted.generation), 1002)
+                .is_err());
+            store
+                .claim_reservation(
+                    "hashed",
+                    Some("plain-token-123"),
+                    Some(fitted.generation),
+                    1003,
+                )
+                .unwrap();
+        }
+        // Legacy plaintext row inserted directly (pre-M-9 shape) is
+        // rehashed on reopen and still claims with the plaintext.
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute(
+                "INSERT INTO reservations (id, generation, state, reserved_bytes, lease_token_hash, ttl_s, expires_at, idempotency_key, params_hash, created_at, updated_at, diagnostic)
+                 VALUES ('legacy', 1, 'reserved', 100, 'legacy-token', 60, NULL, NULL, 'h', 1000, 1000, NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let legacy = store.reservation("legacy").unwrap().unwrap();
+        assert_eq!(
+            legacy.lease_token_hash.as_deref(),
+            Some(hash_lease_token("legacy-token").as_str())
+        );
+        store
+            .claim_reservation(
+                "legacy",
+                Some("legacy-token"),
+                Some(legacy.generation),
+                2000,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn terminal_exec_data_pruned_only_past_retention() {
+        // E2-R1/B4: spawn_exits + terminal exec/spawn reservation and
+        // ownership rows are pruned only once terminal AND past the
+        // 24 h retention; fresh terminals and live rows survive.
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("db")).unwrap();
+        let now = 2_000_000_000i64;
+        let old = now - IDEMPOTENCY_RETENTION_S - 10;
+        let make_terminal =
+            |store: &mut Store, id: &str, agent: &str, updated: i64, spawn: bool| {
+                let mut record = new_reservation(id, 100);
+                record.reserved_bytes = 100;
+                store.create_reservation(record, updated).unwrap();
+                store
+                    .0
+                    .execute(
+                        "UPDATE reservations SET state = 'released', updated_at = ?2 WHERE id = ?1",
+                        params![id, updated],
+                    )
+                    .unwrap();
+                if spawn {
+                    store
+                        .record_supervised_ownership(
+                            &AgentId(agent.into()),
+                            1,
+                            "nonce",
+                            "boot",
+                            42,
+                            7,
+                            "/user.slice/x.scope",
+                            None,
+                            "codex",
+                            "sig",
+                        )
+                        .unwrap();
+                    store.record_spawn_exit(id, Some(3), None, 3 << 8).unwrap();
+                } else {
+                    store
+                        .record_in_place_ownership(
+                            &AgentId(agent.into()),
+                            1,
+                            "nonce",
+                            "boot",
+                            42,
+                            7,
+                            "/user.slice/x.scope",
+                            "codex",
+                            "sig",
+                        )
+                        .unwrap();
+                }
+            };
+        make_terminal(&mut store, "exec-old1", "old1", old, false);
+        make_terminal(&mut store, "spawn-old2", "old2", old, true);
+        make_terminal(&mut store, "exec-fresh", "fresh", now, false);
+        // Live (non-terminal) old reservation must survive.
+        let mut live = new_reservation("exec-live", 100);
+        live.reserved_bytes = 100;
+        store.create_reservation(live, old).unwrap();
+
+        let removed = store.prune_terminal_exec_data(now).unwrap();
+        assert_eq!(removed, 2, "old terminal exec+spawn reservations pruned");
+        assert!(store.reservation("exec-old1").unwrap().is_none());
+        assert!(store.reservation("spawn-old2").unwrap().is_none());
+        assert!(
+            store.spawn_exit("spawn-old2").unwrap().is_none(),
+            "spawn exit pruned with its reservation"
+        );
+        assert!(
+            store.reservation("exec-fresh").unwrap().is_some(),
+            "fresh terminal kept"
+        );
+        assert!(
+            store.reservation("exec-live").unwrap().is_some(),
+            "live kept"
+        );
+        assert!(store
+            .ownership_fields(&AgentId("old1".into()))
+            .unwrap()
+            .is_none());
+        assert!(store
+            .ownership_fields(&AgentId("fresh".into()))
+            .unwrap()
+            .is_some());
+        // Idempotent: a second prune removes nothing more.
+        assert_eq!(store.prune_terminal_exec_data(now).unwrap(), 0);
+    }
+
+    #[test]
+    fn reservation_params_hash_matches_known_fnv_vector() {
+        // DB-persisted values must not change when the loop moved
+        // to vivarium_core::history::fnv1a64 (FNV-1a 64 of "1000:60").
+        assert_eq!(reservation_params_hash(1000, 60), "025a62208d22597c");
+    }
+
+    #[test]
+    fn create_lands_queued_with_clamped_ttl_and_random_ids() {
+        let (_directory, mut store) = reservation_store();
+        let record = store
+            .create_reservation(new_reservation("r1", 100), 1000)
+            .unwrap();
+        assert_eq!(record.state, ReservationState::Queued);
+        assert_eq!(record.generation, 1);
+        assert_eq!(record.ttl_s, 60);
+        assert_eq!(record.expires_at, None);
+        assert_eq!(record.created_at, 1000);
+
+        let clamped = store
+            .create_reservation(
+                NewReservation {
+                    ttl_s: Some(99_999),
+                    ..new_reservation("r2", 100)
+                },
+                1000,
+            )
+            .unwrap();
+        assert_eq!(clamped.ttl_s, RESERVATION_TTL_MAX_S);
+
+        let random = store
+            .create_reservation(
+                NewReservation {
+                    reserved_bytes: 5,
+                    ..NewReservation::default()
+                },
+                1000,
+            )
+            .unwrap();
+        assert_eq!(random.id.len(), 32);
+        assert_ne!(random.id, "r1");
+        let reread = store.reservation(&random.id).unwrap().unwrap();
+        assert_eq!(reread, random);
+    }
+
+    #[test]
+    fn every_frozen_transition_is_persisted_or_refused_by_the_store() {
+        let (_directory, mut store) = reservation_store();
+        for from in ReservationState::ALL {
+            for event in ReservationEvent::ALL {
+                let id = format!("seed-{from:?}-{event:?}");
+                store
+                    .0
+                    .execute(
+                        "INSERT INTO reservations (id, generation, state, reserved_bytes,
+                             lease_token_hash, ttl_s, expires_at, idempotency_key, params_hash,
+                             created_at, updated_at, diagnostic)
+                         VALUES (?1, 5, ?2, 100, NULL, 60, NULL, NULL, NULL, 10, 10, NULL)",
+                        params![id, from.as_str()],
+                    )
+                    .unwrap();
+                let expected = reservation_transition(from, event);
+                let result = store.transition_reservation(&id, event, Some(5), 20, None);
+                let persisted = store.reservation(&id).unwrap().unwrap();
+                match expected {
+                    Ok(next) => {
+                        let record = result.unwrap();
+                        assert_eq!(record.state, next, "{from:?} --{event:?}");
+                        assert_eq!(persisted.state, next, "{from:?} --{event:?}");
+                        assert_eq!(persisted.generation, 6, "{from:?} --{event:?}");
+                        assert_eq!(persisted.updated_at, 20);
+                        if next == ReservationState::Reserved {
+                            assert_eq!(persisted.expires_at, Some(20 + 60));
+                        }
+                    }
+                    Err(_) => {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(ReservationError::InvalidTransition(error))
+                                    if error.from == from && error.event == event
+                            ),
+                            "{from:?} --{event:?}: {result:?}"
+                        );
+                        assert_eq!(persisted.state, from, "{from:?} --{event:?}");
+                        assert_eq!(persisted.generation, 5, "{from:?} --{event:?}");
+                    }
+                }
+                store
+                    .0
+                    .execute("DELETE FROM reservations WHERE id = ?1", [&id])
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn lifecycle_lease_claim_activate_and_duplicate_completion() {
+        let (_directory, mut store) = reservation_store();
+        let created = store
+            .create_reservation(
+                NewReservation {
+                    lease_token_hash: Some("lease-hash".into()),
+                    ..new_reservation("life", 500)
+                },
+                100,
+            )
+            .unwrap();
+        let reserved = store
+            .fit_reservation("life", Some(created.generation), 110)
+            .unwrap();
+        assert_eq!(reserved.state, ReservationState::Reserved);
+        assert_eq!(reserved.expires_at, Some(110 + 60));
+
+        // Wrong lease is refused and changes nothing.
+        let denied = store.claim_reservation("life", Some("wrong"), Some(reserved.generation), 120);
+        assert!(matches!(denied, Err(ReservationError::LeaseMismatch(_))));
+        assert_eq!(
+            store.reservation("life").unwrap().unwrap().state,
+            ReservationState::Reserved
+        );
+
+        let starting = store
+            .claim_reservation("life", Some("lease-hash"), Some(reserved.generation), 120)
+            .unwrap();
+        assert_eq!(starting.state, ReservationState::Starting);
+        // No second reservation row was created by the claim.
+        assert_eq!(store.reservations().unwrap().len(), 1);
+
+        let active = store
+            .activate_reservation("life", Some(starting.generation), 130)
+            .unwrap();
+        assert_eq!(active.state, ReservationState::Active);
+
+        let released = store
+            .release_reservation("life", Some(active.generation), 140)
+            .unwrap();
+        assert_eq!(released.state, ReservationState::Released);
+        assert_eq!(released.expires_at, None);
+        let generation = released.generation;
+
+        // Duplicate completion: second release is a no-op + diagnostic.
+        let again = store
+            .release_reservation("life", Some(generation), 150)
+            .unwrap();
+        assert_eq!(again.state, ReservationState::Released);
+        assert_eq!(again.generation, generation);
+        assert_eq!(again.diagnostic.as_deref(), Some("duplicate_release"));
+        let third = store.release_reservation("life", None, 160).unwrap();
+        assert_eq!(third.generation, generation);
+    }
+
+    #[test]
+    fn stale_generation_completions_are_discarded() {
+        let (_directory, mut store) = reservation_store();
+        let created = store
+            .create_reservation(new_reservation("stale", 10), 0)
+            .unwrap();
+        let reserved = store.fit_reservation("stale", Some(1), 1).unwrap();
+        for result in [
+            store.claim_reservation("stale", None, Some(created.generation), 2),
+            store.release_reservation("stale", Some(created.generation), 2),
+            store.cancel_reservation("stale", Some(99), 2),
+        ] {
+            assert!(
+                matches!(result, Err(ReservationError::StaleGeneration { .. })),
+                "{result:?}"
+            );
+        }
+        let persisted = store.reservation("stale").unwrap().unwrap();
+        assert_eq!(persisted.state, ReservationState::Reserved);
+        assert_eq!(persisted.generation, reserved.generation);
+    }
+
+    #[test]
+    fn ttl_expires_reserved_but_never_active() {
+        let (_directory, mut store) = reservation_store();
+        store
+            .create_reservation(new_reservation("ttl", 10), 0)
+            .unwrap();
+        let reserved = store.fit_reservation("ttl", None, 100).unwrap();
+        assert_eq!(reserved.expires_at, Some(160));
+        // Not yet expired.
+        assert!(store.expire_reservations(159).unwrap().is_empty());
+        assert!(matches!(
+            store.expire_reservation("ttl", None, 159),
+            Err(ReservationError::Invalid(_))
+        ));
+        let expired = store.expire_reservations(160).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].state, ReservationState::Expired);
+        assert_eq!(expired[0].expires_at, None);
+
+        // An Active reservation outlives its original expiry untouched.
+        store
+            .create_reservation(new_reservation("live", 10), 0)
+            .unwrap();
+        store.fit_reservation("live", None, 100).unwrap();
+        store.claim_reservation("live", None, None, 110).unwrap();
+        store.activate_reservation("live", None, 120).unwrap();
+        assert!(store.expire_reservations(10_000).unwrap().is_empty());
+        assert_eq!(
+            store.reservation("live").unwrap().unwrap().state,
+            ReservationState::Active
+        );
+        assert!(matches!(
+            store.expire_reservation("live", None, 10_000),
+            Err(ReservationError::InvalidTransition(_))
+        ));
+    }
+
+    #[test]
+    fn cancel_and_evict_paths_follow_the_machine() {
+        let (_directory, mut store) = reservation_store();
+        store
+            .create_reservation(new_reservation("c1", 10), 0)
+            .unwrap();
+        store.fit_reservation("c1", None, 1).unwrap();
+        let cancelled = store.cancel_reservation("c1", None, 2).unwrap();
+        assert_eq!(cancelled.state, ReservationState::Released);
+
+        store
+            .create_reservation(new_reservation("c2", 10), 0)
+            .unwrap();
+        store.fit_reservation("c2", None, 1).unwrap();
+        store.claim_reservation("c2", None, None, 2).unwrap();
+        store.activate_reservation("c2", None, 3).unwrap();
+        let evicted = store.evict_reservation("c2", None, 4).unwrap();
+        assert_eq!(evicted.state, ReservationState::Evicted);
+        // Evicted cannot be released directly; it requeues first.
+        assert!(store.release_reservation("c2", None, 5).is_err());
+        let queued = store.requeue_reservation("c2", None, 6).unwrap();
+        assert_eq!(queued.state, ReservationState::Queued);
+    }
+
+    #[test]
+    fn capacity_policy_wait_reject_and_restore() {
+        let (_directory, mut store) = reservation_store();
+        // Tightest budget is T_eff - H = 85 with nothing running.
+        let created = store
+            .create_reservation(new_reservation("cap", 90), 0)
+            .unwrap();
+        let unchanged = store
+            .apply_capacity_policy(&created, 200, CapacityLostPolicy::Wait, 1, "diag".into())
+            .unwrap();
+        assert!(unchanged.is_none());
+
+        let lost = store
+            .apply_capacity_policy(
+                &created,
+                85,
+                CapacityLostPolicy::Wait,
+                2,
+                "capacity_lost: tightest".into(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(lost.state, ReservationState::CapacityLost);
+        assert_eq!(lost.diagnostic.as_deref(), Some("capacity_lost: tightest"));
+        assert_eq!(lost.generation, created.generation + 1);
+
+        // Still lost under wait: no transition.
+        assert!(store
+            .apply_capacity_policy(&lost, 85, CapacityLostPolicy::Wait, 3, "diag".into())
+            .unwrap()
+            .is_none());
+
+        // Capacity returns: back to Queued, diagnostic cleared.
+        let restored = store
+            .apply_capacity_policy(&lost, 1000, CapacityLostPolicy::Wait, 4, "diag".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.state, ReservationState::Queued);
+        assert_eq!(restored.diagnostic, None);
+
+        // Reject: Queued -> CapacityLost -> Rejected.
+        let created = store
+            .create_reservation(new_reservation("cap2", 90), 0)
+            .unwrap();
+        let rejected = store
+            .apply_capacity_policy(
+                &created,
+                85,
+                CapacityLostPolicy::Reject,
+                5,
+                "too big".into(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected.state, ReservationState::Rejected);
+        assert_eq!(rejected.generation, created.generation + 2);
+        assert_eq!(rejected.expires_at, None);
+    }
+
+    #[test]
+    fn idempotency_replay_conflict_and_pruning() {
+        let (_directory, mut store) = reservation_store();
+        let first = store
+            .create_reservation(
+                NewReservation {
+                    idempotency_key: Some("key-1".into()),
+                    ..new_reservation("idem-base", 100)
+                },
+                1000,
+            )
+            .unwrap();
+        // Same key + same params replays the stored response (same id),
+        // even though the caller passed a different would-be id.
+        let replay = store
+            .create_reservation(
+                NewReservation {
+                    idempotency_key: Some("key-1".into()),
+                    ..new_reservation("idem-other", 100)
+                },
+                2000,
+            )
+            .unwrap();
+        assert_eq!(replay.id, first.id);
+        assert_eq!(store.reservations().unwrap().len(), 1);
+
+        // Same key + different params is an error and creates nothing.
+        let conflict = store.create_reservation(
+            NewReservation {
+                idempotency_key: Some("key-1".into()),
+                ..new_reservation("idem-conflict", 200)
+            },
+            3000,
+        );
+        assert!(matches!(
+            conflict,
+            Err(ReservationError::IdempotencyConflict(_))
+        ));
+        assert_eq!(store.reservations().unwrap().len(), 1);
+
+        // Standalone store/replay/conflict surface.
+        store.idempotency_store("key-2", "h1", "{}", 1000).unwrap();
+        store.idempotency_store("key-2", "h1", "{}", 1001).unwrap();
+        assert!(matches!(
+            store.idempotency_store("key-2", "h2", "{}", 1002),
+            Err(ReservationError::IdempotencyConflict(_))
+        ));
+        assert_eq!(
+            store.idempotency_replay("key-2").unwrap(),
+            Some(("h1".into(), "{}".into()))
+        );
+
+        // Pruning: only rows strictly older than 24 h are removed.
+        let cutoff = 1000 + IDEMPOTENCY_RETENTION_S;
+        assert_eq!(store.prune_idempotency_keys(cutoff).unwrap(), 0);
+        assert_eq!(store.prune_idempotency_keys(cutoff + 1).unwrap(), 2);
+        assert_eq!(store.idempotency_replay("key-1").unwrap(), None);
+
+        // Creation also prunes expired keys before inserting.
+        store.idempotency_store("stale", "h", "{}", 0).unwrap();
+        store
+            .create_reservation(
+                NewReservation {
+                    idempotency_key: Some("fresh".into()),
+                    ..new_reservation("after-prune", 1)
+                },
+                IDEMPOTENCY_RETENTION_S + 1,
+            )
+            .unwrap();
+        assert_eq!(store.idempotency_replay("stale").unwrap(), None);
+        assert!(store.idempotency_replay("fresh").unwrap().is_some());
+    }
+
+    #[test]
+    fn bad_rows_are_diagnostics_not_panics() {
+        let (_directory, mut store) = reservation_store();
+        store
+            .0
+            .execute(
+                "INSERT INTO reservations (id, generation, state, reserved_bytes, ttl_s,
+                     created_at, updated_at) VALUES ('bogus', 1, 'not_a_state', 10, 60, 0, 0)",
+                [],
+            )
+            .unwrap();
+        let error = store.reservation("bogus").unwrap_err().to_string();
+        assert!(error.contains("unknown reservation state"), "{error}");
+        store
+            .0
+            .execute(
+                "INSERT INTO reservations (id, generation, state, reserved_bytes, ttl_s,
+                     created_at, updated_at) VALUES ('neg', 1, 'queued', -5, 60, 0, 0)",
+                [],
+            )
+            .unwrap();
+        let error = store.reservation("neg").unwrap_err().to_string();
+        assert!(error.contains("negative reserved_bytes"), "{error}");
+        assert!(matches!(
+            store.fit_reservation("bogus", None, 0),
+            Err(ReservationError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn concurrent_fit_and_cancel_exactly_one_wins() {
+        use std::sync::Barrier;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        let mut seed = Store::open(&path).unwrap();
+        seed.create_reservation(new_reservation("race", 100), 0)
+            .unwrap();
+        drop(seed);
+
+        let barrier = Barrier::new(2);
+        let fit_path = path.clone();
+        let cancel_path = path.clone();
+        std::thread::scope(|scope| {
+            let fits = scope.spawn(|| {
+                let mut store = Store::open(&fit_path).unwrap();
+                barrier.wait();
+                store.fit_reservation("race", Some(1), 10)
+            });
+            let cancels = scope.spawn(|| {
+                let mut store = Store::open(&cancel_path).unwrap();
+                barrier.wait();
+                store.cancel_reservation("race", Some(1), 10)
+            });
+            let fit = fits.join().unwrap();
+            let cancel = cancels.join().unwrap();
+            let wins = usize::from(fit.is_ok()) + usize::from(cancel.is_ok());
+            assert_eq!(wins, 1, "fit={fit:?} cancel={cancel:?}");
+        });
+
+        let store = Store::open(&path).unwrap();
+        let persisted = store.reservation("race").unwrap().unwrap();
+        assert_eq!(persisted.generation, 2);
+        assert!(matches!(
+            persisted.state,
+            ReservationState::Reserved | ReservationState::Released
+        ));
+    }
+
+    #[test]
+    fn crash_mid_transaction_keeps_the_last_committed_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .create_reservation(new_reservation("crash", 100), 0)
+                .unwrap();
+            store.fit_reservation("crash", None, 10).unwrap();
+            // Simulate a crash after an uncommitted write: the transaction
+            // is dropped without commit and the store with it.
+            let tx = store.0.unchecked_transaction().unwrap();
+            tx.execute(
+                "UPDATE reservations SET state = 'released', generation = 99 WHERE id = 'crash'",
+                [],
+            )
+            .unwrap();
+            drop(tx);
+        }
+        let mut store = Store::open(&path).unwrap();
+        let persisted = store.reservation("crash").unwrap().unwrap();
+        assert_eq!(persisted.state, ReservationState::Reserved);
+        assert_eq!(persisted.generation, 2);
+        assert_eq!(persisted.expires_at, Some(70));
+
+        // A committed transition survives a clean reopen, no leaked R
+        // beyond the persisted reservation itself.
+        store.cancel_reservation("crash", None, 20).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let persisted = store.reservation("crash").unwrap().unwrap();
+        assert_eq!(persisted.state, ReservationState::Released);
+        assert_eq!(persisted.expires_at, None);
     }
 }

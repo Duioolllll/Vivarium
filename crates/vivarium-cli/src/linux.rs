@@ -7,14 +7,15 @@ use vivarium_core::config::{AdmissionConfig, Config};
 use vivarium_core::gate::{BuildCgroup, BuildUsage};
 use vivarium_core::{AgentId, Metric, OwnershipRecord, Platform, PlatformError};
 use vivarium_daemon::{Backend, Client, Launch, Paths};
+use vivarium_sys::worktree::{CheckpointRegistration, RestoreOutcome, RestoreUpdate};
 use vivarium_sys::{worktree, LinuxPlatform};
 
 pub struct Linux(LinuxPlatform);
 
 impl Linux {
-    pub fn new(runtime: &Path) -> Result<Self> {
+    pub fn new(runtime: &Path, slice: &str) -> Result<Self> {
         Ok(Self(
-            LinuxPlatform::new(runtime.join("p"))
+            LinuxPlatform::new_with_slice(runtime.join("p"), slice)
                 .context("cannot initialize the Linux platform")?,
         ))
     }
@@ -32,6 +33,63 @@ impl Backend for Linux {
         copy: &[String],
     ) -> Result<std::path::PathBuf> {
         Ok(worktree::create(repo, id, copy)?)
+    }
+
+    fn verify_worktree(
+        &self,
+        repo: &Path,
+        id: &AgentId,
+        path: &Path,
+        setup_required: bool,
+    ) -> Result<()> {
+        Ok(worktree::verify_persisted(repo, id, path, setup_required)?)
+    }
+
+    fn snapshot(
+        &self,
+        record: &OwnershipRecord,
+        copy: &[String],
+        registration: &dyn CheckpointRegistration,
+    ) -> Result<u64> {
+        Ok(worktree::snapshot_registered(
+            &record.worktree,
+            &record.agent,
+            copy,
+            registration,
+        )?)
+    }
+
+    fn restore(
+        &self,
+        worktree_path: &Path,
+        id: &AgentId,
+        cp: u64,
+        copy: &[String],
+        registration: &dyn CheckpointRegistration,
+        mut journal: impl FnMut(RestoreUpdate<'_>) -> Result<()>,
+    ) -> Result<RestoreOutcome> {
+        Ok(worktree::restore_registered(
+            worktree_path,
+            id,
+            cp,
+            copy,
+            registration,
+            |update| journal(update).map_err(|err| PlatformError::Other(err.to_string())),
+        )?)
+    }
+
+    fn exec_refusal(&self, pid: u32, program: &str) -> Option<&'static str> {
+        vivarium_sys::cgroup::standalone_refusal_code(pid, program)
+    }
+
+    fn exec_workload_ended(
+        &self,
+        root_pid: Option<u32>,
+        root_start_ticks: Option<u64>,
+        boot_id: Option<&str>,
+        cgroup: Option<&str>,
+    ) -> bool {
+        exec_ended_linux(root_pid, root_start_ticks, boot_id, cgroup)
     }
 
     fn launch(
@@ -104,6 +162,10 @@ impl Backend for Linux {
             .unwrap_or(Metric::Unavailable)
     }
 
+    fn kill_cgroup(&self, group: &str) -> Result<()> {
+        Ok(vivarium_sys::cgroup::kill_cgroup(group)?)
+    }
+
     fn capture_pane(&self, record: &OwnershipRecord) -> Result<String> {
         Ok(self.0.capture_pane(record, 24)?)
     }
@@ -122,6 +184,42 @@ impl Backend for Linux {
             .env("TERM", term);
         command
     }
+}
+
+/// Positive-evidence end check (F9/D7), Linux implementation:
+/// release only on genuinely empty/absent scope cgroup with the
+/// recorded pid gone/mismatched; unreadable populated evidence
+/// keeps holding. Lives here (cli boundary) so the daemon trait
+/// default can stay fail-closed without touching /proc itself.
+fn exec_ended_linux(
+    root_pid: Option<u32>,
+    root_start_ticks: Option<u64>,
+    boot_id: Option<&str>,
+    cgroup: Option<&str>,
+) -> bool {
+    use vivarium_sys::cgroup::PopulatedState;
+    let cgroup_ended = |group: Option<&str>| match group {
+        Some(group) => matches!(
+            vivarium_sys::cgroup::populated_state_of(group),
+            PopulatedState::Empty | PopulatedState::Absent
+        ),
+        None => true,
+    };
+    let Some(pid) = root_pid else {
+        return cgroup_ended(cgroup);
+    };
+    let boot_now = vivarium_sys::ownership::boot_id().unwrap_or_default();
+    if boot_id.is_some_and(|boot| boot != boot_now) {
+        return true;
+    }
+    let alive = vivarium_sys::procfs::evidence(pid)
+        .ok()
+        .flatten()
+        .is_some_and(|evidence| Some(evidence.process.start_ticks) == root_start_ticks);
+    if alive {
+        return false;
+    }
+    cgroup_ended(cgroup)
 }
 
 pub(crate) enum DoctorProbe {
@@ -153,22 +251,33 @@ struct DaemonDoctor {
 
 fn local_admission_config() -> Result<AdmissionConfig> {
     let path = crate::init::save::config_path()?;
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(contents) => Some(contents),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
-    };
+    // Metadata-checked read: a FIFO/symlink config must refuse
+    // fast instead of blocking in read_to_string (onboarding test).
+    let contents = crate::init::save::read_optional(&path)?;
     Ok(Config::from_toml(contents.as_deref(), None)?.admission)
+}
+
+/// Configured slice name from the trusted global config (D93); any
+/// unreadable/invalid config falls back to the default for doctor.
+fn local_slice_name() -> String {
+    let Ok(path) = crate::init::save::config_path() else {
+        return vivarium_core::config::DEFAULT_SLICE_NAME.to_owned();
+    };
+    let contents = crate::init::save::read_optional(&path).ok().flatten();
+    Config::from_toml(contents.as_deref(), None)
+        .map(|config| config.slice)
+        .unwrap_or_else(|_| vivarium_core::config::DEFAULT_SLICE_NAME.to_owned())
 }
 
 pub(crate) fn doctor_report(probe: DoctorProbe) -> DoctorReport {
     use vivarium_sys::{run_bounded, GIT_METADATA_TIMEOUT, TMUX_TIMEOUT};
 
     let standard = matches!(probe, DoctorProbe::Standard);
+    let slice = local_slice_name();
     let (caps, admission_memory) = if standard {
-        vivarium_sys::doctor::report()
+        vivarium_sys::doctor::report_with_slice(&slice)
     } else {
-        vivarium_sys::doctor::report_with_timeout(PROBE_TIMEOUT)
+        vivarium_sys::doctor::report_with_timeout_and_slice(PROBE_TIMEOUT, &slice)
     };
     let git_timeout = if standard {
         GIT_METADATA_TIMEOUT

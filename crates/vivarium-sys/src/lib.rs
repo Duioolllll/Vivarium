@@ -1,23 +1,32 @@
 //! Linux/WSL2 implementation of Vivarium's host operations.
 
+pub mod backend;
 pub mod cgroup;
 pub mod doctor;
 pub mod ownership;
 pub mod procfs;
+pub mod spawn;
+pub mod supervise;
 pub mod tmux;
 pub mod worktree;
 
-pub use platform::LinuxPlatform;
+pub use backend::adapter::CorePlatformAdapter;
+pub use platform::LinuxBackend;
 pub use tmux::pane_entrypoint;
+
+/// v0.1 surface name for the Linux backend behind the core adapter.
+pub type LinuxPlatform = CorePlatformAdapter<LinuxBackend>;
 
 mod platform;
 
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -54,6 +63,204 @@ pub(crate) fn unavailable(message: impl Display) -> PlatformError {
 pub(crate) fn uid() -> u32 {
     // SAFETY: geteuid reads only the effective user ID of the calling process.
     unsafe { libc::geteuid() }
+}
+
+/// Effective UID of the calling process.
+pub fn current_uid() -> u32 {
+    uid()
+}
+
+/// UID of the process on the other end of a Unix stream socket
+/// (`SO_PEERCRED`). `None` when the peer credential cannot be read.
+pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut peer = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: peer and length are initialized, writable, and sized
+    // for SO_PEERCRED on this socket descriptor.
+    unsafe {
+        (libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut length,
+        ) == 0)
+            .then_some(peer.uid)
+    }
+}
+
+/// Escape one argv element for `systemd-run`'s environment
+/// expansion (the single implementation shared by every launch
+/// path, ADDENDUM 2): every literal `$` byte doubles, because
+/// systemd collapses `$$` back to `$` when expanding.
+pub fn systemd_run_escape(argument: &std::ffi::OsStr) -> OsString {
+    let mut escaped = Vec::with_capacity(argument.len() * 2);
+    for byte in argument.as_bytes() {
+        escaped.push(*byte);
+        if *byte == b'$' {
+            escaped.push(b'$');
+        }
+    }
+    OsString::from_vec(escaped)
+}
+
+/// Escape `argument` for systemd-run, or pass it through unchanged
+/// when the host supports `--expand-environment=no` (D95).
+pub fn systemd_run_escape_arg(argument: &std::ffi::OsStr, no_expand: bool) -> OsString {
+    if no_expand {
+        argument.to_owned()
+    } else {
+        systemd_run_escape(argument)
+    }
+}
+
+fn parse_systemd_major(output: &str) -> Option<u32> {
+    let line = output.lines().next()?;
+    let version = line.split_whitespace().nth(1)?;
+    let digits: String = version
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn expand_supported(major: Option<u32>) -> bool {
+    // `--expand-environment` for systemd-run arrived in systemd 254;
+    // older (or undetectable) hosts keep the `$$` escaping path.
+    major.is_some_and(|major| major >= 254)
+}
+
+/// Whether this host's systemd-run accepts `--expand-environment=no`
+/// (detected once per process, bounded; failures fall back to the
+/// escaping path).
+pub fn systemd_run_no_expand_supported() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let mut cmd = Command::new("systemd-run");
+        cmd.arg("--version");
+        match run_bounded(&mut cmd, Duration::from_secs(5)) {
+            Ok(output) => expand_supported(parse_systemd_major(&String::from_utf8_lossy(
+                &output.stdout,
+            ))),
+            Err(_) => false,
+        }
+    })
+}
+
+/// Send one small payload plus file descriptors with SCM_RIGHTS.
+pub fn send_rights(
+    fd: std::os::fd::RawFd,
+    rights: &[std::os::fd::RawFd],
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
+        iov_len: payload.len(),
+    };
+    // SAFETY: CMSG_SPACE is a pure size computation over the count.
+    let control_len = unsafe { libc::CMSG_SPACE(std::mem::size_of_val(rights) as u32) } as usize;
+    let mut control = vec![0u8; control_len];
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &mut iov;
+    header.msg_iovlen = 1;
+    header.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
+    header.msg_controllen = control.len();
+    // SAFETY: header/iov/control describe caller-owned buffers and fds.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&header);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(rights) as u32) as usize;
+        let data = libc::CMSG_DATA(cmsg).cast::<std::os::fd::RawFd>();
+        for (index, right) in rights.iter().enumerate() {
+            *data.add(index) = *right;
+        }
+        if libc::sendmsg(fd, &header, 0) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Receive one payload plus any SCM_RIGHTS descriptors attached to it.
+/// Returns (bytes read, received owned descriptors).
+pub fn recv_rights(
+    fd: std::os::fd::RawFd,
+    buffer: &mut [u8],
+    max_fds: usize,
+) -> io::Result<(usize, Vec<std::os::fd::OwnedFd>)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut iov = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: buffer.len(),
+    };
+    // SAFETY: CMSG_SPACE is a pure size computation over the count.
+    let control_len =
+        unsafe { libc::CMSG_SPACE((max_fds * std::mem::size_of::<std::os::fd::RawFd>()) as u32) }
+            as usize;
+    let mut control = vec![0u8; control_len];
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &mut iov;
+    header.msg_iovlen = 1;
+    header.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
+    header.msg_controllen = control.len();
+    // SAFETY: header/iov/control describe caller-owned buffers; any
+    // received descriptors become OwnedFd and close on drop.
+    let received = unsafe { libc::recvmsg(fd, &mut header, 0) };
+    if received == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut fds = Vec::new();
+    // SAFETY: kernel-filled control buffer; walk CMSG headers only.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&header);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let count = ((*cmsg).cmsg_len - libc::CMSG_LEN(0) as usize)
+                    / std::mem::size_of::<std::os::fd::RawFd>();
+                let data = libc::CMSG_DATA(cmsg).cast::<std::os::fd::RawFd>();
+                for index in 0..count {
+                    fds.push(OwnedFd::from_raw_fd(*data.add(index)));
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&header, cmsg);
+        }
+    }
+    Ok((received as usize, fds))
+}
+
+/// Poll one descriptor for readability/hangup. Returns whether any
+/// event fired; an interrupted poll reports `false` (matching the
+/// daemon RPC loop's previous inline behaviour).
+pub fn wait_readable(fd: std::os::fd::RawFd, timeout_ms: i32) -> io::Result<bool> {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN | libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: pollfd points to one initialized descriptor, valid for this call.
+    if unsafe { libc::poll(&mut pollfd, 1, timeout_ms) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(pollfd.revents != 0)
+}
+
+/// Try to take an exclusive non-blocking `flock` on an open file.
+pub fn try_flock(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: flock operates on the open descriptor; closing it releases the lock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_id(id: &AgentId) -> Result<(), PlatformError> {
@@ -373,13 +580,31 @@ pub(crate) fn private_dir(path: &Path, create: bool) -> Result<PathBuf, Platform
     fs::canonicalize(path).map_err(|e| io_error(path, e))
 }
 
-pub(crate) fn random_hex() -> Result<String, PlatformError> {
+fn random_bytes_vec(bytes: usize) -> Result<Vec<u8>, PlatformError> {
     let path = Path::new("/dev/urandom");
-    let mut random = [0u8; 16];
+    let mut random = vec![0u8; bytes];
     File::open(path)
         .and_then(|mut file| file.read_exact(&mut random))
         .map_err(|e| io_error(path, e))?;
-    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(random)
+}
+
+/// Shared random bytes for daemon/cli callers (single entropy source;
+/// keeps each caller's byte length, error mapping stays call-site).
+pub fn random_bytes(bytes: usize) -> Result<Vec<u8>, PlatformError> {
+    random_bytes_vec(bytes)
+}
+
+/// Shared random lowercase hex for daemon/cli callers.
+pub fn random_hex_bytes(bytes: usize) -> Result<String, PlatformError> {
+    Ok(random_bytes_vec(bytes)?
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+pub(crate) fn random_hex() -> Result<String, PlatformError> {
+    random_hex_bytes(16)
 }
 
 pub(crate) fn lock(path: &Path) -> Result<File, PlatformError> {
@@ -412,9 +637,13 @@ fn acquire_lock(path: &Path, timeout: Option<Duration>) -> Result<File, Platform
             return Ok(file);
         }
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted
-            && !(timeout.is_some() && error.kind() == io::ErrorKind::WouldBlock)
-        {
+        if error.kind() == io::ErrorKind::Interrupted {
+            // A signal interrupting flock(2) says nothing about lock
+            // availability; retry is the idiomatic handling. The
+            // deadline below is still enforced on the WouldBlock path.
+            continue;
+        }
+        if !(timeout.is_some() && error.kind() == io::ErrorKind::WouldBlock) {
             return Err(io_error(path, error));
         }
         if let Some(timeout) = timeout {
@@ -601,7 +830,36 @@ mod command_tests {
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(guard);
-        lock_with_timeout(&path, Duration::ZERO).unwrap();
+        // Bounded wait for release, not a zero-timeout try: a sibling
+        // test thread spawning a process (fork+exec) briefly holds a
+        // duplicate of every open fd, including this lock's open file
+        // description, so the flock can outlive drop(guard) until that
+        // child execs or exits. Zero timeout flakes on that window
+        // under load (3/100 parallel command_tests runs reproduced
+        // "timed out after 0ns" here); 1s absorbs the fork/exec gap
+        // while still failing if the lock were never released.
+        lock_with_timeout(&path, Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn random_hex_pins_length_and_alphabet() {
+        // Pins the shared format callers rely on (e.g. the CLI
+        // idempotency key): random_hex() is random_hex_bytes(16),
+        // i.e. 32 lowercase hex chars.
+        for bytes in [0usize, 1, 16, 32] {
+            let hex = random_hex_bytes(bytes).unwrap();
+            assert_eq!(hex.len(), bytes * 2);
+            assert!(
+                hex.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{hex}"
+            );
+        }
+        let hex = random_hex().unwrap();
+        assert_eq!(hex.len(), 32);
+        assert!(hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     }
 
     #[test]
@@ -623,5 +881,38 @@ mod command_tests {
         let output =
             checked_input(&mut Command::new("cat"), Duration::from_secs(2), &input).unwrap();
         assert_eq!(output.stdout, input);
+    }
+
+    #[test]
+    fn systemd_major_version_parsing() {
+        assert_eq!(
+            parse_systemd_major("systemd 259 (259.9-0ubuntu0.1)\n"),
+            Some(259)
+        );
+        assert_eq!(parse_systemd_major("systemd 254 (254.1)"), Some(254));
+        assert_eq!(parse_systemd_major("systemd 253 (253.5)"), Some(253));
+        assert_eq!(parse_systemd_major(""), None);
+        assert_eq!(parse_systemd_major("garbage"), None);
+        assert_eq!(parse_systemd_major("systemd abc"), None);
+    }
+
+    #[test]
+    fn systemd_expand_support_threshold() {
+        assert!(expand_supported(Some(259)));
+        assert!(expand_supported(Some(254)));
+        assert!(!expand_supported(Some(253)));
+        assert!(!expand_supported(None));
+    }
+
+    #[test]
+    fn systemd_run_escape_doubles_dollars_and_keeps_non_utf8_bytes() {
+        let argument = OsString::from_vec(vec![b'a', b'$', 0xff, b'$', b'$', b'b']);
+        let escaped = systemd_run_escape(&argument);
+        assert_eq!(
+            escaped.as_bytes(),
+            &[b'a', b'$', b'$', 0xff, b'$', b'$', b'$', b'$', b'b']
+        );
+        assert_eq!(systemd_run_escape_arg(&argument, true), argument);
+        assert_eq!(systemd_run_escape_arg(&argument, false), escaped);
     }
 }

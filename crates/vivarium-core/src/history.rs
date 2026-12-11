@@ -270,6 +270,26 @@ pub fn quantile(samples: &[u64], p: f64) -> Option<u64> {
     Some(*sample)
 }
 
+/// FNV-1a 64-bit offset basis: the hash of empty input.
+pub const FNV1A64_INIT: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// One FNV-1a 64-bit step sequence over `data` starting from hash `h`.
+/// The single implementation behind every consumer (binary fingerprint,
+/// mock-agent checksums); persisted hash values depend on these constants
+/// staying exactly the FNV-1a basis/prime.
+pub fn fnv1a64_update(mut h: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// FNV-1a 64-bit hash of `data` (see [`fnv1a64_update`]).
+pub fn fnv1a64(data: &[u8]) -> u64 {
+    fnv1a64_update(FNV1A64_INIT, data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +525,16 @@ mod tests {
             signature("/repo", &["tool", "a b"]),
             signature("/repo", &["tool", "a", "b"])
         );
+    }
+
+    #[test]
+    fn fnv1a64_known_vectors() {
+        // Standard FNV-1a 64 vectors; these also pin the exact values the
+        // persisted DB hashes (params/fingerprint) were computed with.
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(fnv1a64_update(fnv1a64(b"foo"), b"bar"), fnv1a64(b"foobar"));
+        assert_eq!(fnv1a64_update(FNV1A64_INIT, b"a"), fnv1a64(b"a"));
     }
 }

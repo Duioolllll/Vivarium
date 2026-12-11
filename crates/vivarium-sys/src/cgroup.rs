@@ -17,7 +17,9 @@ use crate::procfs::{self, keyed_u64, metric};
 use crate::{io_error, other, unavailable};
 
 pub const MOUNT: &str = "/sys/fs/cgroup";
-pub(crate) const VIVARIUM_SLICE: &str = "vivarium.slice";
+/// Default slice name (D93); the daemon threads the configured value
+/// everywhere instead of reading this constant at call sites.
+pub const VIVARIUM_SLICE: &str = "vivarium.slice";
 pub(crate) const MANAGER: &str = "manager";
 pub(crate) const WORKLOAD: &str = "workload";
 pub(crate) const AGENT: &str = "agent";
@@ -39,7 +41,7 @@ pub fn unified() -> bool {
     })
 }
 
-pub(crate) fn absolute(group: &str) -> Option<PathBuf> {
+pub fn absolute(group: &str) -> Option<PathBuf> {
     let path = Path::new(group);
     if !path.is_absolute()
         || !path
@@ -50,6 +52,102 @@ pub(crate) fn absolute(group: &str) -> Option<PathBuf> {
         return None;
     }
     Some(Path::new(MOUNT).join(path.strip_prefix("/").ok()?))
+}
+
+/// Cgroup path of `slice` relative to the user manager, following
+/// systemd slice nesting: `a-b-c.slice` lives at
+/// `a.slice/a-b.slice/a-b-c.slice` under the manager. This is the
+/// single mapping every slice join must use; a flat `join(slice)`
+/// silently misses dashed slices. `None` for names
+/// [`vivarium_core::config::valid_slice_name`] refuses.
+pub fn slice_rel_path(slice: &str) -> Option<PathBuf> {
+    if !vivarium_core::config::valid_slice_name(slice) {
+        return None;
+    }
+    let stem = slice.strip_suffix(".slice")?;
+    let mut path = PathBuf::new();
+    let mut prefix = String::new();
+    for part in stem.split('-') {
+        if part.is_empty() {
+            return None;
+        }
+        if !prefix.is_empty() {
+            prefix.push('-');
+        }
+        prefix.push_str(part);
+        path.push(format!("{prefix}.slice"));
+    }
+    Some(path)
+}
+
+/// `manager` group joined with the nested slice path (see
+/// [`slice_rel_path`]); the one way to locate a slice cgroup.
+pub fn slice_under(manager: &Path, slice: &str) -> Option<PathBuf> {
+    Some(manager.join(slice_rel_path(slice)?))
+}
+
+/// The systemd user-manager cgroup group of this process, truncated
+/// from `/proc/self/cgroup` at the `user@{uid}.service` component
+/// (the same manager group `doctor::detect_with_group` reports).
+pub fn user_manager_group() -> Option<String> {
+    let text = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let line = text.lines().find(|line| line.starts_with("0::"))?;
+    truncate_user_manager_group(&line[3..])
+}
+
+/// Truncate a cgroup path after its `user@<uid>.service` component.
+/// Matches any numeric uid (not the caller's euid): inside a user
+/// namespace the daemon's euid maps to 0 while its cgroup still
+/// lives under the host `user@<host-uid>.service` (D2/s8 wedge).
+fn truncate_user_manager_group(path: &str) -> Option<String> {
+    let mut group = String::new();
+    for component in path.split('/').filter(|part| !part.is_empty()) {
+        group.push('/');
+        group.push_str(component);
+        let is_manager = component
+            .strip_prefix("user@")
+            .and_then(|rest| rest.strip_suffix(".service"))
+            .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()));
+        if is_manager {
+            return Some(group);
+        }
+    }
+    None
+}
+
+/// Build the exec/spawn scope cgroup path for `unit` under `slice`:
+/// user-manager group (from this process's cgroup) + nested slice
+/// path + unit. `None` when the manager group is unavailable or a
+/// name is invalid, so callers never record a guessed path.
+pub fn agent_scope_path(slice: &str, unit: &str) -> Option<String> {
+    let manager = user_manager_group()?;
+    agent_scope_path_in(&manager, slice, unit)
+}
+
+fn agent_scope_path_in(manager: &str, slice: &str, unit: &str) -> Option<String> {
+    fn component(name: &str) -> bool {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && Path::new(name).components().count() == 1
+            && matches!(
+                Path::new(name).components().next(),
+                Some(Component::Normal(_))
+            )
+    }
+    if !component(unit) {
+        return None;
+    }
+    // Validate the manager group shape before composing (absolute,
+    // Normal components only) via the same rule as `absolute`.
+    absolute(manager)?;
+    let rel = slice_rel_path(slice)?;
+    Some(format!(
+        "{}/{}/{}",
+        manager.trim_end_matches('/'),
+        rel.display(),
+        unit
+    ))
 }
 
 pub(crate) fn relative(path: &Path) -> Result<String, PlatformError> {
@@ -86,9 +184,20 @@ pub(crate) fn controllers(path: &Path) -> BTreeSet<String> {
 /// surviving ancestor's usage includes any other workloads sharing its limit.
 pub(crate) fn admission_memory_limits(
     manager: Option<&Path>,
+    slice: &str,
 ) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
     let manager = manager.ok_or_else(|| unavailable("Vivarium cgroup hierarchy"))?;
-    memory_limits(&manager.join(VIVARIUM_SLICE), Path::new(MOUNT))
+    admission_memory_limits_at(manager, slice, Path::new(MOUNT))
+}
+
+fn admission_memory_limits_at(
+    manager: &Path,
+    slice: &str,
+    root: &Path,
+) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
+    let slice_path = slice_under(manager, slice)
+        .ok_or_else(|| other(format!("invalid slice name {slice:?}")))?;
+    memory_limits(&slice_path, root)
 }
 
 fn memory_limits(slice: &Path, root: &Path) -> Result<Vec<CgroupMemoryLimit>, PlatformError> {
@@ -151,6 +260,7 @@ fn finite_limit(path: &Path, value: &str) -> Result<Option<u64>, PlatformError> 
 /// Keep an open directory descriptor so changes to the namespace cannot redirect a write.
 pub(crate) struct Dir {
     file: File,
+    inode: u64,
 }
 
 impl Dir {
@@ -160,10 +270,50 @@ impl Dir {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)
             .map_err(|e| io_error(path, e))?;
-        if file.metadata().map_err(|e| io_error(path, e))?.ino() != inode {
-            return Err(other(format!("cgroup was replaced at {}", path.display())));
+        let opened = file.metadata().map_err(|e| io_error(path, e))?.ino();
+        if opened != inode {
+            return Err(other(format!(
+                "placement_changed:inode: cgroup was replaced at {}",
+                path.display()
+            )));
         }
-        Ok(Self { file })
+        Ok(Self { file, inode })
+    }
+
+    /// Open `path`, pin its directory by fd, and refuse when the inode at
+    /// `path` changed between the initial stat, the open, or the re-stat
+    /// (TOCTOU, D80). Writes through [`Dir::path`] afterwards cannot be
+    /// redirected to a replacement directory; callers that need an explicit
+    /// refusal when a replacement happened after this open re-check with
+    /// [`Dir::verify_unchanged`] before writing.
+    pub(crate) fn open_pinned(path: &Path) -> Result<Self, PlatformError> {
+        let expected = inode(path)?;
+        let dir = Self::open(path, expected)?;
+        if inode(path)? != dir.inode {
+            return Err(other(format!(
+                "placement_changed:inode: cgroup was replaced at {}",
+                path.display()
+            )));
+        }
+        Ok(dir)
+    }
+
+    /// Refuse with `placement_changed:inode` when `path` no longer names
+    /// the directory this handle pinned (it was replaced after the open).
+    pub(crate) fn verify_unchanged(&self, path: &Path) -> Result<(), PlatformError> {
+        let current = inode(path)?;
+        if current != self.inode {
+            return Err(other(format!(
+                "placement_changed:inode: cgroup at {} was replaced (inode {current} != {})",
+                path.display(),
+                self.inode
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inode(&self) -> u64 {
+        self.inode
     }
 
     pub(crate) fn path(&self) -> PathBuf {
@@ -177,6 +327,154 @@ pub(crate) fn inode(path: &Path) -> Result<u64, PlatformError> {
 
 pub(crate) fn move_process(group: &Path, pid: u32) -> Result<(), PlatformError> {
     write(&group.join("cgroup.procs"), pid.to_string(), false)
+}
+
+/// Inode of a cgroup given by its path relative to the cgroup root
+/// (e.g. `/user.slice/.../agent-x.scope`); `None` when absent or invalid.
+pub fn inode_of(group: &str) -> Option<u64> {
+    inode(&absolute(group)?).ok()
+}
+
+/// Whether a cgroup (root-relative path) exists and is populated;
+/// `None` when absent/unreadable, `Some(false)` when present but empty.
+pub fn populated_of(group: &str) -> Option<bool> {
+    let path = absolute(group)?;
+    populated(&path).ok()
+}
+
+/// Fail-closed populated evidence (F9/D7): distinguish a genuinely
+/// empty/absent cgroup (positive end evidence) from unreadable
+/// evidence (must keep holding).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopulatedState {
+    Populated,
+    Empty,
+    Absent,
+    Unreadable,
+}
+
+pub fn populated_state_of(group: &str) -> PopulatedState {
+    let Some(path) = absolute(group) else {
+        return PopulatedState::Unreadable;
+    };
+    populated_state_at(&path)
+}
+
+fn populated_state_at(path: &Path) -> PopulatedState {
+    match populated(path) {
+        Ok(true) => PopulatedState::Populated,
+        Ok(false) => PopulatedState::Empty,
+        Err(PlatformError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            PopulatedState::Absent
+        }
+        Err(_) => PopulatedState::Unreadable,
+    }
+}
+
+/// Standalone placement probe for `vivarium exec` (ARCH §2.1 step 4,
+/// §2.6): returns the frozen diagnostic code that refuses the caller, or
+/// `None` when Standalone placement may proceed. Checks, in order:
+/// cgroup v2 unified, Windows binary, systemd user manager present, and
+/// no finite ancestor limit the workload would escape by moving.
+pub fn standalone_refusal_code(pid: u32, program: &str) -> Option<&'static str> {
+    // F10 fail-closed: unreadable evidence or limits refuse with
+    // domain_metrics_unavailable instead of failing open.
+    let group = match procfs::evidence(pid) {
+        Ok(Some(evidence)) => evidence.cgroup,
+        _ => None,
+    };
+    refusal_from_parts(
+        unified(),
+        is_windows_program(program),
+        systemd_user_present(),
+        group.as_deref(),
+        finite_ancestor_of(group.as_deref()),
+    )
+}
+
+fn finite_ancestor_of(group: Option<&str>) -> Result<bool, ()> {
+    let Some(group) = group else {
+        return Err(());
+    };
+    finite_ancestor_at(Path::new(MOUNT), group)
+}
+
+fn finite_ancestor_at(root: &Path, group: &str) -> Result<bool, ()> {
+    let rel = group.strip_prefix('/').unwrap_or(group);
+    let slice_path = root.join(rel);
+    match memory_limits(&slice_path, root) {
+        Ok(limits) => Ok(!limits.is_empty()),
+        Err(_) => Err(()),
+    }
+}
+
+/// Pure refusal decision (F10): unknown/unreadable placement facts
+/// refuse fail-closed instead of reading as "no refusal".
+fn refusal_from_parts(
+    unified: bool,
+    windows: bool,
+    systemd_user: bool,
+    group: Option<&str>,
+    finite_ancestor: Result<bool, ()>,
+) -> Option<&'static str> {
+    if !unified {
+        return Some("cgroup_v1");
+    }
+    if windows {
+        return Some("windows_binary");
+    }
+    if !systemd_user {
+        return Some("no_systemd_user");
+    }
+    if group.is_none() {
+        return Some("domain_metrics_unavailable");
+    }
+    match finite_ancestor {
+        Ok(true) => Some("parent_limit_escape"),
+        Ok(false) => None,
+        Err(()) => Some("domain_metrics_unavailable"),
+    }
+}
+
+fn systemd_user_present() -> bool {
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    Path::new("/run/user")
+        .join(crate::uid().to_string())
+        .join("bus")
+        .exists()
+}
+
+/// A Windows executable reached through WSL interop: a path under
+/// `/mnt/<drive>/`, or a readable file with an MZ/PE signature.
+fn is_windows_program(program: &str) -> bool {
+    let path = Path::new(program);
+    let mut components = path.components();
+    if matches!(components.next(), Some(Component::RootDir))
+        && matches!(components.next(), Some(Component::Normal(mnt)) if mnt == "mnt")
+        && matches!(components.next(), Some(Component::Normal(drive)) if drive.len() == 1)
+        && matches!(components.next(), Some(Component::Normal(_)))
+    {
+        return true;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    use std::io::Read;
+    let mut header = [0u8; 64];
+    if file.read_exact(&mut header).is_err() || header[..2] != *b"MZ" {
+        return false;
+    }
+    let pe_offset = u32::from_le_bytes(header[60..64].try_into().unwrap()) as u64;
+    if pe_offset == 0 || pe_offset > 4096 {
+        return false;
+    }
+    use std::io::{Seek, SeekFrom};
+    let mut signature = [0u8; 4];
+    file.seek(SeekFrom::Start(pe_offset)).is_ok()
+        && file.read_exact(&mut signature).is_ok()
+        && signature == *b"PE\0\0"
 }
 
 pub(crate) fn create_layout(
@@ -467,6 +765,93 @@ pub(crate) fn freeze(group: &Path, frozen: bool) -> Result<(), PlatformError> {
     }
 }
 
+/// Verify the kernel limits actually present in cgroup `dir` match
+/// the requested values (D3 read-back). `None` fields are unchecked.
+/// A knob left at `max` (unlimited) mismatches any requested cap.
+pub fn limits_match(
+    dir: &Path,
+    memory_max: Option<u64>,
+    memory_high: Option<u64>,
+    memory_swap_max: Option<u64>,
+    cpu_max: Option<(u64, u64)>,
+    cpu_weight: Option<u32>,
+) -> Result<(), PlatformError> {
+    fn knob(dir: &Path, name: &str) -> Result<String, PlatformError> {
+        Ok(read(&dir.join(name))?.trim().to_owned())
+    }
+    fn check_value(dir: &Path, name: &str, requested: Option<u64>) -> Result<(), PlatformError> {
+        if let Some(requested) = requested {
+            let actual = knob(dir, name)?;
+            let parsed: Option<u64> = if actual == "max" {
+                None
+            } else {
+                Some(actual.parse::<u64>().map_err(|_| {
+                    other(format!(
+                        "invalid {name} value {actual:?} in {}",
+                        dir.display()
+                    ))
+                })?)
+            };
+            if parsed != Some(requested) {
+                return Err(other(format!(
+                    "{name} mismatch in {}: requested {requested}, kernel has {actual}",
+                    dir.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+    check_value(dir, "memory.max", memory_max)?;
+    check_value(dir, "memory.high", memory_high)?;
+    check_value(dir, "memory.swap.max", memory_swap_max)?;
+    if let Some((quota, period)) = cpu_max {
+        let actual = knob(dir, "cpu.max")?;
+        let mut parts = actual.split_whitespace();
+        let actual_quota = parts.next().unwrap_or_default();
+        let actual_period = parts.next().unwrap_or_default();
+        if actual_quota != quota.to_string() || actual_period != period.to_string() {
+            return Err(other(format!(
+                "cpu.max mismatch in {}: requested {quota} {period}, kernel has {actual}",
+                dir.display()
+            )));
+        }
+    }
+    check_value(dir, "cpu.weight", cpu_weight.map(u64::from))?;
+    Ok(())
+}
+
+/// Kill every process in the cgroup at `group` (absolute cgroup
+/// path, validated) via `cgroup.kill`. An already-absent cgroup is
+/// success (the end state stop is asked to confirm).
+pub fn kill_cgroup(group: &str) -> Result<(), PlatformError> {
+    let Some(dir) = absolute(group) else {
+        return Err(other(format!("invalid cgroup path {group:?}")));
+    };
+    match write(&dir.join("cgroup.kill"), "1", false) {
+        Ok(()) => Ok(()),
+        Err(error) if missing(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Format a cpu.max quota/period pair as a systemd `CPUQuota=`
+/// percentage (D3/R1). systemd accepts at most two decimal places
+/// (33.333% is rejected on 259; 33.33% reads back exact at period
+/// 100000), so the value is rounded to hundredths of a percent;
+/// kernel read-back compares exact and refuses on any residue.
+pub fn cpu_quota_percent(quota: u64, period: u64) -> String {
+    let scaled = (quota as u128 * 10_000 + (period as u128) / 2) / u128::from(period.max(1));
+    let whole = scaled / 100;
+    let frac = scaled % 100;
+    if frac == 0 {
+        format!("{whole}%")
+    } else if frac % 10 == 0 {
+        format!("{whole}.{}%", frac / 10)
+    } else {
+        format!("{whole}.{frac:02}%")
+    }
+}
+
 pub(crate) fn apply_limits(group: &Path, limits: &Limits) -> Result<(), PlatformError> {
     if limits
         .cpu_weight
@@ -573,6 +958,33 @@ mod tests {
     }
 
     #[test]
+    fn user_manager_group_truncation_matches_any_uid() {
+        // Inside a user namespace the daemon euid is 0 while its
+        // cgroup still sits under the host user@<uid>.service (D2).
+        assert_eq!(
+            truncate_user_manager_group(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/a.scope"
+            )
+            .as_deref(),
+            Some("/user.slice/user-1000.slice/user@1000.service")
+        );
+        assert_eq!(
+            truncate_user_manager_group("/user.slice/user-0.slice/user@0.service/x.scope")
+                .as_deref(),
+            Some("/user.slice/user-0.slice/user@0.service")
+        );
+        assert_eq!(
+            truncate_user_manager_group("/user.slice/user-1000.slice/x.scope"),
+            None
+        );
+        assert_eq!(
+            truncate_user_manager_group("/user@abc.service/x.scope"),
+            None
+        );
+        assert_eq!(truncate_user_manager_group("/"), None);
+    }
+
+    #[test]
     fn paths_cannot_escape_cgroup_mount() {
         assert_eq!(
             absolute("/user.slice/unit.scope").unwrap(),
@@ -580,6 +992,96 @@ mod tests {
         );
         assert_eq!(absolute("/user.slice/../../etc"), None);
         assert_eq!(absolute("relative"), None);
+    }
+
+    #[test]
+    fn slice_rel_path_applies_systemd_nesting() {
+        assert_eq!(
+            slice_rel_path("vivarium.slice").unwrap(),
+            Path::new("vivarium.slice")
+        );
+        assert_eq!(
+            slice_rel_path("vvtest-e2e-123.slice").unwrap(),
+            Path::new("vvtest.slice")
+                .join("vvtest-e2e.slice")
+                .join("vvtest-e2e-123.slice")
+        );
+        assert_eq!(
+            slice_under(Path::new("/mgr"), "a-b-c.slice").unwrap(),
+            Path::new("/mgr/a.slice/a-b.slice/a-b-c.slice")
+        );
+        assert_eq!(
+            slice_rel_path("vvtest-.probe.slice").unwrap(),
+            Path::new("vvtest.slice").join("vvtest-.probe.slice")
+        );
+        assert_eq!(slice_rel_path("vvtest--x.slice"), None);
+        assert_eq!(slice_rel_path("vvtest-.slice"), None);
+        assert_eq!(slice_rel_path("../evil.slice"), None);
+    }
+
+    #[test]
+    fn agent_scope_path_uses_manager_group_and_nesting() {
+        let manager = "/user.slice/user-1000.slice/user@1000.service";
+        assert_eq!(
+            agent_scope_path_in(manager, "vvtest-e2e-123.slice", "agent-a1.scope").as_deref(),
+            Some(
+                "/user.slice/user-1000.slice/user@1000.service/vvtest.slice/vvtest-e2e.slice/vvtest-e2e-123.slice/agent-a1.scope"
+            )
+        );
+        assert_eq!(
+            agent_scope_path_in(manager, "vivarium.slice", "agent-a1.scope").as_deref(),
+            Some("/user.slice/user-1000.slice/user@1000.service/vivarium.slice/agent-a1.scope")
+        );
+        assert_eq!(
+            agent_scope_path_in(manager, "../evil.slice", "a.scope"),
+            None
+        );
+        assert_eq!(
+            agent_scope_path_in(manager, "vivarium.slice", "../evil.scope"),
+            None
+        );
+        assert_eq!(agent_scope_path_in(manager, "a/b.slice", "a.scope"), None);
+        assert_eq!(agent_scope_path_in(manager, "vivarium.slice", ""), None);
+        assert_eq!(
+            agent_scope_path_in("relative/path", "vivarium.slice", "a.scope"),
+            None
+        );
+    }
+
+    #[test]
+    fn admission_limits_find_dashed_slice_on_fake_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manager = root
+            .join("user.slice")
+            .join("user-1000.slice")
+            .join("user@1000.service");
+        let leaf = slice_under(&manager, "vvtest-e2e-1.slice").unwrap();
+        for path in [&manager, &leaf] {
+            fs::create_dir_all(path).unwrap();
+        }
+        // Intermediate nested parents exist on a real hierarchy.
+        fs::create_dir_all(manager.join("vvtest.slice").join("vvtest-e2e.slice")).unwrap();
+        for path in [
+            manager.clone(),
+            manager.join("vvtest.slice"),
+            manager.join("vvtest.slice").join("vvtest-e2e.slice"),
+        ] {
+            fs::write(path.join("memory.max"), "max").unwrap();
+            fs::write(path.join("memory.high"), "max").unwrap();
+            fs::write(path.join("memory.current"), "0").unwrap();
+        }
+        fs::write(leaf.join("memory.max"), "536870912").unwrap();
+        fs::write(leaf.join("memory.high"), "max").unwrap();
+        fs::write(leaf.join("memory.current"), "1024").unwrap();
+        let limits = admission_memory_limits_at(&manager, "vvtest-e2e-1.slice", root).unwrap();
+        let slice_limit = limits
+            .iter()
+            .find(|limit| limit.path == leaf && limit.control == MemoryControl::Max)
+            .expect("dashed slice memory.max is found via the nested path");
+        assert_eq!(slice_limit.remaining_bytes(), 536_870_912 - 1024);
+        // Flat join would have missed the slice entirely (the bypass).
+        assert!(manager.join("vvtest-e2e-1.slice") != leaf);
     }
 
     #[test]
@@ -681,5 +1183,375 @@ mod tests {
         };
         assert_eq!(limit.path, manager);
         assert_eq!(limit.remaining_bytes(), 750);
+    }
+
+    #[test]
+    fn finite_ancestor_at_detects_limits_and_refuses_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let user = root.join("user.slice");
+        let leaf = user.join("user-1000.slice").join("app.scope");
+        fs::create_dir_all(&leaf).unwrap();
+        for dir in [&user, leaf.parent().unwrap(), &leaf] {
+            fs::write(dir.join("memory.max"), "max").unwrap();
+            fs::write(dir.join("memory.high"), "max").unwrap();
+            fs::write(dir.join("memory.current"), "0").unwrap();
+        }
+        assert_eq!(
+            finite_ancestor_at(root, "/user.slice/user-1000.slice/app.scope"),
+            Ok(false)
+        );
+        fs::write(user.join("memory.max"), "1000").unwrap();
+        assert_eq!(
+            finite_ancestor_at(root, "/user.slice/user-1000.slice/app.scope"),
+            Ok(true)
+        );
+        // Restored from the pre-exec3a walk test: a finite memory.high
+        // on the leaf itself counts, resetting it to max clears it, and
+        // the cgroup root has no finite ancestor.
+        fs::write(user.join("memory.max"), "max").unwrap();
+        fs::write(leaf.join("memory.high"), "500").unwrap();
+        assert_eq!(
+            finite_ancestor_at(root, "/user.slice/user-1000.slice/app.scope"),
+            Ok(true)
+        );
+        fs::write(leaf.join("memory.high"), "max").unwrap();
+        assert_eq!(
+            finite_ancestor_at(root, "/user.slice/user-1000.slice/app.scope"),
+            Ok(false)
+        );
+        assert_eq!(finite_ancestor_at(root, "/"), Ok(false));
+        // Unreadable limit file: fail closed (Err), never "not finite".
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(user.join("memory.max"), "1000").unwrap();
+        fs::set_permissions(user.join("memory.max"), fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            finite_ancestor_at(root, "/user.slice/user-1000.slice/app.scope"),
+            Err(())
+        );
+        fs::set_permissions(user.join("memory.max"), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn refusal_from_parts_fails_closed_on_unknown_facts() {
+        let ok =
+            |finite| refusal_from_parts(true, false, true, Some("/user.slice/app.scope"), finite);
+        assert_eq!(ok(Ok(false)), None);
+        assert_eq!(ok(Ok(true)), Some("parent_limit_escape"));
+        assert_eq!(ok(Err(())), Some("domain_metrics_unavailable"));
+        // No cgroup evidence at all: never fail open.
+        assert_eq!(
+            refusal_from_parts(true, false, true, None, Err(())),
+            Some("domain_metrics_unavailable")
+        );
+        assert_eq!(
+            refusal_from_parts(false, false, true, Some("/x"), Ok(false)),
+            Some("cgroup_v1")
+        );
+        assert_eq!(
+            refusal_from_parts(true, true, true, Some("/x"), Ok(false)),
+            Some("windows_binary")
+        );
+        assert_eq!(
+            refusal_from_parts(true, false, false, Some("/x"), Ok(false)),
+            Some("no_systemd_user")
+        );
+    }
+
+    #[test]
+    fn populated_state_distinguishes_empty_absent_and_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = dir.path().join("g.scope");
+        fs::create_dir_all(&group).unwrap();
+        assert_eq!(populated_state_at(&group), PopulatedState::Absent);
+        fs::write(group.join("cgroup.events"), "populated 0\n").unwrap();
+        assert_eq!(populated_state_at(&group), PopulatedState::Empty);
+        fs::write(group.join("cgroup.events"), "populated 1\n").unwrap();
+        assert_eq!(populated_state_at(&group), PopulatedState::Populated);
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            group.join("cgroup.events"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        assert_eq!(populated_state_at(&group), PopulatedState::Unreadable);
+        fs::set_permissions(
+            group.join("cgroup.events"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn windows_program_detection_covers_mnt_and_pe() {
+        assert!(is_windows_program("/mnt/c/Windows/System32/cmd.exe"));
+        assert!(is_windows_program("/mnt/d/tools/x.exe"));
+        assert!(!is_windows_program("/mnt/tools/x.exe"));
+        assert!(!is_windows_program("/usr/bin/cat"));
+        let dir = tempfile::tempdir().unwrap();
+        let pe = dir.path().join("fake.exe");
+        let mut bytes = vec![0u8; 128];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        fs::write(&pe, &bytes).unwrap();
+        assert!(is_windows_program(pe.to_str().unwrap()));
+        let elf = dir.path().join("fake-elf");
+        fs::write(&elf, b"\x7fELF not a windows binary at all here").unwrap();
+        assert!(!is_windows_program(elf.to_str().unwrap()));
+    }
+
+    #[test]
+    fn limits_match_verifies_kernel_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = dir.path();
+        for (name, value) in [
+            ("memory.max", "805306368"),
+            ("memory.high", "805306368"),
+            ("cpu.max", "50000 100000"),
+            ("cpu.weight", "100"),
+        ] {
+            fs::write(group.join(name), format!("{value}\n")).unwrap();
+        }
+        limits_match(
+            group,
+            Some(805_306_368),
+            Some(805_306_368),
+            None,
+            Some((50_000, 100_000)),
+            Some(100),
+        )
+        .unwrap();
+        // No requested limits always matches.
+        limits_match(group, None, None, None, None, None).unwrap();
+        // Mismatches: wrong bytes, unlimited kernel value, wrong cpu.
+        assert!(limits_match(group, Some(1024), None, None, None, None).is_err());
+        fs::write(group.join("memory.max"), "max\n").unwrap();
+        assert!(limits_match(group, Some(805_306_368), None, None, None, None).is_err());
+        assert!(limits_match(group, None, None, None, Some((60_000, 100_000)), None).is_err());
+        assert!(limits_match(group, None, None, None, None, Some(200)).is_err());
+    }
+}
+
+#[test]
+#[ignore = "real-cgroup: creates a real vvtest-* scope; run --ignored under memgate inside a vvtest scope"]
+fn kill_cgroup_ends_scope_processes_only() {
+    let slice_name = format!("vvtest-d123-kill-{}.slice", std::process::id());
+    let created = std::process::Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &slice_name,
+            "fail",
+            "2",
+            "MemoryMax",
+            "t",
+            "1073741824",
+            "MemorySwapMax",
+            "t",
+            "0",
+            "0",
+        ])
+        .status()
+        .unwrap();
+    assert!(created.success(), "create transient slice {slice_name}");
+    struct SliceCleanup(String);
+    impl Drop for SliceCleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", &self.0])
+                .status();
+        }
+    }
+    let _cleanup = SliceCleanup(slice_name.clone());
+    // Decoy outside the scope cgroup must survive.
+    let mut decoy = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let scope_pid = {
+        let mut cmd = std::process::Command::new("systemd-run");
+        cmd.args([
+            "--user",
+            "--quiet",
+            "--collect",
+            "--scope",
+            &format!("--slice={slice_name}"),
+            "--unit=vvtest-d123-kill.scope",
+            "--",
+            "sleep",
+            "30",
+        ]);
+        let mut scope_child = cmd.spawn().unwrap();
+        // Locate the scope pid from its cgroup.procs.
+        let manager = user_manager_group().expect("user manager group");
+        let manager_path = Path::new(MOUNT).join(manager.trim_start_matches('/'));
+        let slice_dir = slice_under(&manager_path, &slice_name).expect("slice dir");
+        let scope_dir = slice_dir.join("vvtest-d123-kill.scope");
+        let mut pid = None;
+        for _ in 0..50 {
+            if let Ok(procs) = fs::read_to_string(scope_dir.join("cgroup.procs")) {
+                if let Some(first) = procs.split_whitespace().next() {
+                    pid = first.parse::<u32>().ok();
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let pid = pid.expect("scope pid");
+        assert!(
+            scope_child.try_wait().unwrap().is_none(),
+            "scope still starting"
+        );
+        let rel = format!(
+            "{}/{}/vvtest-d123-kill.scope",
+            manager,
+            slice_under(Path::new(""), &slice_name)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+                .trim_start_matches('/')
+        );
+        (pid, rel, scope_child)
+    };
+    let (pid, rel, _scope_child) = scope_pid;
+    assert_eq!(
+        unsafe { libc::kill(pid as i32, 0) },
+        0,
+        "scope process alive before kill"
+    );
+    kill_cgroup(&rel).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut gone = false;
+    while Instant::now() < deadline {
+        // Gone = reaped, or killed-but-zombie (parent has not reaped
+        // yet); the cgroup.kill SIGKILL is the kill under test.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        if status.is_empty()
+            || status
+                .lines()
+                .any(|line| line.starts_with("State:") && line.contains('Z'))
+        {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(gone, "scope process {pid} must die from cgroup.kill");
+    assert!(
+        decoy.try_wait().unwrap().is_none(),
+        "decoy outside the scope cgroup must survive"
+    );
+    decoy.kill().unwrap();
+    let _ = decoy.wait();
+}
+
+#[test]
+fn cpu_quota_percent_formats_systemd_percentages() {
+    assert_eq!(cpu_quota_percent(50_000, 100_000), "50%");
+    assert_eq!(cpu_quota_percent(100_000, 100_000), "100%");
+    assert_eq!(cpu_quota_percent(150_000, 100_000), "150%");
+    assert_eq!(cpu_quota_percent(200_000, 100_000), "200%");
+    assert_eq!(cpu_quota_percent(300_000, 100_000), "300%");
+    assert_eq!(cpu_quota_percent(33_330, 100_000), "33.33%");
+    assert_eq!(cpu_quota_percent(33_333, 100_000), "33.33%");
+    assert_eq!(cpu_quota_percent(1_000, 1_000_000), "0.1%");
+}
+
+#[test]
+#[ignore = "real-cgroup: creates real vvtest-* scopes with CPU/memory properties; run --ignored under memgate inside a vvtest scope"]
+fn cpu_and_swap_properties_read_back_real_cgroup() {
+    let slice_name = format!("vvtest-d123-cpu-{}.slice", std::process::id());
+    let created = std::process::Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &slice_name,
+            "fail",
+            "2",
+            "MemoryMax",
+            "t",
+            "1073741824",
+            "MemorySwapMax",
+            "t",
+            "0",
+            "0",
+        ])
+        .status()
+        .unwrap();
+    assert!(created.success(), "create transient slice {slice_name}");
+    struct SliceCleanup(String);
+    impl Drop for SliceCleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", &self.0])
+                .status();
+        }
+    }
+    let _cleanup = SliceCleanup(slice_name.clone());
+    let manager = user_manager_group().expect("user manager group");
+    let slice_dir = slice_under(
+        &Path::new(MOUNT).join(manager.trim_start_matches('/')),
+        &slice_name,
+    )
+    .expect("slice dir");
+    for (unit_suffix, percent, quota) in [
+        ("50pct", "50%", 50_000u64),
+        ("100pct", "100%", 100_000),
+        ("150pct", "150%", 150_000),
+        ("200pct", "200%", 200_000),
+        ("300pct", "300%", 300_000),
+    ] {
+        let unit = format!("vvtest-d123-{unit_suffix}.scope");
+        let mut child = std::process::Command::new("systemd-run")
+            .args([
+                "--user",
+                "--quiet",
+                "--collect",
+                "--scope",
+                &format!("--slice={slice_name}"),
+                &format!("--unit={unit}"),
+                &format!("--property=CPUQuota={percent}"),
+                "--property=CPUQuotaPeriodSec=100000us",
+                "--property=MemoryMax=67108864",
+                "--property=MemorySwapMax=0",
+                "--",
+                "sleep",
+                "10",
+            ])
+            .spawn()
+            .unwrap();
+        let dir = slice_dir.join(&unit);
+        let mut cpu_max = String::new();
+        for _ in 0..50 {
+            cpu_max = fs::read_to_string(dir.join("cpu.max")).unwrap_or_default();
+            if !cpu_max.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(cpu_max.trim(), format!("{quota} 100000"), "unit {unit}");
+        limits_match(
+            &dir,
+            Some(67_108_864),
+            None,
+            Some(0),
+            Some((quota, 100_000)),
+            None,
+        )
+        .unwrap_or_else(|err| panic!("limits_match failed for {unit}: {err}"));
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "stop", &unit])
+            .status();
+        let _ = child.wait();
     }
 }

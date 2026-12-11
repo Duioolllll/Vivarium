@@ -40,6 +40,14 @@ impl<T> Queue<T> {
         self.interactive.iter().chain(self.background.iter())
     }
 
+    /// Mutable iteration in the same interactive-then-background order,
+    /// so callers can maintain per-ticket state (capacity-lost, aging).
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> + '_ {
+        self.interactive
+            .iter_mut()
+            .chain(self.background.iter_mut())
+    }
+
     pub fn len(&self) -> usize {
         self.interactive.len() + self.background.len()
     }
@@ -85,5 +93,19 @@ mod tests {
         assert_eq!(queue.pop(), Some("b1"));
         assert_eq!(queue.pop(), Some("b2"));
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn iter_mut_visits_in_class_order() {
+        let mut queue = Queue::default();
+        queue.push(Background, 1);
+        queue.push(Interactive, 2);
+        queue.push(Background, 3);
+        for value in queue.iter_mut() {
+            *value += 10;
+        }
+        assert_eq!(queue.pop(), Some(12));
+        assert_eq!(queue.pop(), Some(11));
+        assert_eq!(queue.pop(), Some(13));
     }
 }

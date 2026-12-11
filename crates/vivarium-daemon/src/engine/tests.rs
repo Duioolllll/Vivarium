@@ -12,6 +12,10 @@ use super::*;
 use crate::rpc;
 use crate::store::{Sample, UsageSource};
 
+mod exec;
+mod lifecycle;
+mod spawn;
+
 #[derive(Default)]
 struct FakeState {
     owned: bool,
@@ -59,7 +63,17 @@ struct FakeState {
     cpu_critical: bool,
     pressure_ticks: usize,
     block_launch: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    exec_refusal: Option<&'static str>,
+    exec_ended: bool,
+    exec_ended_groups: Vec<Option<String>>,
+    cgroup_kills: Vec<String>,
+    supervisor_program: Option<PathBuf>,
     build_populated: Option<bool>,
+    // W-4 e2e: actually exec the launch argv (mock-agent binary) and
+    // record every argv for assertions.
+    exec_argv: bool,
+    mock_state_dir: Option<PathBuf>,
+    launched_argvs: Vec<Vec<String>>,
 }
 
 impl FakeState {
@@ -285,9 +299,32 @@ impl Backend for FakePlatform {
         state.ownership.insert(record.agent.clone(), record.clone());
         state.started += 1;
         state.launch_limits.push(spec.limits.clone());
+        state.launched_argvs.push(spec.argv.to_vec());
+        let exec = state
+            .exec_argv
+            .then(|| (spec.argv.to_vec(), state.mock_state_dir.clone()));
         let block = state.block_launch.take();
         let fail = state.fail_after_launch;
         drop(state);
+        if let Some((argv, mock_state_dir)) = exec {
+            let mut command = Command::new(&argv[0]);
+            command
+                .args(&argv[1..])
+                .current_dir(spec.worktree)
+                .stdin(std::process::Stdio::null());
+            if let Some(dir) = &mock_state_dir {
+                command.env("VIVARIUM_MOCK_STATE_DIR", dir);
+            }
+            match command.output() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => bail!(
+                    "exec fixture argv {argv:?} exited {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+                Err(err) => bail!("exec fixture argv {argv:?} failed to spawn: {err}"),
+            }
+        }
         if let Some((started, release)) = block {
             started.send(())?;
             release.recv_timeout(Duration::from_secs(10))?;
@@ -439,6 +476,125 @@ impl Backend for FakePlatform {
     fn attach(&self, _: &OwnershipRecord, _: &str) -> Command {
         Command::new("true")
     }
+
+    fn exec_refusal(&self, _: u32, _: &str) -> Option<&'static str> {
+        self.0.lock().unwrap().exec_refusal
+    }
+
+    fn exec_workload_ended(
+        &self,
+        _: Option<u32>,
+        _: Option<u64>,
+        _: Option<&str>,
+        cgroup: Option<&str>,
+    ) -> bool {
+        let mut state = self.0.lock().unwrap();
+        state.exec_ended_groups.push(cgroup.map(str::to_owned));
+        state.exec_ended
+    }
+
+    fn kill_cgroup(&self, group: &str) -> Result<()> {
+        self.0.lock().unwrap().cgroup_kills.push(group.to_owned());
+        Ok(())
+    }
+
+    fn supervisor_program(&self) -> PathBuf {
+        self.0
+            .lock()
+            .unwrap()
+            .supervisor_program
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("vivarium"))
+    }
+}
+
+/// Backend that implements only the required methods, so the
+/// trait defaults under test apply (F-2 fail-closed defaults).
+struct MinimalBackend(FakePlatform);
+
+impl Backend for MinimalBackend {
+    fn platform(&self) -> &dyn Platform {
+        &self.0
+    }
+    fn create_worktree(&self, repo: &Path, id: &AgentId, copy: &[String]) -> Result<PathBuf> {
+        self.0.create_worktree(repo, id, copy)
+    }
+    fn launch(
+        &self,
+        spec: &Launch<'_>,
+        persist: impl FnOnce(&OwnershipRecord) -> Result<()>,
+    ) -> Result<OwnershipRecord> {
+        self.0.launch(spec, persist)
+    }
+    fn verify(&self, record: &OwnershipRecord) -> Result<()> {
+        self.0.verify(record)
+    }
+    fn register(&self, record: &OwnershipRecord) -> Result<()> {
+        self.0.register(record)
+    }
+    fn exited(&self, record: &OwnershipRecord) -> Result<bool> {
+        self.0.exited(record)
+    }
+    fn attach(&self, record: &OwnershipRecord, term: &str) -> Command {
+        self.0.attach(record, term)
+    }
+}
+
+struct NoopRegistration;
+
+impl CheckpointRegistration for NoopRegistration {
+    fn prepare(&self, minimum: u64, _: &str) -> Result<u64, PlatformError> {
+        Ok(minimum)
+    }
+    fn complete(&self, _: u64) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn backend_defaults_fail_closed_without_linux_work() {
+    let backend = MinimalBackend(FakePlatform::default());
+    assert_eq!(
+        backend.exec_refusal(std::process::id(), "/bin/cat"),
+        Some("domain_metrics_unavailable")
+    );
+    assert!(!backend.exec_workload_ended(None, None, None, None));
+    let dir = TempDir::new().unwrap();
+    let err = backend
+        .verify_worktree(dir.path(), &AgentId("a1".into()), dir.path(), false)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("unavailable"), "{err}");
+    let record = record("a1", dir.path());
+    let err = backend
+        .snapshot(&record, &[], &NoopRegistration)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("unavailable"), "{err}");
+    let err = backend
+        .restore(
+            dir.path(),
+            &AgentId("a1".into()),
+            1,
+            &[],
+            &NoopRegistration,
+            |_| Ok(()),
+        )
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("unavailable"), "{err}");
+}
+
+#[test]
+fn capacity_reason_flag_tracks_reason_without_reparsing() {
+    let dir = TempDir::new().unwrap();
+    let mut agent = row(dir.path());
+    agent.set_reason(Some("reservation_exceeds_capacity (5 MiB)".into()));
+    assert!(agent.capacity_reason);
+    agent.set_reason(Some("queue_order".into()));
+    assert!(!agent.capacity_reason);
+    agent.set_reason(None);
+    assert!(!agent.capacity_reason);
 }
 
 fn request(
@@ -528,8 +684,10 @@ pub(super) fn row(dir: &Path) -> Agent {
         launch: None,
         outcome: None,
         reason: None,
+        capacity_reason: false,
         throttle: Throttle::default(),
         stop_intent: None,
+        pending_restart: None,
     }
 }
 
@@ -641,103 +799,6 @@ fn sqlite_persists_ownership_events_samples_and_snapshots() {
     assert_eq!(samples[0].cpu_usec, 42);
     assert_eq!(samples[0].memory_source, UsageSource::Cgroup);
     assert_eq!(samples[0].cpu_source, UsageSource::Wait4);
-}
-
-#[test]
-fn restart_reverifies_before_terminating_and_hides_ownership() {
-    let dir = TempDir::new().unwrap();
-    let paths = paths(&dir);
-    paths.prepare().unwrap();
-    let agent = row(dir.path());
-    let backend = FakePlatform::default();
-    {
-        let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
-        engine.put(agent.clone(), None).unwrap();
-    }
-    {
-        let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
-        engine.await_work();
-        assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Error);
-        let err = request(&mut engine, "stop", json!({"id":agent.id})).unwrap_err();
-        assert!(!err.message.contains("private"));
-        let state = backend.0.lock().unwrap();
-        assert_eq!(state.registered, 0);
-        assert_eq!(state.terminated, 0);
-    }
-    backend.0.lock().unwrap().owned = true;
-    let mut engine = Engine::new(backend.clone(), paths).unwrap();
-    engine.await_work();
-    assert_eq!(backend.0.lock().unwrap().registered, 1);
-    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Done);
-    let Reply::Value(agents) = engine.handle(0, "ls", json!({})).unwrap() else {
-        panic!()
-    };
-    let agents = agents.to_string();
-    assert!(!agents.contains("private"));
-    assert!(!agents.contains("90123"));
-    assert_eq!(
-        state_reply(&mut engine, "stop", &agent.id),
-        AgentState::Done
-    );
-    assert_eq!(backend.0.lock().unwrap().terminated, 1);
-}
-
-#[test]
-fn restart_ends_a_never_started_recovered_agent() {
-    let dir = TempDir::new().unwrap();
-    let paths = paths(&dir);
-    paths.prepare().unwrap();
-    let mut agent = row(dir.path());
-    agent.state = AgentState::Starting;
-    agent.reason = Some("launch_prepared".into());
-    let backend = FakePlatform::default();
-    {
-        let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
-        engine.put(agent.clone(), None).unwrap();
-    }
-    {
-        let mut state = backend.0.lock().unwrap();
-        state.owned = true;
-        state.never_started = true;
-    }
-    let mut engine = Engine::new(backend.clone(), paths).unwrap();
-    engine.await_work();
-    let recovered = engine.get(&agent.id).unwrap();
-    assert_eq!(recovered.state, AgentState::Error);
-    assert_eq!(recovered.reason.as_deref(), Some("launch_never_started"));
-    assert_eq!(recovered.ownership, None);
-    assert_eq!(backend.0.lock().unwrap().terminated, 1);
-    assert!(!engine
-        .admission
-        .update_usage(&agent.id, Metric::Unavailable));
-}
-
-#[test]
-fn restart_finishes_a_verified_interrupted_eviction() {
-    let dir = TempDir::new().unwrap();
-    let paths = paths(&dir);
-    paths.prepare().unwrap();
-    let mut agent = row(dir.path());
-    agent.stop_intent = Some(StopIntent {
-        state: AgentState::Evicted,
-        reason: "memory_pressure".into(),
-        checkpoint: Some(1),
-        started: false,
-    });
-    let backend = FakePlatform::default();
-    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
-    engine.put(agent.clone(), None).unwrap();
-    drop(engine);
-    backend.0.lock().unwrap().owned = true;
-    let mut engine = Engine::new(backend.clone(), paths).unwrap();
-    engine.await_work();
-    assert_eq!(backend.0.lock().unwrap().terminated, 1);
-    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Evicted);
-    assert_eq!(engine.admission.queue_position(&agent.id), Some(1));
-    assert_eq!(
-        engine.store.events(0).unwrap()[0].1.snapshot.as_deref(),
-        Some("cp-1")
-    );
 }
 
 #[test]
@@ -1125,403 +1186,6 @@ fn rpc_round_trips_notification_batch_and_jsonl_stream() {
 }
 
 #[test]
-fn memory_pressure_snapshots_evicts_and_restores_through_rpc() {
-    let dir = TempDir::new().unwrap();
-    let paths = paths(&dir);
-    paths.prepare().unwrap();
-    let agent = row(dir.path());
-    let backend = FakePlatform::default();
-    backend.0.lock().unwrap().owned = true;
-    backend.0.lock().unwrap().pressure_full = true;
-    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
-    engine.put(agent.clone(), None).unwrap();
-    drop(engine);
-    let mut engine = Engine::new(backend.clone(), paths).unwrap();
-    engine.await_work();
-    for tick in [0, 2, 4] {
-        engine.start = Instant::now() - Duration::from_secs(tick);
-        engine.tick().unwrap();
-        engine.await_work();
-    }
-    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Evicted);
-    assert_eq!(engine.admission.queue_position(&agent.id), Some(1));
-    assert!(engine.store.has_snapshot(&agent.id, 1).unwrap());
-    {
-        let seen = backend.0.lock().unwrap();
-        assert_eq!(seen.snapshots, 1);
-        assert_eq!(seen.terminated, 1);
-        assert!(seen
-            .limits
-            .iter()
-            .any(|limits| limits.memory_high.is_some()));
-    }
-    assert!(request(&mut engine, "restore", json!({"id":agent.id})).is_err());
-    assert!(request(&mut engine, "restore", json!({"id":agent.id,"cp":3})).is_err());
-    request(&mut engine, "restore", json!({"id":agent.id,"cp":1})).unwrap();
-    assert!(engine.store.has_snapshot(&agent.id, 2).unwrap());
-    request(&mut engine, "stop", json!({"id":agent.id})).unwrap();
-    assert!(engine.admission.queue_position(&agent.id).is_none());
-}
-
-pub(super) fn eviction_fixture(
-    dir: &TempDir,
-    allow_uncheckpointed: bool,
-) -> (Engine<FakePlatform>, FakePlatform, AgentId) {
-    let paths = paths(dir);
-    paths.prepare().unwrap();
-    std::fs::write(
-        &paths.config,
-        format!(
-            "allow_eviction_without_checkpoint={allow_uncheckpointed}\n[gate.build]\nmatch=[]\n"
-        ),
-    )
-    .unwrap();
-    let backend = FakePlatform::default();
-    backend.0.lock().unwrap().owned = true;
-    let mut engine = Engine::new(backend.clone(), paths).unwrap();
-    let agent = row(dir.path());
-    engine
-        .admission
-        .recover(job(&agent, true), Metric::Unavailable)
-        .unwrap();
-    engine.put(agent.clone(), None).unwrap();
-    (engine, backend, agent.id)
-}
-
-fn block_snapshot(backend: &FakePlatform) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (started, entered) = mpsc::channel();
-    let (release, blocked) = mpsc::channel();
-    backend.0.lock().unwrap().block_snapshot = Some((started, blocked));
-    (entered, release)
-}
-
-#[test]
-fn stop_preempts_a_blocked_eviction_and_registers_its_late_checkpoint() {
-    let dir = TempDir::new().unwrap();
-    let (mut engine, backend, id) = eviction_fixture(&dir, false);
-    let (entered, release) = block_snapshot(&backend);
-    engine.start_eviction(&id).unwrap();
-    entered.recv_timeout(Duration::from_secs(1)).unwrap();
-    let (reply, stopped) = mpsc::channel();
-    engine.dispatch(1, "stop", json!({"id": id}), reply);
-    let requested_at = engine.start.elapsed();
-    engine.drain_work(work::STOP_PREEMPT - Duration::from_millis(1));
-    assert!(stopped.try_recv().is_err());
-    engine.drain_work(requested_at + work::STOP_PREEMPT);
-    while engine.flights.contains_key(&id) {
-        engine.await_completion();
-    }
-    assert!(matches!(stopped.try_recv(), Ok(Ok(Reply::Value(value))) if value["state"] == "Done"));
-    assert_eq!(backend.0.lock().unwrap().terminated, 1);
-    assert!(engine.detached_evictions.contains_key(&id));
-    release.send(()).unwrap();
-    engine.await_work();
-    assert_eq!(engine.get(&id).unwrap().state, AgentState::Done);
-    assert!(engine.store.has_snapshot(&id, 1).unwrap());
-    assert!(!engine.detached_evictions.contains_key(&id));
-}
-
-#[test]
-fn stop_accepts_eviction_completion_before_its_preemption_deadline() {
-    let dir = TempDir::new().unwrap();
-    let (mut engine, backend, id) = eviction_fixture(&dir, false);
-    let (entered, release) = block_snapshot(&backend);
-    engine.start_eviction(&id).unwrap();
-    entered.recv_timeout(Duration::from_secs(1)).unwrap();
-    let (reply, stopped) = mpsc::channel();
-    engine.dispatch(1, "stop", json!({"id": id}), reply);
-
-    release.send(()).unwrap();
-    engine.await_work();
-
-    assert!(matches!(stopped.try_recv(), Ok(Ok(Reply::Value(value))) if value["state"] == "Done"));
-    assert_eq!(backend.0.lock().unwrap().terminated, 1);
-    assert!(!engine.flights.contains_key(&id));
-    assert!(!engine.detached_evictions.contains_key(&id));
-}
-
-#[test]
-fn stale_eviction_freeze_cannot_touch_a_resumed_run() {
-    let dir = TempDir::new().unwrap();
-    let (mut engine, backend, id) = eviction_fixture(&dir, false);
-    let old = engine.get(&id).unwrap().ownership.unwrap();
-    let (entered, paused) = mpsc::channel();
-    let (release, wait) = mpsc::channel();
-    backend.0.lock().unwrap().block_freeze = Some((entered, wait));
-    engine.start_eviction(&id).unwrap();
-    paused.recv_timeout(Duration::from_secs(1)).unwrap();
-
-    let (reply, stopped) = mpsc::channel();
-    engine.dispatch(1, "stop", json!({"id": id}), reply);
-    engine.drain_work(engine.start.elapsed() + work::STOP_PREEMPT);
-    while engine.flights.contains_key(&id) {
-        engine.await_completion();
-    }
-    assert!(matches!(stopped.try_recv(), Ok(Ok(Reply::Value(value))) if value["state"] == "Done"));
-    let (reply, resumed) = mpsc::channel();
-    engine.dispatch(1, "resume", json!({"id":id}), reply);
-    while engine.flights.contains_key(&id) {
-        engine.await_completion();
-    }
-    assert!(
-        matches!(resumed.try_recv(), Ok(Ok(Reply::Value(value))) if value["state"] == "Running")
-    );
-    let new = engine.get(&id).unwrap().ownership.unwrap();
-    assert_ne!(old, new);
-    release.send(()).unwrap();
-    engine.await_work();
-
-    assert!(!backend.0.lock().unwrap().frozen);
-    assert!(backend.freeze_children(&old, true).is_err());
-    assert!(backend.set_limits(&old, &Limits::default()).is_err());
-    assert!(backend.reclaim(&old, 1).is_err());
-    assert!(backend.terminate(&old, Duration::ZERO).is_err());
-    assert_eq!(engine.get(&id).unwrap().ownership, Some(new));
-}
-
-#[test]
-fn stop_upgrades_an_eviction_already_terminating() {
-    let dir = TempDir::new().unwrap();
-    let (mut engine, backend, id) = eviction_fixture(&dir, false);
-    let (entered, terminating) = mpsc::channel();
-    let (release, wait) = mpsc::channel();
-    backend.0.lock().unwrap().block_terminate = Some((entered, wait));
-    engine.start_eviction(&id).unwrap();
-    engine.await_completion();
-    terminating.recv_timeout(Duration::from_secs(1)).unwrap();
-    assert_eq!(
-        engine.store.agent(&id).unwrap().stop_intent.unwrap().state,
-        AgentState::Evicted
-    );
-
-    let (reply, stopped) = mpsc::channel();
-    engine.dispatch(1, "stop", json!({"id": id}), reply);
-    let saved = engine.store.agent(&id).unwrap().stop_intent.unwrap();
-    assert_eq!((saved.state, saved.checkpoint), (AgentState::Done, Some(1)));
-    release.send(()).unwrap();
-    engine.await_work();
-    assert!(matches!(stopped.try_recv(), Ok(Ok(Reply::Value(value))) if value["state"] == "Done"));
-    assert!(engine.admission.queue_position(&id).is_none());
-    engine.tick_at(Duration::from_secs(1)).unwrap();
-    engine.await_work();
-    assert_eq!(backend.0.lock().unwrap().started, 0);
-}
-
-#[test]
-fn restart_rechecks_policy_for_all_live_emergency_stops() {
-    for (started, pressure_full, allow, exited) in [
-        (false, false, true, false),
-        (true, false, true, false),
-        (true, true, false, false),
-        (true, true, true, false),
-        (false, false, false, true),
-        (true, false, false, true),
-    ] {
-        let dir = TempDir::new().unwrap();
-        let (mut engine, backend, id) = eviction_fixture(&dir, allow);
-        let mut agent = engine.get(&id).unwrap();
-        agent.stop_intent = Some(StopIntent {
-            state: AgentState::Evicted,
-            reason: "memory_emergency_no_checkpoint".into(),
-            checkpoint: None,
-            started,
-        });
-        engine.put(agent, None).unwrap();
-        drop(engine);
-        {
-            let mut state = backend.0.lock().unwrap();
-            state.pressure_full = pressure_full;
-            state.owned = !exited;
-            state.exited = exited;
-        }
-
-        let mut engine = Engine::new(backend.clone(), paths(&dir)).unwrap();
-        engine.await_work();
-        let agent = engine.get(&id).unwrap();
-        assert!(agent.stop_intent.is_none());
-        let terminated = pressure_full && allow && !exited;
-        assert_eq!(
-            backend.0.lock().unwrap().terminated,
-            usize::from(terminated)
-        );
-        if exited || terminated {
-            assert_eq!(agent.state, AgentState::Evicted);
-        } else {
-            assert_eq!(agent.state, AgentState::Running);
-            assert_eq!(
-                agent.reason.as_deref(),
-                Some("emergency_eviction_cancelled")
-            );
-        }
-    }
-}
-
-#[test]
-fn emergency_rechecks_pressure_after_waiting_to_terminate() {
-    let dir = TempDir::new().unwrap();
-    let (mut engine, backend, id) = eviction_fixture(&dir, true);
-    let (entered, waiting) = mpsc::channel();
-    let (release, acquire) = mpsc::channel();
-    {
-        let mut state = backend.0.lock().unwrap();
-        state.pressure_full = true;
-        state.block_before_terminate = Some((entered, acquire));
-    }
-    let mut agent = engine.get(&id).unwrap();
-    agent.stop_intent = Some(StopIntent {
-        state: AgentState::Evicted,
-        reason: "memory_emergency_no_checkpoint".into(),
-        checkpoint: None,
-        started: true,
-    });
-    engine.put(agent.clone(), None).unwrap();
-    engine.queue_stop(agent, &mut Vec::new()).unwrap();
-    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
-    backend.0.lock().unwrap().pressure_full = false;
-    release.send(()).unwrap();
-    engine.await_work();
-    assert_eq!(engine.get(&id).unwrap().state, AgentState::Running);
-    assert_eq!(backend.0.lock().unwrap().terminated, 0);
-}
-
-#[test]
-fn emergency_stop_marks_started_before_terminating() {
-    let dir = TempDir::new().unwrap();
-    let (mut engine, backend, id) = eviction_fixture(&dir, true);
-    let (entered, terminating) = mpsc::channel();
-    let (release, wait) = mpsc::channel();
-    {
-        let mut state = backend.0.lock().unwrap();
-        state.pressure_full = true;
-        state.block_terminate = Some((entered, wait));
-    }
-    let mut agent = engine.get(&id).unwrap();
-    agent.stop_intent = Some(StopIntent {
-        state: AgentState::Evicted,
-        reason: "memory_emergency_no_checkpoint".into(),
-        checkpoint: None,
-        started: false,
-    });
-    engine.put(agent.clone(), None).unwrap();
-    engine.queue_stop(agent, &mut Vec::new()).unwrap();
-    terminating.recv_timeout(Duration::from_secs(1)).unwrap();
-    assert!(
-        engine
-            .store
-            .agent(&id)
-            .unwrap()
-            .stop_intent
-            .unwrap()
-            .started
-    );
-    backend.0.lock().unwrap().pressure_full = false;
-    release.send(()).unwrap();
-    engine.await_work();
-    assert_eq!(engine.get(&id).unwrap().state, AgentState::Evicted);
-}
-
-#[test]
-fn eviction_checkpoint_failure_freezes_and_retries_by_default() {
-    let dir = TempDir::new().unwrap();
-    let (mut engine, backend, id) = eviction_fixture(&dir, false);
-    {
-        let mut state = backend.0.lock().unwrap();
-        state.pressure_full = true;
-        state.fail_snapshot = true;
-    }
-    engine.start_monitor(engine.get(&id).unwrap()).unwrap();
-    engine.await_work();
-    for tick in [0, 2, 4] {
-        engine.start = Instant::now() - Duration::from_secs(tick);
-        engine.tick().unwrap();
-        engine.await_work();
-    }
-    let agent = engine.get(&id).unwrap();
-    assert_eq!(agent.state, AgentState::Throttled);
-    assert_eq!(agent.reason.as_deref(), Some("eviction_checkpoint_failed"));
-    assert!(agent.stop_intent.is_none());
-    assert!(engine.admission.is_blocked());
-    {
-        let mut state = backend.0.lock().unwrap();
-        assert!(state.frozen);
-        assert_eq!(state.terminated, 0);
-        assert_eq!(state.snapshots, 1);
-        state.fail_snapshot = false;
-    }
-    engine.start = Instant::now() - Duration::from_secs(8);
-    engine.tick().unwrap();
-    engine.await_work();
-    assert_eq!(engine.get(&id).unwrap().state, AgentState::Evicted);
-    assert!(engine.store.has_snapshot(&id, 2).unwrap());
-}
-
-#[test]
-fn eviction_snapshot_deadline_requires_critical_pressure_and_opt_in() {
-    for (critical, allow) in [(true, false), (false, true), (true, true)] {
-        let dir = TempDir::new().unwrap();
-        let (mut engine, backend, id) = eviction_fixture(&dir, allow);
-        backend.0.lock().unwrap().pressure_full = critical;
-        engine.tick().unwrap();
-        engine.await_work();
-        let (entered, release) = block_snapshot(&backend);
-        engine.start_eviction(&id).unwrap();
-        let submitted_at = engine.start.elapsed();
-        entered.recv_timeout(Duration::from_secs(1)).unwrap();
-        engine.drain_work(work::EVICT_SNAPSHOT_DEADLINE - Duration::from_millis(1));
-        assert!(!engine.detached_evictions.contains_key(&id));
-        engine.drain_work(submitted_at + work::EVICT_SNAPSHOT_DEADLINE);
-        while engine.flights.contains_key(&id) {
-            engine.await_completion();
-        }
-        let agent = engine.get(&id).unwrap();
-        if critical && allow {
-            assert_eq!(agent.state, AgentState::Evicted);
-            assert_eq!(
-                agent.reason.as_deref(),
-                Some("memory_emergency_no_checkpoint")
-            );
-            let events = engine.store.events(0).unwrap();
-            assert!(events.iter().any(|(_, event)| {
-                event.reason.as_deref() == Some("memory_emergency_no_checkpoint")
-                    && event.snapshot.is_none()
-            }));
-        } else {
-            assert!(agent.ownership.is_some());
-            assert!(agent.stop_intent.is_none());
-            assert_eq!(agent.state, AgentState::Throttled);
-            assert_eq!(agent.reason.as_deref(), Some("eviction_checkpoint_failed"));
-            assert!(backend.0.lock().unwrap().frozen);
-        }
-        release.send(()).unwrap();
-        engine.await_work();
-        assert!(engine.store.has_snapshot(&id, 1).unwrap());
-    }
-}
-
-#[test]
-fn opted_in_critical_eviction_can_stop_after_a_snapshot_error() {
-    let dir = TempDir::new().unwrap();
-    let (mut engine, backend, id) = eviction_fixture(&dir, true);
-    {
-        let mut state = backend.0.lock().unwrap();
-        state.pressure_full = true;
-        state.fail_snapshot = true;
-    }
-    engine.tick().unwrap();
-    engine.await_work();
-    engine.start_eviction(&id).unwrap();
-    engine.await_work();
-    let agent = engine.get(&id).unwrap();
-    assert_eq!(agent.state, AgentState::Evicted);
-    assert_eq!(
-        agent.reason.as_deref(),
-        Some("memory_emergency_no_checkpoint")
-    );
-    assert_eq!(backend.0.lock().unwrap().terminated, 1);
-    assert!(!engine.store.has_snapshot(&id, 1).unwrap());
-}
-
-#[test]
 fn doctor_responds_while_an_attach_ownership_check_is_blocked() {
     let dir = TempDir::new().unwrap();
     let (mut engine, backend, id) = eviction_fixture(&dir, false);
@@ -1772,7 +1436,9 @@ fn agent_and_gate_decisions_and_retry_events_report_the_cgroup_bound() {
 }
 
 #[test]
-fn unreadable_cgroup_uses_host_bounds_for_headroom_and_admission() {
+fn domain_metrics_unavailable_refuses_admission_and_reports_reason() {
+    // D98 (authorized v0.1 expectation change): an unreadable
+    // required domain fails closed — no host-bounds fallback.
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);
     paths.prepare().unwrap();
@@ -1780,23 +1446,88 @@ fn unreadable_cgroup_uses_host_bounds_for_headroom_and_admission() {
     backend.0.lock().unwrap().cgroup_error = true;
     let mut engine = Engine::new(backend, paths).unwrap();
     let sample = engine.admission_memory();
+    assert!(sample.domain_metrics_unavailable());
     let decision = engine.admission.check_memory(&sample, None);
-    assert_eq!(decision.a_bound, MemoryBound::MemAvailable);
-    assert_eq!(decision.a_bytes, i128::from(7000 * MB));
-    assert_eq!(decision.total.bound, MemoryBound::MemTotal);
-    assert_eq!(decision.total.bytes, 8000 * MB);
-    assert_eq!(decision.h_bytes, (1200 * MB) as f64);
-    assert_eq!(decision.max_admittable_bytes, i128::from(6800 * MB));
-    assert!(decision.fits());
+    assert_eq!(decision.a_bound, MemoryBound::Unavailable);
+    assert!(!decision.fits(), "unavailable domain must refuse admission");
     assert!(engine.logged_cgroup_fallback);
-    engine.record_admission("admission", None, "admitted", &decision);
+    engine.record_admission("admission", None, "domain_metrics_unavailable", &decision);
     let events = engine.store.events(0).unwrap();
-    assert!(events[0]
+    let fallback = events[0]
         .1
         .admission_fallback_reason
-        .as_ref()
-        .unwrap()
-        .contains("memory.current"));
+        .as_deref()
+        .expect("fallback reason");
+    assert!(
+        fallback.starts_with("domain_metrics_unavailable"),
+        "{fallback}"
+    );
+    assert!(fallback.contains("memory.current"), "{fallback}");
+}
+
+#[test]
+fn domain_metrics_unavailable_queues_run_and_gate_until_measurement_recovers() {
+    // ADDENDUM 5 regression: cgroup_error -> run queues with reason
+    // domain_metrics_unavailable and gate.acquire waits (neither
+    // spawns); after the error clears both proceed exactly once;
+    // a running agent survives a later measurement failure.
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[gate.build]\nmatch=[]\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().cgroup_error = true;
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut agent = row(dir.path());
+    agent.state = AgentState::Queued;
+    agent.ownership = None;
+    engine.put(agent.clone(), None).unwrap();
+    engine.enqueue(&agent).unwrap();
+    engine.await_work();
+    let queued = engine.get(&agent.id).unwrap();
+    assert_eq!(
+        queued.state,
+        AgentState::Queued,
+        "run must queue while metrics unavailable"
+    );
+    assert_eq!(
+        queued.reason.as_deref(),
+        Some("domain_metrics_unavailable"),
+        "{queued:?}"
+    );
+    assert_eq!(backend.0.lock().unwrap().started, 0, "nothing may spawn");
+    assert_eq!(
+        call(
+            &mut engine,
+            1,
+            "gate.acquire",
+            json!({"class":"build","argv":["cargo","build"],"cwd":dir.path()})
+        )["status"],
+        "waiting",
+        "gate must wait while metrics unavailable"
+    );
+
+    // Measurement recovers: tick retries proceed exactly once.
+    backend.0.lock().unwrap().cgroup_error = false;
+    engine.tick().unwrap();
+    engine.await_work();
+    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
+    assert_eq!(backend.0.lock().unwrap().started, 1, "exactly one launch");
+    assert_eq!(
+        call(&mut engine, 1, "gate.poll", json!({}))["status"],
+        "granted",
+        "gate proceeds once measurement recovers"
+    );
+    engine.disconnect(1);
+
+    // A later measurement failure never stops running work.
+    backend.0.lock().unwrap().cgroup_error = true;
+    engine.tick().unwrap();
+    assert_eq!(
+        engine.get(&agent.id).unwrap().state,
+        AgentState::Running,
+        "running workloads survive measurement failure"
+    );
 }
 
 #[test]
@@ -3147,93 +2878,6 @@ fn duplicate_run_request_returns_the_same_agent_after_restart() {
 }
 
 #[test]
-fn repeated_restore_request_reuses_the_saved_checkpoint_after_restart() {
-    let dir = TempDir::new().unwrap();
-    let paths = paths(&dir);
-    paths.prepare().unwrap();
-    let backend = FakePlatform::default();
-    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
-    let mut agent = row(dir.path());
-    agent.ownership = None;
-    agent.state = AgentState::Done;
-    engine.put(agent.clone(), None).unwrap();
-    engine.store.snapshot(&agent.id, 1, &timestamp()).unwrap();
-    let params = json!({"id":agent.id, "cp":1, "request_id":"restore-fixture"});
-    assert_eq!(
-        call(&mut engine, 1, "restore", params.clone()),
-        json!({"saved":2})
-    );
-    drop(engine);
-
-    backend.0.lock().unwrap().fail_restore = true;
-    let mut engine = Engine::new(backend, paths).unwrap();
-    assert_eq!(call(&mut engine, 2, "restore", params), json!({"saved":2}));
-}
-
-#[test]
-fn restart_finishes_a_restore_whose_worker_applied_it_before_receipt_commit() {
-    let dir = TempDir::new().unwrap();
-    let paths = paths(&dir);
-    paths.prepare().unwrap();
-    let backend = FakePlatform::default();
-    backend.0.lock().unwrap().preserved_restore_paths = vec![PathBuf::from("late-edit")];
-    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
-    let mut agent = row(dir.path());
-    agent.ownership = None;
-    agent.state = AgentState::Done;
-    engine.put(agent.clone(), None).unwrap();
-    engine.store.snapshot(&agent.id, 1, &timestamp()).unwrap();
-
-    let request_id = "restore-interrupted";
-    // Run exactly the worker's portion and drop the scheduler before it can
-    // commit the state event and RPC result.
-    backend
-        .restore(
-            dir.path(),
-            &agent.id,
-            1,
-            &[],
-            &engine.store.checkpoint_registration(&agent.id),
-            |update| {
-                engine
-                    .store
-                    .journal_restore(&agent.id, Some(request_id), 1, update)
-            },
-        )
-        .unwrap();
-    assert!(engine.store.events(0).unwrap().is_empty());
-    assert!(engine.store.pending_restore(&agent.id).unwrap().is_some());
-    drop(engine);
-
-    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
-    let params = json!({"id":agent.id, "cp":1, "request_id":request_id});
-    for _ in 0..2 {
-        assert_eq!(
-            call(&mut engine, 1, "restore", params.clone()),
-            json!({"saved":2,"preserved":["late-edit"]})
-        );
-    }
-    assert!(request(
-        &mut engine,
-        "restore",
-        json!({"id":agent.id, "cp":2, "request_id":request_id})
-    )
-    .is_err());
-    assert_eq!(backend.0.lock().unwrap().restores, 1);
-    assert!(engine.store.pending_restore(&agent.id).unwrap().is_none());
-    assert!(!engine.store.has_snapshot(&agent.id, 3).unwrap());
-    let events = engine.store.events(0).unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].1.reason.as_deref(), Some("checkpoint_restored"));
-    assert!(events[0]
-        .1
-        .diagnostic
-        .as_deref()
-        .unwrap()
-        .contains("late-edit"));
-}
-
-#[test]
 fn repeated_resume_request_does_not_relaunch_an_agent_stopped_since_the_request() {
     let dir = TempDir::new().unwrap();
     let (mut engine, backend, id, release) = blocked_launch(&dir);
@@ -3256,122 +2900,6 @@ fn repeated_resume_request_does_not_relaunch_an_agent_stopped_since_the_request(
         AgentState::Done
     );
     assert_eq!(backend.0.lock().unwrap().started, 1);
-}
-
-#[test]
-fn restore_failure_keeps_autosnapshot_in_sqlite() {
-    let dir = TempDir::new().unwrap();
-    let paths = paths(&dir);
-    paths.prepare().unwrap();
-    let backend = FakePlatform::default();
-    backend.0.lock().unwrap().fail_restore = true;
-    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
-    let mut agent = row(dir.path());
-    agent.ownership = None;
-    agent.state = AgentState::Done;
-    engine.put(agent.clone(), None).unwrap();
-    engine.store.snapshot(&agent.id, 1, &timestamp()).unwrap();
-
-    let params = json!({"id": agent.id, "cp": 1, "request_id": "before-journal"});
-    assert!(request(&mut engine, "restore", params.clone()).is_err());
-    drop(engine);
-    let reopened = Store::open(&paths.state.join("vivarium.sqlite3")).unwrap();
-    assert!(reopened.has_snapshot(&agent.id, 2).unwrap());
-    assert!(reopened.events(0).unwrap().is_empty());
-    drop(reopened);
-
-    backend.0.lock().unwrap().fail_restore = false;
-    let mut engine = Engine::new(backend, paths).unwrap();
-    assert_eq!(call(&mut engine, 1, "restore", params), json!({"saved": 2}));
-    assert!(!engine.store.has_snapshot(&agent.id, 3).unwrap());
-}
-
-#[test]
-fn restore_recovery_retries_after_index_lock_clears_and_hides_the_lock_path() {
-    let dir = TempDir::new().unwrap();
-    let paths = paths(&dir);
-    paths.prepare().unwrap();
-    let backend = FakePlatform::default();
-    let mut engine = Engine::new(backend.clone(), paths.clone()).unwrap();
-    let mut agent = row(dir.path());
-    agent.ownership = None;
-    agent.state = AgentState::Done;
-    engine.put(agent.clone(), None).unwrap();
-    engine
-        .store
-        .prepare_restore(
-            &agent.id,
-            Some("locked"),
-            1,
-            &RestorePlan {
-                saved: 2,
-                before: "before".into(),
-                after: "after".into(),
-                after_index: None,
-                checkout_ready: None,
-            },
-        )
-        .unwrap();
-    {
-        let mut state = backend.0.lock().unwrap();
-        state.restores = 1;
-        state.restore_index_locked = true;
-    }
-    drop(engine);
-
-    let mut engine = Engine::new(backend.clone(), paths).unwrap();
-    assert_eq!(backend.0.lock().unwrap().restore_recovery_attempts, 1);
-    let params = json!({"id": agent.id, "cp": 1, "request_id": "locked"});
-    let Err(err) = request(&mut engine, "restore", params.clone()) else {
-        panic!("expected a restore error");
-    };
-    assert_eq!(err.message, "failed to restore the checkpoint");
-    assert!(engine.store.pending_restore(&agent.id).unwrap().is_some());
-    assert!(engine.store.events(0).unwrap().is_empty());
-
-    let retry = engine.restore_retries[&agent.id];
-    engine.tick_at(retry - Duration::from_millis(1)).unwrap();
-    engine.await_work();
-    assert_eq!(backend.0.lock().unwrap().restore_recovery_attempts, 2);
-    backend.0.lock().unwrap().restore_index_locked = false;
-    engine.tick_at(retry).unwrap();
-    engine.await_work();
-    assert_eq!(backend.0.lock().unwrap().restore_recovery_attempts, 3);
-    assert_eq!(call(&mut engine, 1, "restore", params), json!({"saved": 2}));
-    assert!(engine.store.pending_restore(&agent.id).unwrap().is_none());
-}
-
-pub(super) fn blocked_launch(
-    dir: &TempDir,
-) -> (
-    Engine<FakePlatform>,
-    FakePlatform,
-    AgentId,
-    mpsc::Sender<()>,
-) {
-    let paths = paths(dir);
-    paths.prepare().unwrap();
-    std::fs::write(
-        &paths.config,
-        "[admission]\nmax_agents=1\n[gate.build]\nmatch=[]\n",
-    )
-    .unwrap();
-    let (started, entered) = mpsc::channel();
-    let (release, blocked) = mpsc::channel();
-    let backend = FakePlatform::default();
-    {
-        let mut state = backend.0.lock().unwrap();
-        state.database = Some(paths.state.join("vivarium.sqlite3"));
-        state.block_launch = Some((started, blocked));
-    }
-    let mut engine = Engine::new(backend.clone(), paths).unwrap();
-    let mut agent = row(dir.path());
-    agent.ownership = None;
-    agent.state = AgentState::Queued;
-    engine.put(agent.clone(), None).unwrap();
-    engine.enqueue(&agent).unwrap();
-    entered.recv_timeout(Duration::from_secs(2)).unwrap();
-    (engine, backend, agent.id, release)
 }
 
 #[test]
@@ -3398,138 +2926,6 @@ fn pressure_ticks_continue_while_launch_is_blocked() {
     release.send(()).unwrap();
     engine.await_work();
     assert_eq!(engine.get(&id).unwrap().state, AgentState::Running);
-}
-
-#[test]
-fn stop_cancels_starting_and_terminates_work_already_released() {
-    let dir = TempDir::new().unwrap();
-    let (mut engine, backend, id, release) = blocked_launch(&dir);
-    let (reply, response) = mpsc::channel();
-    engine.dispatch(0, "stop", json!({"id": id}), reply);
-    assert!(response.try_recv().is_err());
-    let persisted = engine.store.agent(&id).unwrap();
-    assert_eq!(persisted.state, AgentState::Starting);
-    assert!(persisted.stop_intent.is_some());
-    assert_eq!(
-        engine.resume(&id, None).unwrap().state,
-        AgentState::Starting
-    );
-    let mut waiting = row(dir.path());
-    waiting.id = AgentId("waiting".into());
-    waiting.ownership = None;
-    waiting.state = AgentState::Queued;
-    engine.put(waiting.clone(), None).unwrap();
-    engine.enqueue(&waiting).unwrap();
-    assert_eq!(engine.admission.queue_position(&waiting.id), Some(1));
-    release.send(()).unwrap();
-    engine.await_work();
-    let Reply::Value(value) = response.try_recv().unwrap().unwrap() else {
-        panic!("expected stop response");
-    };
-    assert_eq!(value["state"], "Done");
-    assert!(engine.store.agent(&id).unwrap().ownership.is_none());
-    let state = backend.0.lock().unwrap();
-    assert_eq!(state.started, 1);
-    assert_eq!(state.terminated, 1);
-}
-
-#[test]
-fn restart_reverifies_durable_starting_record_without_launching_again() {
-    let dir = TempDir::new().unwrap();
-    let (engine, backend, id, release) = blocked_launch(&dir);
-    let paths = engine.paths.clone();
-    assert_eq!(engine.store.agent(&id).unwrap().state, AgentState::Starting);
-    drop(engine);
-    let mut recovered = Engine::new(backend.clone(), paths).unwrap();
-    recovered.await_work();
-    release.send(()).unwrap();
-    assert_eq!(recovered.get(&id).unwrap().state, AgentState::Running);
-    assert_eq!(backend.0.lock().unwrap().started, 1);
-    assert!(backend.0.lock().unwrap().verified > 0);
-    assert_eq!(state_reply(&mut recovered, "stop", &id), AgentState::Done);
-}
-
-#[test]
-fn failed_thaw_retries_and_out_of_band_freeze_is_reconciled() {
-    let dir = TempDir::new().unwrap();
-    let paths = paths(&dir);
-    paths.prepare().unwrap();
-    let backend = FakePlatform::default();
-    backend.0.lock().unwrap().owned = true;
-    let agent = row(dir.path());
-    let mut engine = Engine::new(backend.clone(), paths).unwrap();
-    engine.put(agent.clone(), None).unwrap();
-    engine.start_monitor(agent.clone()).unwrap();
-    engine.await_work();
-    let tick = |engine: &mut Engine<FakePlatform>, seconds| {
-        engine.start = Instant::now() - Duration::from_secs(seconds);
-        engine.tick().unwrap();
-        engine.await_work();
-    };
-
-    backend.0.lock().unwrap().cpu_critical = true;
-    tick(&mut engine, 1);
-    assert!(backend.0.lock().unwrap().frozen);
-    {
-        let mut state = backend.0.lock().unwrap();
-        state.cpu_critical = false;
-        state.fail_thaw = true;
-    }
-    tick(&mut engine, 2);
-    tick(&mut engine, 33);
-    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Throttled);
-    assert!(engine.store.events(0).unwrap().iter().any(|(_, event)| {
-        event.kind == "enforcement_failed"
-            && event.reason.as_deref() == Some("thaw_children: fixture could not thaw")
-    }));
-    backend.0.lock().unwrap().fail_thaw = false;
-    tick(&mut engine, 35);
-    assert!(!backend.0.lock().unwrap().frozen);
-    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
-
-    backend.0.lock().unwrap().frozen = true;
-    tick(&mut engine, 36); // observe drift
-    tick(&mut engine, 37); // reconcile it
-    assert!(!backend.0.lock().unwrap().frozen);
-    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Running);
-}
-
-#[test]
-fn repeated_memory_high_failures_coalesce_and_escalate() {
-    let dir = TempDir::new().unwrap();
-    let paths = paths(&dir);
-    paths.prepare().unwrap();
-    std::fs::write(&paths.config, "[pressure.memory]\nthrottle_max_s=60\n").unwrap();
-    let backend = FakePlatform::default();
-    {
-        let mut state = backend.0.lock().unwrap();
-        state.owned = true;
-        state.memory_errno = Some(libc::EBUSY);
-        state.available = Some(1000 * MB);
-    }
-    let agent = row(dir.path());
-    let mut engine = Engine::new(backend.clone(), paths).unwrap();
-    engine.put(agent.clone(), None).unwrap();
-    engine.start_monitor(agent.clone()).unwrap();
-    engine.await_work();
-    for tick in [1, 3, 6, 8, 9] {
-        let now = Duration::from_secs(tick);
-        engine.start = Instant::now() - now;
-        engine.tick_at(now).unwrap();
-        engine.await_work();
-    }
-    assert_eq!(backend.0.lock().unwrap().memory_writes, 3);
-    assert_eq!(engine.get(&agent.id).unwrap().state, AgentState::Evicted);
-    let failures: Vec<_> = engine
-        .store
-        .events(0)
-        .unwrap()
-        .into_iter()
-        .filter(|(_, event)| event.kind == "enforcement_failed")
-        .collect();
-    assert_eq!(failures.len(), 1);
-    assert_eq!(failures[0].1.count, Some(3));
-    assert_eq!(failures[0].1.errno, Some(libc::EBUSY));
 }
 
 #[test]
@@ -3617,4 +3013,106 @@ fn capped_launch_disables_swap_only_when_delegated_with_swap() {
         assert_eq!(state.launch_limits[0].memory_swap_max, expected);
         assert!(state.launch_limits[0].memory_max.is_some());
     }
+}
+#[test]
+fn capacity_policy_skipped_on_unavailable_sample() {
+    // F11 regression: with the reject capacity policy, an
+    // UNAVAILABLE sample (budget 0) must not terminalize waiting
+    // reservations; once measurement recovers the policy applies.
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(
+        &paths.config,
+        "[admission]\non_capacity_lost = \"reject\"\n",
+    )
+    .unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().cgroup_error = true;
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    engine
+        .store
+        .create_reservation(
+            crate::store::NewReservation {
+                id: Some("exec-f11".into()),
+                reserved_bytes: 9000 * MIB,
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    engine.reconcile_reservations();
+    let record = engine.store.reservation("exec-f11").unwrap().unwrap();
+    assert_eq!(
+        record.state,
+        vivarium_core::runtime_model::ReservationState::Queued,
+        "unavailable sample must skip the capacity policy: {record:?}"
+    );
+    backend.0.lock().unwrap().cgroup_error = false;
+    engine.reconcile_reservations();
+    let record = engine.store.reservation("exec-f11").unwrap().unwrap();
+    assert_eq!(
+        record.state,
+        vivarium_core::runtime_model::ReservationState::Rejected,
+        "oversized reservation rejected once measurement recovers: {record:?}"
+    );
+}
+
+pub(super) fn eviction_fixture(
+    dir: &TempDir,
+    allow_uncheckpointed: bool,
+) -> (Engine<FakePlatform>, FakePlatform, AgentId) {
+    let paths = paths(dir);
+    paths.prepare().unwrap();
+    std::fs::write(
+        &paths.config,
+        format!(
+            "allow_eviction_without_checkpoint={allow_uncheckpointed}\n[gate.build]\nmatch=[]\n"
+        ),
+    )
+    .unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().owned = true;
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let agent = row(dir.path());
+    engine
+        .admission
+        .recover(job(&agent, true), Metric::Unavailable)
+        .unwrap();
+    engine.put(agent.clone(), None).unwrap();
+    (engine, backend, agent.id)
+}
+
+pub(super) fn blocked_launch(
+    dir: &TempDir,
+) -> (
+    Engine<FakePlatform>,
+    FakePlatform,
+    AgentId,
+    mpsc::Sender<()>,
+) {
+    let paths = paths(dir);
+    paths.prepare().unwrap();
+    std::fs::write(
+        &paths.config,
+        "[admission]\nmax_agents=1\n[gate.build]\nmatch=[]\n",
+    )
+    .unwrap();
+    let (started, entered) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let backend = FakePlatform::default();
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.database = Some(paths.state.join("vivarium.sqlite3"));
+        state.block_launch = Some((started, blocked));
+    }
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut agent = row(dir.path());
+    agent.ownership = None;
+    agent.state = AgentState::Queued;
+    engine.put(agent.clone(), None).unwrap();
+    engine.enqueue(&agent).unwrap();
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    (engine, backend, agent.id, release)
 }

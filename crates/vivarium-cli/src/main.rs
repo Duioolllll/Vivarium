@@ -1,9 +1,12 @@
 mod config_cmd;
+mod exec_cmd;
 mod gate;
 mod init;
 mod linux;
+mod run_cmd;
 mod top;
 
+use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -48,6 +51,24 @@ enum Action {
         /// Relative cgroup CPU weight
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
         cpu_weight: Option<u32>,
+        /// Launch mode: terminal (tmux, default), stdio or pty
+        /// (DaemonSpawn under admission)
+        #[arg(long, value_enum)]
+        mode: Option<RunMode>,
+        /// Workload command for stdio/pty modes (provider cmd when omitted)
+        #[arg(last = true, num_args = 1.., allow_hyphen_values = true)]
+        command: Vec<OsString>,
+    },
+    /// Run a command in place under admission (same PID, no tmux)
+    Exec {
+        /// Configured agent (provider) name for admission
+        #[arg(long)]
+        agent: String,
+        /// External worktree the command runs in
+        #[arg(long)]
+        worktree: PathBuf,
+        #[arg(last = true, required = true, num_args = 1.., allow_hyphen_values = true)]
+        command: Vec<OsString>,
     },
     /// List agents
     Ls,
@@ -112,6 +133,13 @@ enum Prio {
     Background,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum RunMode {
+    Terminal,
+    Stdio,
+    Pty,
+}
+
 impl From<Prio> for Priority {
     fn from(value: Prio) -> Self {
         match value {
@@ -127,6 +155,16 @@ enum GateClass {
 }
 
 fn main() {
+    if let Some(result) = exec_cmd::scope_check_entrypoint() {
+        match result {
+            Ok(0) => return,
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("vivarium: {error:#}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(result) = vivarium_sys::pane_entrypoint() {
         if result.is_err() {
             eprintln!("vivarium: cannot prepare the agent environment");
@@ -145,6 +183,16 @@ fn main() {
 }
 
 fn execute(action: Action) -> Result<i32> {
+    // Exec handles probe argv with no daemon/env at all, and admitted
+    // argv through its own 75/78 exits; never reaches generic paths.
+    if let Action::Exec {
+        agent,
+        worktree,
+        command,
+    } = action
+    {
+        return exec_cmd::run(agent, worktree, command);
+    }
     let action = match action {
         Action::Init(args) => return init::run(args),
         Action::Config { edit } => return config_cmd::run(edit),
@@ -171,7 +219,8 @@ fn execute(action: Action) -> Result<i32> {
     let paths = Paths::from_env()?;
     if matches!(action, Action::Daemon) {
         paths.prepare()?;
-        Daemon::new(linux::Linux::new(&paths.runtime)?, paths).serve()?;
+        let slice = vivarium_daemon::configured_slice(&paths.config)?;
+        Daemon::new(linux::Linux::new(&paths.runtime, &slice)?, paths).serve()?;
         return Ok(0);
     }
     if let Action::Gate {
@@ -185,24 +234,48 @@ fn execute(action: Action) -> Result<i32> {
     match action {
         Action::Run {
             agent,
+            prio: _,
+            memory_reserve: _,
+            memory_max: _,
+            cpu_max: _,
+            cpu_weight: _,
+            mode,
+            command,
+        } if matches!(mode, Some(RunMode::Stdio | RunMode::Pty)) => {
+            let mode = if mode == Some(RunMode::Pty) {
+                "pty"
+            } else {
+                "stdio"
+            };
+            return run_cmd::run(agent, mode, command);
+        }
+        Action::Run {
+            agent,
             prio,
             memory_reserve,
             memory_max,
             cpu_max,
             cpu_weight,
-        } => print_agent(&lifecycle_call(
-            &paths.socket,
-            "run",
-            json!({
-                "agent": agent,
-                "priority": prio.map(Priority::from),
-                "memory_reserve_bytes": memory_reserve,
-                "memory_max_bytes": memory_max,
-                "cpu_max": cpu_max,
-                "cpu_weight": cpu_weight,
-                "repo": std::env::current_dir()?,
-            }),
-        )?),
+            mode: _,
+            command,
+        } => {
+            if !command.is_empty() {
+                bail!("a trailing command requires --mode stdio or --mode pty");
+            }
+            print_agent(&lifecycle_call(
+                &paths.socket,
+                "run",
+                json!({
+                    "agent": agent,
+                    "priority": prio.map(Priority::from),
+                    "memory_reserve_bytes": memory_reserve,
+                    "memory_max_bytes": memory_max,
+                    "cpu_max": cpu_max,
+                    "cpu_weight": cpu_weight,
+                    "repo": std::env::current_dir()?,
+                }),
+            )?)
+        }
         Action::Resume { id } => {
             print_agent(&lifecycle_call(&paths.socket, "resume", json!({"id":id}))?)
         }
@@ -325,8 +398,7 @@ fn lifecycle_call<T: serde::de::DeserializeOwned>(
     method: &str,
     mut params: Value,
 ) -> Result<T> {
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes)
+    let mut bytes = vivarium_sys::random_bytes(16)
         .map_err(|_| anyhow::anyhow!("cannot generate a request ID"))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -608,5 +680,70 @@ mod tests {
         assert!(
             Cli::try_parse_from(["vivarium", "gate", "--class", "other", "--", "cargo"]).is_err()
         );
+    }
+
+    #[test]
+    fn parses_exec_with_byte_argv() {
+        use clap::Parser as _;
+        use std::os::unix::ffi::OsStringExt;
+        let cli = Cli::try_parse_from([
+            "vivarium",
+            "exec",
+            "--agent",
+            "codex",
+            "--worktree",
+            "/wt",
+            "--",
+            "/bin/echo",
+            "-n",
+            "",
+            "a b",
+        ])
+        .unwrap();
+        let Action::Exec {
+            agent,
+            worktree,
+            command,
+        } = cli.command
+        else {
+            panic!("expected exec");
+        };
+        assert_eq!(agent, "codex");
+        assert_eq!(worktree, PathBuf::from("/wt"));
+        assert_eq!(command.len(), 4);
+        assert_eq!(command[3], "a b");
+        // Non-UTF-8 after `--` survives as bytes.
+        let args: Vec<OsString> = vec![
+            "vivarium".into(),
+            "exec".into(),
+            "--agent".into(),
+            "codex".into(),
+            "--worktree".into(),
+            "/wt".into(),
+            "--".into(),
+            "/bin/echo".into(),
+            OsString::from_vec(vec![0xff, 0xfe]),
+        ];
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Action::Exec { command, .. } = cli.command else {
+            panic!("expected exec");
+        };
+        assert_eq!(command[1].as_encoded_bytes(), &[0xff, 0xfe][..]);
+        for missing in [
+            &["vivarium", "exec", "--worktree", "/wt", "--", "x"][..],
+            &["vivarium", "exec", "--agent", "codex", "--", "x"][..],
+            &["vivarium", "exec", "--agent", "codex", "--worktree", "/wt"][..],
+            &[
+                "vivarium",
+                "exec",
+                "--agent",
+                "codex",
+                "--worktree",
+                "/wt",
+                "--",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(missing.iter().copied()).is_err());
+        }
     }
 }

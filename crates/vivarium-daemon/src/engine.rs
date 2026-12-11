@@ -1,6 +1,10 @@
+mod admission;
 mod detect;
 mod enforce;
+mod exec;
 mod gating;
+mod spawn;
+mod views;
 mod work;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -11,19 +15,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Local, SecondsFormat};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use vivarium_core::admission::{
-    Admission, AdmissionSample, AvailableMemory, Decision, Job, MemoryDecision, Reason,
-};
+use vivarium_core::admission::{Admission, AdmissionSample, Job, Reason};
+#[cfg(test)]
+use vivarium_core::config::AgentConfig;
 use vivarium_core::config::{
-    AdmissionConfig, AgentConfig, Config, ResourceSource, ResourceSources, MB, MIN_CPU_MAX_CORES,
-    MIN_MEMORY_MAX_MB,
+    Config, ResourceSource, ResourceSources, MB, MIN_CPU_MAX_CORES, MIN_MEMORY_MAX_MB,
 };
 use vivarium_core::gate::{BuildCgroup, BuildGate, BuildUsage};
-use vivarium_core::history::{
-    active_bound, quantile, BinaryIdentity, CommandSignature, SampleOutcome,
-};
+use vivarium_core::history::{BinaryIdentity, CommandSignature, SampleOutcome};
 use vivarium_core::pressure::PressureController;
 use vivarium_core::{
     AgentId, AgentState, Capabilities, CgroupUsage, Event, HostMemory, Limits, MemoryEvents,
@@ -37,12 +38,28 @@ use vivarium_sys::worktree::{
 use crate::integration::{
     binary_identity, executable, load_config, prepare_command, retire_shims, Paths, RETIRED_SHIMS,
 };
+use crate::providers::{PendingRestart, WorkFileStatus};
 use crate::rpc::{Message, Reply, RpcError, Socket};
 use crate::store::{Agent, FinishedSample, StopIntent, Store, Throttle};
 use work::{skip_busy, Busy, Flight, Workers};
 
+use admission::{
+    admission_reserve, agent_reserve, agent_signatures, automatic_reserve, cap_is_enforceable,
+    cpu_quota, estimate_from_store, job, manual_memory_max, prefer_cli, signature_string,
+};
+#[cfg(test)]
+use exec::exec_identity_matches;
+use exec::{
+    exec_params_hash, exec_refusal_detail, parse, prepare_exec, reservation_rpc, ExecPrepare,
+    PreparedExec,
+};
+
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const TERM_GRACE: Duration = Duration::from_secs(2);
+/// Scheduler ingress queue bound (messages).
+const SCHEDULER_CHANNEL_CAPACITY: usize = 128;
+/// Longest accepted TERM value (bytes) for attach.
+const MAX_TERM_LEN: usize = 128;
 
 /// Host operations beyond the resource-control methods shared in `Platform`.
 /// The executable supplies this adapter at its platform boundary.
@@ -51,17 +68,12 @@ pub trait Backend: Send + Sync + 'static {
     fn create_worktree(&self, repo: &Path, id: &AgentId, copy: &[String]) -> Result<PathBuf>;
     fn verify_worktree(
         &self,
-        repo: &Path,
-        id: &AgentId,
-        path: &Path,
-        setup_required: bool,
+        _repo: &Path,
+        _id: &AgentId,
+        _path: &Path,
+        _setup_required: bool,
     ) -> Result<()> {
-        Ok(vivarium_sys::worktree::verify_persisted(
-            repo,
-            id,
-            path,
-            setup_required,
-        )?)
+        bail!("worktree verification is unavailable")
     }
     /// Persist the checked ownership record before releasing the workload.
     fn launch(
@@ -91,16 +103,11 @@ pub trait Backend: Send + Sync + 'static {
     }
     fn snapshot(
         &self,
-        record: &OwnershipRecord,
-        copy: &[String],
-        registration: &dyn CheckpointRegistration,
+        _record: &OwnershipRecord,
+        _copy: &[String],
+        _registration: &dyn CheckpointRegistration,
     ) -> Result<u64> {
-        Ok(worktree::snapshot_registered(
-            &record.worktree,
-            &record.agent,
-            copy,
-            registration,
-        )?)
+        bail!("checkpoint snapshot is unavailable")
     }
     fn reconcile_checkpoints(
         &self,
@@ -115,23 +122,14 @@ pub trait Backend: Send + Sync + 'static {
     }
     fn restore(
         &self,
-        worktree: &Path,
-        id: &AgentId,
-        cp: u64,
-        copy: &[String],
-        registration: &dyn CheckpointRegistration,
-        mut journal: impl FnMut(RestoreUpdate<'_>) -> Result<()>,
+        _worktree: &Path,
+        _id: &AgentId,
+        _cp: u64,
+        _copy: &[String],
+        _registration: &dyn CheckpointRegistration,
+        _journal: impl FnMut(RestoreUpdate<'_>) -> Result<()>,
     ) -> Result<RestoreOutcome> {
-        Ok(worktree::restore_registered(
-            worktree,
-            id,
-            cp,
-            copy,
-            registration,
-            |update| {
-                journal(update).map_err(|err| vivarium_core::PlatformError::Other(err.to_string()))
-            },
-        )?)
+        bail!("checkpoint restore is unavailable")
     }
     fn recover_restore(
         &self,
@@ -171,10 +169,41 @@ pub trait Backend: Send + Sync + 'static {
                 Metric::Value(usage.memory_current)
             })
     }
+    /// Terminate every process in the owned cgroup at `group`
+    /// (absolute cgroup path). Default unavailable; the Linux
+    /// backend implements it over sys (D1 exec/spawn stop).
+    fn kill_cgroup(&self, _group: &str) -> Result<()> {
+        bail!("cgroup termination is unavailable")
+    }
     fn capture_pane(&self, _record: &OwnershipRecord) -> Result<String> {
         bail!("cannot read terminal output")
     }
     fn attach(&self, record: &OwnershipRecord, term: &str) -> Command;
+    /// Standalone placement probe for `vivarium exec` (ARCH section 2.1/2.6):
+    /// the frozen diagnostic code refusing this caller, if any. The
+    /// default refuses fail-closed; the Linux backend overrides it
+    /// with the sys probe.
+    fn exec_refusal(&self, _pid: u32, _program: &str) -> Option<&'static str> {
+        Some("domain_metrics_unavailable")
+    }
+    /// Positive-evidence end check for an InPlaceExec workload: the
+    /// recorded main process is gone/mismatched AND its cgroup is gone
+    /// or empty. The default never reports ended (fail-closed); the
+    /// Linux backend overrides it with the /proc + cgroupfs check.
+    /// Program exec'd (through the scope) as the DaemonSpawn
+    /// supervisor; must dispatch `--vivarium-supervise`.
+    fn supervisor_program(&self) -> std::path::PathBuf {
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("vivarium"))
+    }
+    fn exec_workload_ended(
+        &self,
+        _root_pid: Option<u32>,
+        _root_start_ticks: Option<u64>,
+        _boot_id: Option<&str>,
+        _cgroup: Option<&str>,
+    ) -> bool {
+        false
+    }
 }
 
 pub struct Launch<'a> {
@@ -221,6 +250,13 @@ pub struct Daemon<B> {
     paths: Paths,
 }
 
+/// Run the scheduler body catching panics: returns true when it
+/// panicked (B6: the caller exits the process instead of leaving
+/// a half-dead daemon that accepts but never schedules).
+fn scheduler_panicked<F: FnOnce()>(work: F) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err()
+}
+
 impl<B: Backend> Daemon<B> {
     pub fn new(backend: B, paths: Paths) -> Self {
         Self { backend, paths }
@@ -229,19 +265,29 @@ impl<B: Backend> Daemon<B> {
     pub fn serve(self) -> Result<()> {
         self.paths.prepare()?;
         let socket = Socket::bind(&self.paths.socket, &self.paths.runtime.join("daemon.lock"))?;
-        let (sender, messages) = crate::rpc::scheduler_channel(128);
+        let (sender, messages) = crate::rpc::scheduler_channel(SCHEDULER_CHANNEL_CAPACITY);
         let mut engine = Engine::new(self.backend, self.paths)?;
         let worker = std::thread::Builder::new()
             .name("vivarium-scheduler".into())
-            .spawn(move || engine.schedule(messages))?;
+            .spawn(move || {
+                // B6: a scheduler panic must not leave a half-dead
+                // daemon accepting connections that can never run.
+                if scheduler_panicked(|| engine.schedule(messages)) {
+                    eprintln!("vivarium: scheduler thread panicked; exiting");
+                    std::process::exit(1);
+                }
+            })?;
         let result = socket.serve(sender);
-        // On a listener failure, established clients might still hold the scheduler sender.
-        if result.is_ok() {
-            worker
-                .join()
-                .map_err(|_| anyhow!("scheduler has stopped"))?;
+        // Always join: scheduler exit (panic handled above, or the
+        // channel closing) is fatal to serve(), never silent.
+        let joined = worker.join();
+        if joined.is_err() {
+            anyhow::bail!("scheduler has stopped");
         }
-        result
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -298,115 +344,18 @@ struct Engine<B> {
     logged_cgroup_fallback: bool,
     tools_available: [bool; 2],
     last_slow_step: Option<Duration>,
+    /// Live DaemonSpawn workers by worker_id (reservation id).
+    /// Slice fixed at daemon startup (M-10 single source).
+    startup_slice: String,
+    slice_drift_logged: bool,
+    last_prune_at: i64,
+    spawns: HashMap<String, spawn::SpawnWorker>,
+    /// RPC client id -> attached spawn worker_id.
+    spawn_attachments: HashMap<u64, String>,
 }
 
 pub(crate) fn timestamp() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
-}
-
-fn job(agent: &Agent, delegated_memory: bool) -> Job {
-    Job {
-        id: agent.id.clone(),
-        priority: agent.priority,
-        expected_peak_bytes: Some(agent_reserve(agent, delegated_memory)),
-    }
-}
-
-fn agent_reserve(agent: &Agent, delegated_memory: bool) -> u64 {
-    admission_reserve(
-        agent.uncapped_estimate.unwrap_or(agent.estimate),
-        agent.memory_max,
-        agent.resource_sources,
-        cap_is_enforceable(agent, delegated_memory),
-    )
-}
-
-fn cap_is_enforceable(agent: &Agent, delegated_memory: bool) -> bool {
-    if agent.ownership.is_some() {
-        // A fallback process can still have a cgroup path. Older rows with
-        // no launch receipt cannot establish that the hard cap was applied.
-        agent.launch.as_ref().is_some_and(|launch| launch.scoped)
-    } else {
-        delegated_memory
-    }
-}
-
-fn automatic_reserve(sources: ResourceSources) -> bool {
-    matches!(
-        sources.memory_reserve,
-        ResourceSource::Auto | ResourceSource::History | ResourceSource::Default
-    )
-}
-
-fn manual_memory_max(sources: ResourceSources) -> bool {
-    matches!(
-        sources.memory_max,
-        ResourceSource::Cli | ResourceSource::Repo | ResourceSource::Global
-    )
-}
-
-fn admission_reserve(
-    estimate: u64,
-    memory_max: u64,
-    sources: ResourceSources,
-    delegated_memory: bool,
-) -> u64 {
-    if delegated_memory && automatic_reserve(sources) && manual_memory_max(sources) {
-        estimate.min(memory_max)
-    } else {
-        estimate
-    }
-}
-
-fn has_capacity_reason(agent: &Agent) -> bool {
-    agent
-        .reason
-        .as_deref()
-        .is_some_and(|reason| reason.starts_with(Reason::ReservationExceedsCapacity.as_str()))
-}
-
-fn signature_string(signature: &CommandSignature) -> Result<String> {
-    Ok(serde_json::to_string(&(&signature.repo, &signature.argv))?)
-}
-
-fn agent_signatures(repo: &Path, agent: &str, provider: &AgentConfig) -> Result<(String, String)> {
-    // Generated hook arguments contain a session ID. Only the configured argv
-    // identifies a command for history.
-    let command = CommandSignature::new(repo, std::slice::from_ref(&provider.cmd));
-    let signature = serde_json::to_string(&(&command.repo, agent, &command.argv))?;
-    Ok((signature, signature_string(&command)?))
-}
-
-fn prefer_cli<T>(cli: Option<T>, config: Option<T>, source: &mut ResourceSource) -> Option<T> {
-    if cli.is_some() {
-        *source = ResourceSource::Cli;
-        cli
-    } else {
-        config
-    }
-}
-
-fn cpu_quota(cores: f64, available: usize) -> Result<(u64, u64)> {
-    anyhow::ensure!(
-        cores.is_finite() && cores > 0.0,
-        "CPU max must be greater than zero"
-    );
-    anyhow::ensure!(
-        cores <= available as f64,
-        "CPU max exceeds the {available} available CPU cores"
-    );
-    // Linux requires both quota and period to be at least 1 ms and
-    // the period to be at most 1 s. Use a slower period for small quotas.
-    let period = (1000.0 / cores).ceil().max(100_000.0);
-    anyhow::ensure!(
-        period <= 1_000_000.0,
-        "CPU max is below the cgroup minimum of 0.001 cores"
-    );
-    Ok(((cores * period).floor().max(1000.0) as u64, period as u64))
-}
-
-fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
-    serde_json::from_value(params).map_err(|_| RpcError::invalid())
 }
 
 #[derive(Deserialize)]
@@ -463,6 +412,7 @@ impl<B: Backend> Engine<B> {
         let config = load_config(&paths.config, None)?;
         let mut store = Store::open(&paths.state.join("vivarium.sqlite3"))?;
         let mut admission = Admission::new(config.admission);
+        admission.set_aging_s(config.scheduler.aging_s);
         let docker = crate::docker::Tracker::recover(&mut store, &mut admission)?;
         let cores = backend.platform().cpu_cores();
         let backend = Arc::new(backend);
@@ -507,6 +457,11 @@ impl<B: Backend> Engine<B> {
             enforcement_events: HashMap::new(),
             stop_retry: HashMap::new(),
             memory_blocked: Arc::default(),
+            startup_slice: config.slice.clone(),
+            slice_drift_logged: false,
+            last_prune_at: 0,
+            spawns: HashMap::new(),
+            spawn_attachments: HashMap::new(),
             pressure_label: None,
             cpu_weight: None,
             cpu_max: None,
@@ -515,6 +470,7 @@ impl<B: Backend> Engine<B> {
         };
         engine.recover_builds()?;
         engine.recover(&config)?;
+        engine.recover_spawns()?;
         engine.reload_pending_history(Duration::ZERO);
         Ok(engine)
     }
@@ -599,6 +555,14 @@ impl<B: Backend> Engine<B> {
             }
         }
         for mut agent in agents.into_iter().filter(|a| a.ownership.is_none()) {
+            if agent.state == AgentState::Evicted && agent.pending_restart.is_none() {
+                // Rows from before W-4 carry no eviction work-file
+                // context; record it as unknown rather than guessing.
+                agent.pending_restart = Some(PendingRestart {
+                    work_files: WorkFileStatus::Unknown,
+                });
+                self.put(agent.clone(), None)?;
+            }
             if let Some(pending) = self.store.pending_restore(&agent.id)? {
                 if let Err(err) = self.recover_restore(&agent, pending.target, &pending.plan) {
                     eprintln!("vivarium: cannot finish restore for {}: {err:#}", agent.id);
@@ -625,6 +589,31 @@ impl<B: Backend> Engine<B> {
                     job(&agent, self.caps.delegated_memory),
                     AdmissionSample::UNAVAILABLE,
                 )?;
+            }
+        }
+        // Re-register live InPlaceExec reservations with admission
+        // accounting (F4: exactly once, in the Admission ledger —
+        // recover_reservations skips exec-* so nothing double-counts;
+        // tick reconciliation finishes the ledger entry on end
+        // evidence). Queued rows get a fresh ticket on replay.
+        for fields in self.store.in_place_ownerships()? {
+            let reservation_id = format!("exec-{}", fields.agent.0);
+            if let Some(record) = self.store.reservation(&reservation_id)? {
+                match record.state {
+                    vivarium_core::runtime_model::ReservationState::Reserved
+                    | vivarium_core::runtime_model::ReservationState::Starting
+                    | vivarium_core::runtime_model::ReservationState::Active => {
+                        let _ = self.admission.recover(
+                            Job {
+                                id: fields.agent.clone(),
+                                priority: vivarium_core::Priority::Interactive,
+                                expected_peak_bytes: Some(record.reserved_bytes),
+                            },
+                            Metric::Unavailable,
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(())
@@ -658,16 +647,48 @@ impl<B: Backend> Engine<B> {
         )
     }
 
+    #[cfg(test)]
     fn handle(&mut self, client: u64, method: &str, params: Value) -> Result<Reply, RpcError> {
+        self.handle_with_fds(client, method, params, Vec::new(), None)
+    }
+
+    fn handle_with_fds(
+        &mut self,
+        client: u64,
+        method: &str,
+        params: Value,
+        fds: Vec<std::os::fd::OwnedFd>,
+        peer_pid: Option<u32>,
+    ) -> Result<Reply, RpcError> {
         let value = match method {
-            "ls" | "top" => json!(self
-                .agents
-                .values()
-                .map(|agent| self.view(agent))
-                .collect::<Vec<_>>()),
+            "ls" | "top" => {
+                let mut views: Vec<AgentView> =
+                    self.agents.values().map(|agent| self.view(agent)).collect();
+                views.extend(self.exec_views());
+                json!(views)
+            }
             "events.follow" => {
                 let Follow { after } = parse(params)?;
                 return Ok(Reply::Follow(after.max(0)));
+            }
+            "exec.prepare" => {
+                let prepared =
+                    parse(params).and_then(|request| self.exec_prepare(peer_pid, request))?;
+                return Ok(Reply::Value(prepared));
+            }
+            "worker.start" => {
+                return self.worker_start(client, params, fds, peer_pid);
+            }
+            "worker.signal" => {
+                let done = parse(params).and_then(|request| self.worker_signal(request))?;
+                return Ok(Reply::Value(done));
+            }
+            "worker.status" => {
+                let status = parse(params).and_then(|request| self.worker_status(request))?;
+                return Ok(Reply::Value(status));
+            }
+            "worker.attach_client" => {
+                return self.worker_attach_client(client, params, fds);
             }
             "gate.started" => {
                 self.start_build(client, parse(params)?)
@@ -766,7 +787,7 @@ impl<B: Backend> Engine<B> {
                 }),
         };
         agent.state = state;
-        agent.reason = Some(reason.into());
+        agent.set_reason(Some(reason.into()));
         agent.outcome = history.as_ref().map(|sample| sample.outcome);
         let ended = agent.ownership.is_none()
             && matches!(
@@ -804,97 +825,6 @@ impl<B: Backend> Engine<B> {
             eprintln!("vivarium: cannot remove PATH shims for {id}");
         }
         Ok(())
-    }
-
-    fn estimate(&self, signature: &CommandSignature, config: AdmissionConfig) -> Result<u64> {
-        let peaks: Vec<_> = self
-            .store
-            .samples(&signature_string(signature)?)?
-            .into_iter()
-            .map(|sample| sample.peak_bytes)
-            .collect();
-        Ok(config.estimate_bytes(quantile(&peaks, config.estimate_quantile)))
-    }
-
-    fn agent_estimate(
-        &self,
-        agent: &str,
-        repo: &Path,
-        config: &Config,
-        provider: &AgentConfig,
-        capacity: u64,
-        binary: Option<&BinaryIdentity>,
-    ) -> Result<(u64, ResourceSource)> {
-        let (signature, legacy) = agent_signatures(repo, agent, provider)?;
-        let peaks = self.store.agent_peaks(&signature, &legacy)?;
-        let quantile = quantile(&peaks, config.admission.estimate_quantile);
-        let bound = if let Some(binary) = binary.filter(|_| capacity > 0) {
-            active_bound(
-                self.store
-                    .bound_samples(&signature, binary, config.history.limited_ttl_runs)?,
-                config.history,
-                chrono::Utc::now().timestamp(),
-                capacity,
-                None,
-            )
-        } else {
-            None
-        };
-        let estimate = match (quantile, bound) {
-            (_, Some(bound)) => {
-                let inflated = config.admission.inflate_bytes(bound.bytes);
-                if bound.capped || inflated > bound.cap {
-                    eprintln!("vivarium: memory history for {agent} reached its reservation cap. Review or set a manual memory max with --memory-max or memory_max_mb.");
-                }
-                let from_quantile = quantile.map_or(0, |peak| config.admission.inflate_bytes(peak));
-                config
-                    .admission
-                    .floor_bytes(from_quantile.max(inflated.min(bound.cap)))
-            }
-            (quantile, None) => config.admission.estimate_bytes(quantile),
-        };
-        let source = if quantile.is_some() || bound.is_some() {
-            ResourceSource::History
-        } else {
-            ResourceSource::Default
-        };
-        Ok((estimate, source))
-    }
-
-    fn legacy_uncapped_estimate(&self, agent: &Agent, config: &Config) -> Result<u64> {
-        let fallback = agent
-            .estimate
-            .max(config.admission.estimate_bytes(None))
-            .max(AdmissionConfig::default().estimate_bytes(None));
-        let Some(provider) = agent
-            .command
-            .as_ref()
-            .or_else(|| config.agents.get(&agent.provider))
-        else {
-            return Ok(fallback);
-        };
-        let capacity = self
-            .backend
-            .platform()
-            .host_memory()
-            .map_or(0, |host| host.total);
-        let binary = binary_identity(&agent.repo, &provider.cmd);
-        let (estimate, _) = self.agent_estimate(
-            &agent.provider,
-            &agent.repo,
-            config,
-            provider,
-            capacity,
-            binary.as_ref(),
-        )?;
-        Ok(fallback.max(estimate))
-    }
-
-    fn agent_for_run(&self, run: &Run) -> Option<&Agent> {
-        let request_id = run.request_id.as_ref()?;
-        self.agents
-            .values()
-            .find(|agent| agent.request_id.as_ref() == Some(request_id))
     }
 
     fn run_prepared(
@@ -1005,8 +935,8 @@ impl<B: Backend> Engine<B> {
                 sources.priority = ResourceSource::Default;
                 Priority::Interactive
             });
-        let mut random = [0u8; 6];
-        getrandom::getrandom(&mut random).map_err(|_| anyhow!("cannot generate an agent ID"))?;
+        let random =
+            vivarium_sys::random_bytes(6).map_err(|_| anyhow!("cannot generate an agent ID"))?;
         let id = AgentId(random.iter().map(|byte| format!("{byte:02x}")).collect());
         if self.agents.contains_key(&id) {
             bail!("agent ID collision, please retry");
@@ -1033,8 +963,10 @@ impl<B: Backend> Engine<B> {
             launch: None,
             outcome: None,
             reason: None,
+            capacity_reason: false,
             throttle: Throttle::default(),
             stop_intent: None,
+            pending_restart: None,
         };
         let job = job(&agent, self.caps.delegated_memory);
         self.ensure_admission_capacity(&sample, job.expected_peak_bytes)?;
@@ -1042,107 +974,6 @@ impl<B: Backend> Engine<B> {
         self.change(agent.clone(), AgentState::Queued, "admission", None)?;
         self.submit_admission(agent, job, sample)?;
         Ok(self.view(&self.get(&id)?))
-    }
-
-    fn ensure_admission_capacity(
-        &self,
-        sample: &AdmissionSample,
-        reservation: Option<u64>,
-    ) -> Result<()> {
-        let memory = self.admission.check_memory(sample, reservation);
-        if memory.exceeds_capacity(memory.r_new_bytes) {
-            return Err(RpcError::domain(memory.capacity_diagnostic()).into());
-        }
-        Ok(())
-    }
-
-    fn submit_admission(&mut self, agent: Agent, job: Job, sample: AdmissionSample) -> Result<()> {
-        let decision = self.admission.submit(job, sample)?;
-        self.finish_submission(agent, decision)
-    }
-
-    fn finish_submission(&mut self, agent: Agent, decision: Decision) -> Result<()> {
-        self.record_admission(
-            "admission",
-            Some(&agent.id),
-            decision.reason.as_str(),
-            &decision.memory,
-        );
-        if decision.admitted() {
-            self.apply_admission(decision)?;
-        } else {
-            self.update_queue_reason(agent, decision.reason, &decision.memory)?;
-        }
-        Ok(())
-    }
-
-    fn update_queue_reason(
-        &mut self,
-        agent: Agent,
-        reason: Reason,
-        memory: &MemoryDecision,
-    ) -> Result<bool> {
-        let display = if reason == Reason::ReservationExceedsCapacity {
-            format!("{} ({})", reason.as_str(), memory.capacity_diagnostic())
-        } else {
-            reason.as_str().into()
-        };
-        if agent.reason.as_deref() != Some(&display) {
-            let state = agent.state;
-            self.change(agent, state, &display, None)?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    fn record_admission(
-        &self,
-        kind: &str,
-        agent: Option<&AgentId>,
-        reason: &str,
-        memory: &MemoryDecision,
-    ) {
-        let event = Event {
-            ts: timestamp(),
-            agent: agent.cloned(),
-            kind: kind.into(),
-            reason: Some(reason.into()),
-            from: None,
-            to: None,
-            mem_mb: None,
-            snapshot: None,
-            count: None,
-            errno: None,
-            admission_memory: Some(AvailableMemory {
-                bytes: memory.a_bytes,
-                bound: memory.a_bound.clone(),
-            }),
-            admission_total: Some(memory.total.clone()),
-            admission_fallback_reason: memory.cgroup_fallback_reason.clone(),
-            diagnostic: (reason == Reason::ReservationExceedsCapacity.as_str())
-                .then(|| memory.capacity_diagnostic()),
-        };
-        if self.store.event(&event).is_err() {
-            eprintln!("vivarium: cannot record admission decision");
-        }
-    }
-
-    fn apply_admission(&mut self, decision: Decision) -> Result<()> {
-        let mut agent = self.get(&decision.id)?;
-        if !agent.state.treatment().requires_admission
-            || agent.ownership.is_some()
-            || self.flights.contains_key(&decision.id)
-        {
-            bail!("stored agent state does not match the queue");
-        }
-        agent.estimate = decision.memory.r_new_bytes;
-        if let Err(err) = self.start_launch(agent) {
-            self.admission.finish(&decision.id);
-            let agent = self.get(&decision.id)?;
-            self.change(agent, AgentState::Error, "launch_failed", None)?;
-            return Err(err);
-        }
-        Ok(())
     }
 
     fn check_current_ownership(&self, record: &OwnershipRecord) -> Result<Agent> {
@@ -1167,6 +998,18 @@ impl<B: Backend> Engine<B> {
             agent.estimate = agent_reserve(&agent, self.caps.delegated_memory);
             job(&agent, self.caps.delegated_memory)
         });
+        if intent.state == AgentState::Evicted {
+            // W-4: the re-admission launch decides session-resume vs
+            // process re-run; only the work-file status (from the
+            // eviction checkpoint) is recorded here.
+            agent.pending_restart = Some(PendingRestart {
+                work_files: if intent.checkpoint.is_some() {
+                    WorkFileStatus::PreservedByCheckpoint
+                } else {
+                    WorkFileStatus::Unknown
+                },
+            });
+        }
         self.change_with_history(
             agent,
             intent.state,
@@ -1279,6 +1122,13 @@ impl<B: Backend> Engine<B> {
         if agent.state != AgentState::Queued {
             self.next_generation(id);
             agent.stop_intent = None;
+            // W-4: a user restart is not a checkpoint recovery. Keep an
+            // eviction context already recorded for this restart.
+            if agent.pending_restart.is_none() {
+                agent.pending_restart = Some(PendingRestart {
+                    work_files: WorkFileStatus::NotApplicable,
+                });
+            }
             self.change(agent, AgentState::Queued, "user_resume", None)?;
             agent = self.get(id)?;
         } else if identified {
@@ -1300,7 +1150,7 @@ impl<B: Backend> Engine<B> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
-        if !valid_terminal || term.is_empty() || term.len() > 128 {
+        if !valid_terminal || term.is_empty() || term.len() > MAX_TERM_LEN {
             bail!("run attach from a valid terminal");
         }
         self.get(id)?.ownership.context("agent is not running")
@@ -1323,49 +1173,6 @@ impl<B: Backend> Engine<B> {
             self.trust_hook(&record.agent);
         }
         Ok(())
-    }
-
-    fn view(&self, agent: &Agent) -> AgentView {
-        let (lingering_build_count, lingering_build_memory_mb) = self.lingering_builds(&agent.id);
-        let sample = self
-            .metrics
-            .get(&agent.id)
-            .filter(|metrics| metrics.at.elapsed() <= SAMPLE_INTERVAL * 2);
-        AgentView {
-            id: agent.id.clone(),
-            agent: agent.provider.clone(),
-            state: agent.state,
-            priority: agent.priority,
-            memory_reserve_bytes: agent.estimate,
-            memory_max_bytes: agent.memory_max,
-            cpu_weight: agent.cpu_weight,
-            cpu_max: agent.cpu_max,
-            resource_sources: agent.resource_sources,
-            memory_mb: sample.map_or(Metric::Unavailable, |m| {
-                Metric::Value(m.sample.memory_current / MB)
-            }),
-            memory_peak_mb: sample.map_or(Metric::Unavailable, |m| mb(m.sample.memory_peak)),
-            cpu_percent: sample.map_or(Metric::Unavailable, |m| m.cpu_percent),
-            processes: sample.map_or(Metric::Unavailable, |m| m.sample.pids),
-            pressure: self.pressure_label.clone(),
-            outcome: agent.outcome,
-            reason: agent.reason.clone(),
-            lingering_build_count,
-            lingering_build_memory_mb,
-            gate_position: self
-                .tickets
-                .values()
-                .filter(|ticket| ticket.agent.as_ref() == Some(&agent.id))
-                .filter_map(|ticket| ticket.position)
-                .min(),
-        }
-    }
-}
-
-fn mb(metric: Metric<u64>) -> Metric<u64> {
-    match metric {
-        Metric::Value(n) => Metric::Value(n / MB),
-        Metric::Unavailable => Metric::Unavailable,
     }
 }
 

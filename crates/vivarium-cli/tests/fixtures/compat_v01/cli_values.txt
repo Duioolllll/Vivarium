@@ -1,0 +1,6 @@
+gate --class=build	# v0.1 crates/vivarium-cli/src/main.rs:126
+init --policy=balanced	# v0.1 crates/vivarium-cli/src/init/policy.rs:7
+init --policy=conservative	# v0.1 crates/vivarium-cli/src/init/policy.rs:6
+init --policy=performance	# v0.1 crates/vivarium-cli/src/init/policy.rs:8
+run --prio=background	# v0.1 crates/vivarium-cli/src/main.rs:112
+run --prio=interactive	# v0.1 crates/vivarium-cli/src/main.rs:111

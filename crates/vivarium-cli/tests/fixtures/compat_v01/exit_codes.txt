@@ -1,0 +1,7 @@
+0 success	# v0.1 crates/vivarium-cli/src/main.rs:138
+1 error	# v0.1 crates/vivarium-cli/src/main.rs:133
+128+signal gate_child_signal	# v0.1 crates/vivarium-cli/src/gate.rs:210
+2 usage	# v0.1 crates/vivarium-cli/src/init/mod.rs:62
+75 gate_tempfail	# v0.1 crates/vivarium-daemon/src/lib.rs:14
+attach-exit-code attach_passthrough	# v0.1 crates/vivarium-cli/src/main.rs:246
+child-code gate_passthrough	# v0.1 crates/vivarium-cli/src/gate.rs:209

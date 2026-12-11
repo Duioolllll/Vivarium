@@ -7,22 +7,6 @@ pub(super) struct Eviction {
     pub(super) applied_control: Arc<AtomicU8>,
 }
 
-/// Recorded scope inode must still match the cgroup at the
-/// recorded path (D1 stop gating; unset inode passes on identity).
-fn inode_matches(fields: &crate::store::OwnershipFields) -> bool {
-    match fields.cgroup_inode {
-        None => true,
-        Some(recorded) => {
-            fields
-                .cgroup
-                .as_deref()
-                .and_then(vivarium_sys::cgroup::inode_of)
-                .map(|inode| inode as i64)
-                == Some(recorded)
-        }
-    }
-}
-
 impl<B: Backend> Engine<B> {
     pub(crate) fn launch_reply(&mut self, view: AgentView, reply: Responder) {
         match self.flights.get_mut(&view.id) {
@@ -412,14 +396,33 @@ impl<B: Backend> Engine<B> {
                 self.admission.finish(id);
             }
             ReservationState::Starting | ReservationState::Active => {
-                if !super::super::exec::exec_identity_matches(&fields) || !inode_matches(&fields) {
+                // D1-F: root may already have exited while children
+                // keep running in the scope. Kill via the owned
+                // cgroup when (identity matches and the inode does
+                // not mismatch) OR (root is positively gone on this
+                // boot and the recorded inode still matches the
+                // live scope directory). Unknown/mismatched inode
+                // on the gone path stays a refusal; never pid-signal.
+                let effective = match fields.cgroup.as_deref() {
+                    Some(cgroup) if !cgroup.is_empty() => cgroup.to_owned(),
+                    _ => vivarium_sys::cgroup::agent_scope_path(
+                        &self.startup_slice,
+                        &vivarium_sys::tmux::unit(&fields.agent),
+                    )
+                    .ok_or_else(|| anyhow::anyhow!("exec cgroup unknown: refusing to stop {id}"))?,
+                };
+                let live_inode = vivarium_sys::cgroup::inode_of(&effective).map(|i| i as i64);
+                let inode_match =
+                    fields.cgroup_inode.is_some() && fields.cgroup_inode == live_inode;
+                let inode_mismatch =
+                    fields.cgroup_inode.is_some() && fields.cgroup_inode != live_inode;
+                let identity_ok =
+                    super::super::exec::exec_identity_matches(&fields) && !inode_mismatch;
+                let gone_ok = super::super::exec::exec_client_gone(&fields) && inode_match;
+                if !identity_ok && !gone_ok {
                     bail!("exec identity mismatch: refusing to stop {id}");
                 }
-                let cgroup = fields
-                    .cgroup
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("exec cgroup unknown: refusing to stop {id}"))?;
-                self.backend.kill_cgroup(&cgroup)?;
+                self.backend.kill_cgroup(&effective)?;
                 // No release here: reconcile_execs releases only on
                 // confirmed end (root gone + scope empty/absent).
             }

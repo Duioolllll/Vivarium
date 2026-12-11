@@ -147,7 +147,7 @@ pub(super) fn exec_identity_matches(fields: &crate::store::OwnershipFields) -> b
 /// /proc has no such pid, or the pid was reused (different start
 /// ticks). Read errors are not evidence. Used only with an
 /// empty/absent scope check (D2 fast sweep).
-fn exec_client_gone(fields: &crate::store::OwnershipFields) -> bool {
+pub(super) fn exec_client_gone(fields: &crate::store::OwnershipFields) -> bool {
     let Some(pid) = fields.root_pid.and_then(|pid| u32::try_from(pid).ok()) else {
         return false;
     };

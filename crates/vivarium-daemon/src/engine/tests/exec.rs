@@ -1182,3 +1182,84 @@ fn run_agent_behind_queued_exec_head_is_admitted_and_ticks_stay_ok() {
     sleeper.kill().unwrap();
     let _ = sleeper.wait();
 }
+
+#[test]
+fn stop_exec_root_gone_kills_scope_only_when_inode_matches() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    for (inode_delta, expect_kill) in [(0u64, true), (1u64, false)] {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        paths.prepare().unwrap();
+        std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+        let backend = FakePlatform::default();
+        let mut engine = Engine::new(backend.clone(), paths).unwrap();
+        let mut sleeper = Command::new("sleep")
+            .arg("30")
+            .env("VIVARIUM_OWNER_NONCE", "testnonce123")
+            .spawn()
+            .unwrap();
+        let params = json!({
+            "agent": "codex",
+            "worktree": dir.path(),
+            "pid": sleeper.id(),
+            "program": "/bin/cat",
+            "io_mode": "stdio",
+            "idempotency_key": "exec-rootgone-key",
+        });
+        let Reply::Value(prepared) = engine.handle(0, "exec.prepare", params).unwrap() else {
+            panic!("exec.prepare must return a value");
+        };
+        let agent_id = prepared["agent_id"].as_str().unwrap().to_string();
+        let agent = AgentId(agent_id.clone());
+        let fields = engine.store.ownership_fields(&agent).unwrap().unwrap();
+        // Point the recorded scope at the real root cgroup (inode
+        // available in tests) with the aligned nonce, mimicking a
+        // filled row whose root then exits leaving scope children.
+        engine
+            .store
+            .record_in_place_ownership(
+                &agent,
+                fields.generation,
+                "testnonce123",
+                fields.boot_id.as_deref().unwrap(),
+                sleeper.id(),
+                fields.root_start_ticks.unwrap() as u64,
+                "/",
+                fields.provider.as_deref().unwrap_or("codex"),
+                fields.signature.as_deref().unwrap_or(""),
+            )
+            .unwrap();
+        let live_inode = vivarium_sys::cgroup::inode_of("/").unwrap();
+        engine
+            .store
+            .fill_in_place_cgroup(&agent, "/", live_inode + inode_delta)
+            .unwrap();
+        sleeper.kill().unwrap();
+        let _ = sleeper.wait();
+
+        let stopped = request(&mut engine, "stop", json!({"id": agent_id}));
+        if expect_kill {
+            assert!(stopped.is_ok(), "{stopped:?}");
+            assert_eq!(backend.0.lock().unwrap().cgroup_kills, ["/".to_string()]);
+            backend.0.lock().unwrap().exec_ended = true;
+            engine.reconcile_execs();
+            let record = engine
+                .store
+                .reservation(&format!("exec-{agent_id}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.state, ReservationState::Released);
+        } else {
+            let err = stopped.unwrap_err();
+            assert!(err.message.contains("identity mismatch"), "{err:?}");
+            assert!(backend.0.lock().unwrap().cgroup_kills.is_empty());
+            let record = engine
+                .store
+                .reservation(&format!("exec-{agent_id}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.state, ReservationState::Starting);
+        }
+    }
+}

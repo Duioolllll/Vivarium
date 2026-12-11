@@ -1167,6 +1167,14 @@ fn d6_stale_client_disconnect_does_not_detach_reattached_worker() {
             None,
         )
         .unwrap();
+    // Mirrors Session::reconnect (cli run_cmd.rs): the new client
+    // attaches first, then the old Client is dropped, which the
+    // daemon observes as spawn_detached(old). The superseded
+    // client's attachment entry must already be gone.
+    assert!(
+        fx.engine.spawn_attachments.get(&7).is_none(),
+        "attach must drop the superseded client's attachment entry"
+    );
     // Disconnecting the superseded client must not detach the worker
     // or start the PTY hold timer.
     fx.engine.spawn_detached(7);

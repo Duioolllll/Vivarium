@@ -1263,3 +1263,118 @@ fn stop_exec_root_gone_kills_scope_only_when_inode_matches() {
         }
     }
 }
+
+#[test]
+fn exec_reject_policy_replay_refuses_and_ends_reservation() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(
+        &paths.config,
+        "[admission]\non_capacity_lost = \"reject\"\n[agents.codex]\nmemory_reserve_mb=256\n",
+    )
+    .unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(1400 * MB);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = exec_params(
+        dir.path(),
+        sleeper.id(),
+        "exec-reject-key",
+        Some("reject-token-1234"),
+    );
+    let Reply::Value(queued) = engine.handle(0, "exec.prepare", params.clone()).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(queued["state"], json!("queued"), "{queued}");
+    let agent_id = queued["agent_id"].as_str().unwrap().to_owned();
+    let agent = AgentId(agent_id.clone());
+
+    // Capacity collapses below the reserve (slice ceiling under
+    // the reserve); tick decide rejects and removes the ticket
+    // (store row remains for now).
+    backend.0.lock().unwrap().cgroup_limit = Some(empty_cgroup(128 * MIB));
+    engine.tick().unwrap();
+    assert_eq!(
+        engine.admission.queue_position(&agent),
+        None,
+        "reject policy must remove the exec ticket"
+    );
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.state,
+        ReservationState::Rejected,
+        "tick capacity policy already ended the row: {record:?}"
+    );
+
+    // Capacity returns; the replay must still refuse with the
+    // direct capacity shape (CLI exit 78), not loop forever on a
+    // generic terminal error.
+    backend.0.lock().unwrap().cgroup_limit = None;
+    backend.0.lock().unwrap().available = Some(7000 * MB);
+    let err = engine.handle(0, "exec.prepare", params).unwrap_err();
+    assert_eq!(
+        err.code,
+        vivarium_core::runtime_model::RpcErrorCode::Capacity.code(),
+        "{err:?}"
+    );
+    assert!(err.message.starts_with("capacity: "), "{}", err.message);
+    assert_eq!(
+        err.data.as_ref().and_then(|data| data["code"].as_str()),
+        Some("capacity"),
+        "{err:?}"
+    );
+    let record = engine
+        .store
+        .reservation(&format!("exec-{agent_id}"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        record.state.is_terminal(),
+        "rejected exec reservation must end, got {:?}",
+        record.state
+    );
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}
+
+#[test]
+fn exec_wait_policy_replay_stays_queued() {
+    use vivarium_core::runtime_model::ReservationState;
+
+    let dir = TempDir::new().unwrap();
+    let paths = paths(&dir);
+    paths.prepare().unwrap();
+    std::fs::write(&paths.config, "[agents.codex]\nmemory_reserve_mb=256\n").unwrap();
+    let backend = FakePlatform::default();
+    backend.0.lock().unwrap().available = Some(1400 * MB);
+    let mut engine = Engine::new(backend.clone(), paths).unwrap();
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let params = exec_params(
+        dir.path(),
+        sleeper.id(),
+        "exec-wait-key",
+        Some("wait-token-123456"),
+    );
+    let Reply::Value(queued) = engine.handle(0, "exec.prepare", params.clone()).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(queued["state"], json!("queued"), "{queued}");
+    engine.tick().unwrap();
+    let Reply::Value(again) = engine.handle(0, "exec.prepare", params).unwrap() else {
+        panic!("queued reply value");
+    };
+    assert_eq!(again["state"], json!("queued"), "{again}");
+    let rows = engine.store.reservations().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, ReservationState::Queued);
+    sleeper.kill().unwrap();
+    let _ = sleeper.wait();
+}

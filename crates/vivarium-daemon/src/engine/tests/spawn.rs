@@ -1197,3 +1197,39 @@ fn d6_stale_client_disconnect_does_not_detach_reattached_worker() {
         "PTY hold must start when the attached client disconnects"
     );
 }
+
+#[test]
+fn d5_sweep_terminalizes_stale_orphan_queued_spawn_row() {
+    use crate::store::NewReservation;
+    let mut fx = SpawnFixture::new();
+    fx.engine
+        .store
+        .create_reservation(
+            NewReservation {
+                id: Some("spawn-d5sweep".into()),
+                reserved_bytes: 268_435_456,
+                ttl_s: None,
+                lease_token_hash: None,
+                idempotency_key: None,
+                params_hash: None,
+            },
+            1000,
+        )
+        .unwrap();
+    // No live worker is tracked for the row and it is long stale:
+    // one sweep must terminalize it (Cancel -> Released).
+    fx.engine.reconcile_execs();
+    let record = fx
+        .engine
+        .store
+        .reservation("spawn-d5sweep")
+        .unwrap()
+        .expect("row exists");
+    assert!(
+        record.state.is_terminal(),
+        "sweep must terminalize stale orphan queued spawn, got {:?}",
+        record.state
+    );
+    fx.engine = Engine::new(fx.backend.clone(), fx.paths())
+        .expect("restart succeeds after sweep");
+}

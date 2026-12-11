@@ -509,12 +509,13 @@ impl<B: super::Backend> Engine<B> {
             Ok(claimed) => claimed,
             Err(_) => {
                 self.admission.finish(&worker.agent.clone());
-                let _ = self.store.fail_reservation(
-                    &worker.worker_id.clone(),
-                    Some(worker.generation),
-                    now,
-                    Some("spawn claim failed".into()),
-                );
+                if let Ok(Some(record)) = self.store.reservation(&worker.worker_id.clone()) {
+                    let _ = self.store.fail_or_cancel_reservation(
+                        &record,
+                        now,
+                        Some("spawn claim failed".into()),
+                    );
+                }
                 worker.finished = true;
                 return true;
             }

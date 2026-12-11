@@ -1174,7 +1174,7 @@ fn d6_stale_client_disconnect_does_not_detach_reattached_worker() {
     // daemon observes as spawn_detached(old). The superseded
     // client's attachment entry must already be gone.
     assert!(
-        fx.engine.spawn_attachments.get(&7).is_none(),
+        !fx.engine.spawn_attachments.contains_key(&7),
         "attach must drop the superseded client's attachment entry"
     );
     // Disconnecting the superseded client must not detach the worker

@@ -540,7 +540,7 @@ impl<B: Backend> Engine<B> {
                     Err(err) => {
                         self.admission.finish(&fields.agent);
                         if let Err(fail_err) = self.store.fail_or_cancel_reservation(
-                            &record,
+                            record,
                             now,
                             Some("exec claim failed".into()),
                         ) {

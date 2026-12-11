@@ -256,6 +256,7 @@ fn serve_conn(
 
 type MethodResult = std::result::Result<Value, (i64, String)>;
 
+#[allow(clippy::too_many_arguments)]
 fn handle(
     method: &str,
     params: Value,

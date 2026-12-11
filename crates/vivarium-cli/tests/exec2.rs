@@ -47,6 +47,7 @@ struct FakeDaemon {
     counter: Arc<Mutex<u64>>,
     stop: Arc<AtomicBool>,
     queue_hold: Arc<AtomicBool>,
+    status_refuse: Arc<AtomicBool>,
     status_calls: Arc<AtomicUsize>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -58,6 +59,7 @@ impl FakeDaemon {
         let counter = Arc::new(Mutex::new(0u64));
         let stop = Arc::new(AtomicBool::new(false));
         let queue_hold = Arc::new(AtomicBool::new(false));
+        let status_refuse = Arc::new(AtomicBool::new(false));
         let status_calls = Arc::new(AtomicUsize::new(0));
         let handle = Self::listen(
             runtime.to_path_buf(),
@@ -66,6 +68,7 @@ impl FakeDaemon {
             counter.clone(),
             stop.clone(),
             queue_hold.clone(),
+            status_refuse.clone(),
             status_calls.clone(),
         );
         Self {
@@ -74,6 +77,7 @@ impl FakeDaemon {
             counter,
             stop,
             queue_hold,
+            status_refuse,
             status_calls,
             handle: Some(handle),
         }
@@ -86,6 +90,7 @@ impl FakeDaemon {
         counter: Arc<Mutex<u64>>,
         stop: Arc<AtomicBool>,
         queue_hold: Arc<AtomicBool>,
+        status_refuse: Arc<AtomicBool>,
         status_calls: Arc<AtomicUsize>,
     ) -> thread::JoinHandle<()> {
         let listener = UnixListener::bind(&socket).unwrap();
@@ -96,15 +101,31 @@ impl FakeDaemon {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                let (workers, counter, runtime, queue_hold, status_calls) = (
+                let (
+                    workers,
+                    counter,
+                    runtime,
+                    queue_hold,
+                    status_refuse,
+                    status_calls,
+                ) = (
                     workers.clone(),
                     counter.clone(),
                     runtime.clone(),
                     queue_hold.clone(),
+                    status_refuse.clone(),
                     status_calls.clone(),
                 );
                 thread::spawn(move || {
-                    serve_conn(stream, runtime, workers, counter, queue_hold, status_calls)
+                    serve_conn(
+                        stream,
+                        runtime,
+                        workers,
+                        counter,
+                        queue_hold,
+                        status_refuse,
+                        status_calls,
+                    )
                 });
             }
         })
@@ -127,6 +148,7 @@ impl FakeDaemon {
             self.counter.clone(),
             self.stop.clone(),
             self.queue_hold.clone(),
+            self.status_refuse.clone(),
             self.status_calls.clone(),
         ));
     }
@@ -209,6 +231,7 @@ fn serve_conn(
     workers: Arc<Mutex<HashMap<String, FakeWorker>>>,
     counter: Arc<Mutex<u64>>,
     queue_hold: Arc<AtomicBool>,
+    status_refuse: Arc<AtomicBool>,
     status_calls: Arc<AtomicUsize>,
 ) {
     let mut reader = LineReader { buffer: Vec::new() };
@@ -231,6 +254,7 @@ fn serve_conn(
             &workers,
             &counter,
             &queue_hold,
+            &status_refuse,
             &status_calls,
         );
         let envelope = match response {
@@ -265,6 +289,7 @@ fn handle(
     workers: &Arc<Mutex<HashMap<String, FakeWorker>>>,
     counter: &Arc<Mutex<u64>>,
     queue_hold: &AtomicBool,
+    status_refuse: &AtomicBool,
     status_calls: &AtomicUsize,
 ) -> (MethodResult, Vec<OwnedFd>) {
     match method {
@@ -273,7 +298,7 @@ fn handle(
             Err(err) => (Err(err), Vec::new()),
         },
         "worker.status" => (
-            status_worker(params, workers, queue_hold, status_calls),
+            status_worker(params, workers, queue_hold, status_refuse, status_calls),
             Vec::new(),
         ),
         "worker.signal" => (signal_worker(params, workers), Vec::new()),
@@ -466,10 +491,18 @@ fn status_worker(
     params: Value,
     workers: &Arc<Mutex<HashMap<String, FakeWorker>>>,
     queue_hold: &AtomicBool,
+    status_refuse: &AtomicBool,
     status_calls: &AtomicUsize,
 ) -> MethodResult {
     status_calls.fetch_add(1, Ordering::Relaxed);
     let worker_id = lease_check(&params, workers)?;
+    if status_refuse.load(Ordering::Relaxed) {
+        return Err((
+            -32013,
+            "capacity: Reservation of 256.00 MiB exceeds admission capacity of 200.00 MiB."
+                .into(),
+        ));
+    }
     if queue_hold.load(Ordering::Relaxed) {
         return Ok(json!({
             "worker_id": worker_id,
@@ -931,4 +964,36 @@ fn d7_queued_pty_polls_slowly_and_sigint_exits_130() {
         Some(130),
         "SIGINT while queued must exit 128+2 promptly, got {status:?}"
     );
+}
+
+#[test]
+fn d9_cli_rejected_queue_exits_78_promptly() {
+    for mode in ["stdio", "pty"] {
+        let fx = Fixture::new();
+        fx.daemon.queue_hold.store(true, Ordering::Relaxed);
+        fx.daemon.status_refuse.store(true, Ordering::Relaxed);
+        let mut child = fx
+            .command(mode, &["/bin/cat"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("{mode} CLI must exit promptly when the queued spawn is rejected");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            status.code(),
+            Some(78),
+            "{mode} CLI must exit with the capacity-refusal code 78, got {status:?}"
+        );
+    }
 }

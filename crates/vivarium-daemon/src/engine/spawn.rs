@@ -257,7 +257,45 @@ impl<B: super::Backend> Engine<B> {
     }
 
     pub(super) fn worker_status(&mut self, request: WorkerRef) -> Result<Value, RpcError> {
-        let (_record, agent) = self.spawn_lease_check(&request.worker_id, &request.lease)?;
+        let (record, agent) = self.spawn_lease_check(&request.worker_id, &request.lease)?;
+        if record.state.is_terminal() {
+            // Terminal rows with a recorded exit answer exited; never-
+            // launched terminal rows (e.g. admission-rejected queued
+            // spawns) have no recoverable worker, so answer with the
+            // terminal refusal instead of "ownership row missing" —
+            // a waiting client must exit, not poll forever (R-D9).
+            if let Some((exit_code, signal, _raw)) = self
+                .store
+                .spawn_exit(&request.worker_id)
+                .map_err(public_error)?
+            {
+                return Ok(json!({
+                    "worker_id": request.worker_id,
+                    "agent_id": agent.0,
+                    "state": "exited",
+                    "exit_code": exit_code,
+                    "signal": signal,
+                }));
+            }
+            let diagnostic = record.diagnostic.clone().unwrap_or_default();
+            let detail = diagnostic
+                .strip_prefix("admission rejected: ")
+                .unwrap_or(&diagnostic);
+            if diagnostic.starts_with("admission rejected")
+                || detail.contains("exceeds admission capacity")
+            {
+                return Err(RpcError::with_data(
+                    vivarium_core::runtime_model::RpcErrorCode::Capacity.code(),
+                    format!("capacity: {detail}"),
+                    json!({"code": "capacity"}),
+                ));
+            }
+            return Err(RpcError::domain(if diagnostic.is_empty() {
+                "spawn reservation ended before launch".to_owned()
+            } else {
+                diagnostic
+            }));
+        }
         self.spawn_worker_or_recover(&request.worker_id, &agent)?;
         if let Some((exit_code, signal, _raw)) = self
             .store
@@ -574,18 +612,17 @@ impl<B: super::Backend> Engine<B> {
             if self.admission.is_admitted(&worker.agent) {
                 return self.promote_pending(worker, pending);
             }
+            let mut rejection: Option<String> = None;
             if self.admission.queue_position(&worker.agent).is_some() {
-                let admitted = self
-                    .admission
-                    .recheck(&worker.agent.clone(), sample)
-                    .is_some_and(|decision| decision.admitted());
-                if admitted {
+                let decision = self.admission.recheck(&worker.agent.clone(), sample);
+                if decision.as_ref().is_some_and(|decision| decision.admitted()) {
                     return self.promote_pending(worker, pending);
                 }
                 if self.admission.queue_position(&worker.agent).is_some() {
                     worker.pending = Some(pending);
                     return false;
                 }
+                rejection = decision.map(|decision| decision.memory.capacity_diagnostic());
             }
             // Rejected (ticket removed, never admitted) or never
             // submitted: terminalize instead of launching.
@@ -597,7 +634,10 @@ impl<B: super::Backend> Engine<B> {
                 vivarium_core::runtime_model::ReservationEvent::Cancel,
                 Some(worker.generation),
                 now,
-                Some("admission rejected: reservation exceeds capacity".into()),
+                Some(
+                    rejection
+                        .unwrap_or_else(|| "admission rejected: reservation exceeds capacity".into()),
+                ),
             );
             worker.finished = true;
             return true;

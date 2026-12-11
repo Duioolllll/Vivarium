@@ -133,14 +133,22 @@ impl Session {
         Some(fds)
     }
 
-    fn status(&mut self) -> Option<Value> {
-        let client = self.client.as_mut()?;
-        client
-            .call::<Value>(
-                "worker.status",
-                json!({"worker_id": self.worker_id, "lease": self.lease}),
-            )
-            .ok()
+    /// `Ok(None)` means no answer yet (transport failure; the
+    /// caller reconnects). A daemon RPC error is definitive for
+    /// this worker (e.g. the queued spawn was rejected) and is
+    /// propagated instead of being retried forever.
+    fn status(&mut self) -> Result<Option<Value>> {
+        let Some(client) = self.client.as_mut() else {
+            return Ok(None);
+        };
+        match client.call::<Value>(
+            "worker.status",
+            json!({"worker_id": self.worker_id, "lease": self.lease}),
+        ) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.downcast_ref::<RpcError>().is_some() => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 
     fn signal(&mut self, signal: i32) {
@@ -154,11 +162,11 @@ impl Session {
 
     /// Poll status, reconnecting across a daemon restart (R-6).
     /// Returns the status value once one is obtained.
-    fn status_wait(&mut self, signals: &SignalPipe, pty: bool) -> Value {
+    fn status_wait(&mut self, signals: &SignalPipe, pty: bool) -> Result<Value> {
         let mut backoff = Duration::from_millis(200);
         loop {
-            if let Some(status) = self.status() {
-                return status;
+            if let Some(status) = self.status()? {
+                return Ok(status);
             }
             self.client = None;
             loop {
@@ -321,7 +329,15 @@ pub fn run(agent: String, mode: &str, command: Vec<OsString>) -> Result<i32> {
                         return Ok(128 + signal);
                     }
                 }
-                let status = session.status_wait(&signals, true);
+                let status = match session.status_wait(&signals, true) {
+                    Ok(status) => status,
+                    Err(error) => {
+                        if let Some(code) = refusal(&error) {
+                            return Ok(code);
+                        }
+                        return Err(error);
+                    }
+                };
                 if status["state"].as_str() == Some("exited") {
                     return Ok(exit_with(&status));
                 }
@@ -346,7 +362,15 @@ fn run_stdio(mut session: Session) -> Result<i32> {
         for signal in signals.poll_signals(250) {
             session.signal(signal);
         }
-        let status = session.status_wait(&signals, false);
+        let status = match session.status_wait(&signals, false) {
+            Ok(status) => status,
+            Err(error) => {
+                if let Some(code) = refusal(&error) {
+                    return Ok(code);
+                }
+                return Err(error);
+            }
+        };
         if status["state"].as_str() == Some("exited") {
             return Ok(exit_with(&status));
         }
@@ -479,7 +503,15 @@ fn run_pty(mut session: Session, master: OwnedFd, signals: SignalPipe) -> Result
         }
         if last_status.elapsed() >= Duration::from_secs(1) {
             last_status = Instant::now();
-            let status = session.status_wait(&signals, true);
+            let status = match session.status_wait(&signals, true) {
+                Ok(status) => status,
+                Err(error) => {
+                    if let Some(code) = refusal(&error) {
+                        return Ok(code);
+                    }
+                    return Err(error);
+                }
+            };
             if status["state"].as_str() == Some("exited") {
                 drop(raw);
                 return Ok(exit_with(&status));
@@ -491,7 +523,15 @@ fn run_pty(mut session: Session, master: OwnedFd, signals: SignalPipe) -> Result
     // status, reconnecting across a daemon restart if needed. A
     // re-attach may offer a fresh master dup; it is closed unused.
     loop {
-        let status = session.status_wait(&signals, true);
+        let status = match session.status_wait(&signals, true) {
+            Ok(status) => status,
+            Err(error) => {
+                if let Some(code) = refusal(&error) {
+                    return Ok(code);
+                }
+                return Err(error);
+            }
+        };
         if status["state"].as_str() == Some("exited") {
             return Ok(exit_with(&status));
         }

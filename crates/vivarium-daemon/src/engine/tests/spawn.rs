@@ -1256,6 +1256,7 @@ fn d9_reject_policy_rejected_spawn_never_launches() {
         panic!("worker.start must return a value");
     };
     let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    let lease = started["lease_token"].as_str().unwrap().to_owned();
     assert_eq!(started["state"], json!("queued"), "must queue: {started}");
     // Capacity shrinks below the reserve: a binding cgroup limit
     // under the 256 MiB reserve makes decide() reject the ticket.
@@ -1280,6 +1281,27 @@ fn d9_reject_policy_rejected_spawn_never_launches() {
         record.state.is_terminal(),
         "rejected spawn reservation must end terminal, got {:?}",
         record.state
+    );
+    // A waiting client polling worker.status gets the capacity
+    // refusal (same code/message family as a direct run refusal),
+    // not "unknown worker" polling forever.
+    let err = fx
+        .engine
+        .handle(
+            0,
+            "worker.status",
+            json!({"worker_id": worker_id, "lease": lease}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.code,
+        vivarium_core::runtime_model::RpcErrorCode::Capacity.code(),
+        "{err:?}"
+    );
+    assert!(
+        err.message.starts_with("capacity: Reservation of"),
+        "{}",
+        err.message
     );
     drop(out_read);
 }

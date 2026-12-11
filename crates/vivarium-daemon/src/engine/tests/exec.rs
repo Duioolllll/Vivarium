@@ -692,6 +692,9 @@ fn ls_includes_live_exec_rows() {
 fn stop_ends_exec_via_verified_cgroup_only_after_confirmation() {
     use vivarium_core::runtime_model::ReservationState;
 
+    if skip_without_user_manager("stop_ends_exec_via_verified_cgroup_only_after_confirmation") {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);
     paths.prepare().unwrap();
@@ -768,6 +771,9 @@ fn stop_ends_exec_via_verified_cgroup_only_after_confirmation() {
 fn stop_exec_identity_mismatch_refuses_without_kill() {
     use vivarium_core::runtime_model::ReservationState;
 
+    if skip_without_user_manager("stop_exec_identity_mismatch_refuses_without_kill") {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);
     paths.prepare().unwrap();
@@ -940,6 +946,9 @@ fn sweep_never_releases_queued_exec_with_live_client() {
 fn reconcile_derives_scope_path_when_recorded_empty() {
     use vivarium_core::runtime_model::ReservationState;
 
+    if skip_without_user_manager("reconcile_derives_scope_path_when_recorded_empty") {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let paths = paths(&dir);
     paths.prepare().unwrap();
@@ -1377,4 +1386,17 @@ fn exec_wait_policy_replay_stays_queued() {
     assert_eq!(rows[0].state, ReservationState::Queued);
     sleeper.kill().unwrap();
     let _ = sleeper.wait();
+}
+
+/// The exec scope path is derived from the test process's own
+/// `user@<uid>.service` cgroup (as in production). Hosts without a
+/// systemd user manager (e.g. CI containers) cannot derive it; the
+/// product then refuses to stop (fail closed), which these tests do
+/// not cover. Skip loudly there instead of failing.
+fn skip_without_user_manager(test: &str) -> bool {
+    if vivarium_sys::cgroup::user_manager_group().is_some() {
+        return false;
+    }
+    eprintln!("SKIPPED {test}: no systemd user manager in /proc/self/cgroup");
+    true
 }

@@ -100,6 +100,13 @@ struct DaemonFixture {
     slice: String,
 }
 
+/// The default admission estimate (1500 MB) can never fit the 512 MiB
+/// test slice (capacity ~435 MiB after headroom), so every run/gate in
+/// these fixtures would be refused or wait forever. Earlier passes only
+/// worked because the daemon did not yet resolve the nested test slice
+/// (pre-SL-1) and fell back to host-wide metrics (pre-D98).
+const FIXTURE_ADMISSION: &str = "[admission]\ndefault_estimate_mb = 64\n";
+
 impl DaemonFixture {
     fn new(config: &str) -> Self {
         let directory = tempdir().unwrap();
@@ -120,7 +127,7 @@ impl DaemonFixture {
         fs::create_dir_all(&config_dir).unwrap();
         fs::write(
             config_dir.join("vivarium.toml"),
-            format!("slice = \"{slice}\"\n{config}"),
+            format!("slice = \"{slice}\"\n{FIXTURE_ADMISSION}{config}"),
         )
         .unwrap();
         Self {
@@ -382,7 +389,7 @@ os._exit(23)
     fs::write(
         fixture.root().join("config/vivarium/vivarium.toml"),
         format!(
-            "slice = \"{}\"\n[gate.build]\ntokens=1\n[agents.codex]\ncmd={}\n",
+            "slice = \"{}\"\n{FIXTURE_ADMISSION}[gate.build]\ntokens=1\n[agents.codex]\ncmd={}\n",
             fixture.slice_name(),
             json!(launcher)
         ),

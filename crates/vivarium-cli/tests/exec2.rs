@@ -83,6 +83,7 @@ impl FakeDaemon {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn listen(
         runtime: PathBuf,
         socket: PathBuf,
@@ -101,14 +102,7 @@ impl FakeDaemon {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                let (
-                    workers,
-                    counter,
-                    runtime,
-                    queue_hold,
-                    status_refuse,
-                    status_calls,
-                ) = (
+                let (workers, counter, runtime, queue_hold, status_refuse, status_calls) = (
                     workers.clone(),
                     counter.clone(),
                     runtime.clone(),
@@ -499,8 +493,7 @@ fn status_worker(
     if status_refuse.load(Ordering::Relaxed) {
         return Err((
             -32013,
-            "capacity: Reservation of 256.00 MiB exceeds admission capacity of 200.00 MiB."
-                .into(),
+            "capacity: Reservation of 256.00 MiB exceeds admission capacity of 200.00 MiB.".into(),
         ));
     }
     if queue_hold.load(Ordering::Relaxed) {

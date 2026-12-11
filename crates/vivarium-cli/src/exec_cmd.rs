@@ -16,7 +16,7 @@ use std::process::Command;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use vivarium_core::runtime_model::{CLI_DAEMON_UNAVAILABLE_EXIT_CODE, CLI_REFUSAL_EXIT_CODE};
-use vivarium_daemon::{CONNECTION_CAPACITY_MESSAGE, Client, Paths, RpcError};
+use vivarium_daemon::{Client, Paths, RpcError, CONNECTION_CAPACITY_MESSAGE};
 
 /// Single-argument probe argv that bypasses admission: version and
 /// help queries must not reserve memory (ARCH §2.4, Tier A wrappers).
@@ -158,9 +158,7 @@ pub fn run(agent: String, worktree: PathBuf, command: Vec<OsString>) -> Result<i
                 // distinguishable only by this message, matched here
                 // in one place).
                 let transient = rpc.is_some_and(|rpc| {
-                    rpc.is_busy()
-                        || rpc.is_timeout()
-                        || rpc.message == CONNECTION_CAPACITY_MESSAGE
+                    rpc.is_busy() || rpc.is_timeout() || rpc.message == CONNECTION_CAPACITY_MESSAGE
                 });
                 if !transient && rpc.is_some() {
                     // The daemon answered with a terminal RPC error

@@ -615,7 +615,10 @@ impl<B: super::Backend> Engine<B> {
             let mut rejection: Option<String> = None;
             if self.admission.queue_position(&worker.agent).is_some() {
                 let decision = self.admission.recheck(&worker.agent.clone(), sample);
-                if decision.as_ref().is_some_and(|decision| decision.admitted()) {
+                if decision
+                    .as_ref()
+                    .is_some_and(|decision| decision.admitted())
+                {
                     return self.promote_pending(worker, pending);
                 }
                 if self.admission.queue_position(&worker.agent).is_some() {
@@ -629,16 +632,16 @@ impl<B: super::Backend> Engine<B> {
             self.admission.cancel(&worker.agent);
             self.admission.finish(&worker.agent.clone());
             let now = chrono::Utc::now().timestamp();
-            let _ = self.store.transition_reservation(
-                &worker.worker_id.clone(),
-                vivarium_core::runtime_model::ReservationEvent::Cancel,
-                Some(worker.generation),
-                now,
-                Some(
-                    rejection
-                        .unwrap_or_else(|| "admission rejected: reservation exceeds capacity".into()),
-                ),
-            );
+            let _ =
+                self.store.transition_reservation(
+                    &worker.worker_id.clone(),
+                    vivarium_core::runtime_model::ReservationEvent::Cancel,
+                    Some(worker.generation),
+                    now,
+                    Some(rejection.unwrap_or_else(|| {
+                        "admission rejected: reservation exceeds capacity".into()
+                    })),
+                );
             worker.finished = true;
             return true;
         }

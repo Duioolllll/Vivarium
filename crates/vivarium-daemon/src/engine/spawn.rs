@@ -565,19 +565,42 @@ impl<B: super::Backend> Engine<B> {
         if worker.pending.is_some() {
             let pending = worker.pending.take().expect("pending checked");
             let sample = self.sample_admission_memory();
-            // E2-R3: one queue order — if the tick retry admitted
-            // this job first (ticket consumed, ledger inserted),
-            // promote directly; otherwise recheck through decide.
-            let admitted = self.admission.queue_position(&worker.agent).is_none()
-                || self
+            // E2-R3: one queue order — promote only when the ledger
+            // actually holds this agent. A missing queue ticket is
+            // NOT proof of admission: with the reject capacity
+            // policy decide() removes over-capacity tickets without
+            // inserting them into the ledger (D9), and such a spawn
+            // must end terminal instead of launching.
+            if self.admission.is_admitted(&worker.agent) {
+                return self.promote_pending(worker, pending);
+            }
+            if self.admission.queue_position(&worker.agent).is_some() {
+                let admitted = self
                     .admission
                     .recheck(&worker.agent.clone(), sample)
                     .is_some_and(|decision| decision.admitted());
-            if admitted {
-                return self.promote_pending(worker, pending);
+                if admitted {
+                    return self.promote_pending(worker, pending);
+                }
+                if self.admission.queue_position(&worker.agent).is_some() {
+                    worker.pending = Some(pending);
+                    return false;
+                }
             }
-            worker.pending = Some(pending);
-            return false;
+            // Rejected (ticket removed, never admitted) or never
+            // submitted: terminalize instead of launching.
+            self.admission.cancel(&worker.agent);
+            self.admission.finish(&worker.agent.clone());
+            let now = chrono::Utc::now().timestamp();
+            let _ = self.store.transition_reservation(
+                &worker.worker_id.clone(),
+                vivarium_core::runtime_model::ReservationEvent::Cancel,
+                Some(worker.generation),
+                now,
+                Some("admission rejected: reservation exceeds capacity".into()),
+            );
+            worker.finished = true;
+            return true;
         }
         if let Some(status) = read_worker_status(worker) {
             let _ = self.store.record_spawn_exit(

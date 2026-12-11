@@ -494,6 +494,14 @@ impl Admission {
         self.config.dynamic_headroom && self.config.pressure_beta > 0.0
     }
 
+    /// Whether the ledger currently holds this agent (decide()
+    /// inserted it). Absence from the queue alone does not imply
+    /// admission: the reject capacity policy removes tickets
+    /// without inserting them.
+    pub fn is_admitted(&self, id: &AgentId) -> bool {
+        self.agents.contains_key(id)
+    }
+
     pub fn queue_position(&self, id: &AgentId) -> Option<usize> {
         self.ordered_snapshot()
             .iter()

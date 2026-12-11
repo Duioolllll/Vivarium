@@ -181,15 +181,15 @@ fn hex_of(parts: &[Vec<u8>]) -> Vec<String> {
 
 impl SpawnFixture {
     fn new() -> Self {
+        Self::new_with_config("[agents.codex]\ncmd=\"cat\"\nmemory_reserve_mb=256\n")
+    }
+
+    fn new_with_config(config: &str) -> Self {
         let lock = SPAWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new().unwrap();
         let paths = paths(&dir);
         paths.prepare().unwrap();
-        std::fs::write(
-            &paths.config,
-            "[agents.codex]\ncmd=\"cat\"\nmemory_reserve_mb=256\n",
-        )
-        .unwrap();
+        std::fs::write(&paths.config, config).unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let shim = bin.join("systemd-run");
@@ -1090,7 +1090,7 @@ fn d5_engine_new_starts_with_persisted_queued_spawn_row() {
 fn d5_queued_spawn_client_disconnect_ends_terminal_and_restart_succeeds() {
     let mut fx = SpawnFixture::new();
     fx.backend.0.lock().unwrap().available = Some(300 * MIB);
-    let (in_read, mut in_write) = cloexec_pipe();
+    let (in_read, in_write) = cloexec_pipe();
     let (out_read, out_write) = cloexec_pipe();
     let err_write = out_write.try_clone().unwrap();
     let fds = vec![
@@ -1232,4 +1232,99 @@ fn d5_sweep_terminalizes_stale_orphan_queued_spawn_row() {
     );
     fx.engine = Engine::new(fx.backend.clone(), fx.paths())
         .expect("restart succeeds after sweep");
+}
+
+#[test]
+fn d9_reject_policy_rejected_spawn_never_launches() {
+    let mut fx = SpawnFixture::new_with_config(
+        "[agents.codex]\ncmd=\"cat\"\nmemory_reserve_mb=256\n[admission]\non_capacity_lost=\"reject\"\n",
+    );
+    fx.backend.0.lock().unwrap().available = Some(300 * MIB);
+    let (in_read, _in_write) = cloexec_pipe();
+    let (out_read, out_write) = cloexec_pipe();
+    let err_write = out_write.try_clone().unwrap();
+    let fds = vec![
+        OwnedFd::from(in_read),
+        OwnedFd::from(out_write),
+        OwnedFd::from(err_write),
+    ];
+    let started = fx
+        .start(7, vec![b"/bin/cat".to_vec()], "stdio", fds, json!({}))
+        .unwrap();
+    let Reply::Value(started) = started else {
+        panic!("worker.start must return a value");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["state"], json!("queued"), "must queue: {started}");
+    // Capacity shrinks below the reserve: a binding cgroup limit
+    // under the 256 MiB reserve makes decide() reject the ticket.
+    fx.backend.0.lock().unwrap().cgroup_limit = Some(empty_cgroup(200 * MB));
+    fx.engine.reconcile_spawns();
+    fx.engine.reconcile_spawns();
+    assert!(
+        !fx.engine.spawns.contains_key(&worker_id),
+        "rejected spawn must not launch or stay tracked (supervisor_pid={:?})",
+        fx.engine
+            .spawns
+            .get(&worker_id)
+            .map(|worker| worker.supervisor_pid)
+    );
+    let record = fx
+        .engine
+        .store
+        .reservation(&worker_id)
+        .unwrap()
+        .expect("row exists");
+    assert!(
+        record.state.is_terminal(),
+        "rejected spawn reservation must end terminal, got {:?}",
+        record.state
+    );
+    drop(out_read);
+}
+
+#[test]
+fn d9_wait_policy_spawn_stays_queued() {
+    let mut fx = SpawnFixture::new();
+    fx.backend.0.lock().unwrap().available = Some(300 * MIB);
+    let (in_read, _in_write) = cloexec_pipe();
+    let (out_read, out_write) = cloexec_pipe();
+    let err_write = out_write.try_clone().unwrap();
+    let fds = vec![
+        OwnedFd::from(in_read),
+        OwnedFd::from(out_write),
+        OwnedFd::from(err_write),
+    ];
+    let started = fx
+        .start(7, vec![b"/bin/cat".to_vec()], "stdio", fds, json!({}))
+        .unwrap();
+    let Reply::Value(started) = started else {
+        panic!("worker.start must return a value");
+    };
+    let worker_id = started["worker_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["state"], json!("queued"), "must queue: {started}");
+    fx.engine.reconcile_spawns();
+    fx.engine.reconcile_spawns();
+    let worker = fx
+        .engine
+        .spawns
+        .get(&worker_id)
+        .expect("wait-policy spawn stays tracked");
+    assert!(
+        worker.pending.is_some(),
+        "wait-policy spawn must stay pending"
+    );
+    assert_eq!(worker.supervisor_pid, 0, "wait-policy spawn must not launch");
+    let record = fx
+        .engine
+        .store
+        .reservation(&worker_id)
+        .unwrap()
+        .expect("row exists");
+    assert!(
+        !record.state.is_terminal(),
+        "wait-policy reservation must stay queued, got {:?}",
+        record.state
+    );
+    drop(out_read);
 }
